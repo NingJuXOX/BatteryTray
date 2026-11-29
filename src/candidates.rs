@@ -135,9 +135,9 @@ impl DeviceCandidate {
                 "hid_output_input".to_owned()
             };
         }
-        if !self.name.is_empty() {
-            profile.match_.product_contains = self.name.clone();
-        }
+        // The product string is evidence for the prompt, not a match rule.
+        // Copying the whole name into product_contains rejects the device as
+        // soon as the driver changes that string.
         profile
     }
 }
@@ -224,5 +224,36 @@ mod tests {
         let path = r"\\?\hid#vid_374a&pid_a322&mi_01&col02#8&1f4b2c3d&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}";
         assert_eq!(instance_of(path), "8&1f4b2c3d&0&0001");
         assert_eq!(instance_of("no-separators"), "no-separators");
+    }
+
+    #[test]
+    fn seed_does_not_copy_the_product_name_into_the_match() {
+        let candidate = DeviceCandidate {
+            id: "1".to_owned(),
+            instance: "1".to_owned(),
+            name: "VK M5 Receiver".to_owned(),
+            manufacturer: String::new(),
+            serial: String::new(),
+            vid: 0x374A,
+            pid: 0xA322,
+            interfaces: vec![HidInterface {
+                path: String::new(),
+                vendor_id: 0x374A,
+                product_id: 0xA322,
+                product: "VK M5 Receiver".to_owned(),
+                manufacturer: String::new(),
+                serial: String::new(),
+                usage_page: 0xFF00,
+                usage: 1,
+                input_len: 0,
+                output_len: 0,
+                feature_len: 32,
+                interface_number: 1,
+            }],
+        };
+        let profile = candidate.seed_profile("vk_m5", 3);
+        assert!(profile.match_.product_contains.is_empty());
+        assert_eq!(profile.match_.interface_number, 1);
+        assert_eq!(profile.protocol, "hid_feature");
     }
 }

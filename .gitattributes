@@ -6,7 +6,8 @@
 *.exe  binary
 *.dll  binary
 
-# The sources keep their historical line endings instead of being normalised in
-# the same commit that changes behaviour: a repository-wide renormalisation would
-# turn every CRLF file into a whole-file diff. Until that separate pass happens,
-# edit a file with the endings `git ls-files --eol` reports for it (see README).
+# The sources keep their historical line endings. A repository-wide
+# renormalisation is still a separate change: doing it in the same working tree
+# as a behaviour change turns every CRLF file into a whole-file diff and hides
+# the real edit. Until that pass is committed on its own, edit a file with the
+# endings `git ls-files --eol` reports for it (see README).

@@ -839,7 +839,7 @@ fn strip_borders(hwnd: HWND) {
         )
         .is_err()
         {
-            eprintln!("移除控件边框失败");
+            crate::diag!("移除控件边框失败");
         }
     }
 }
@@ -1119,6 +1119,51 @@ pub fn style_list(list: &nwg::ListView) {
     list.set_text_color(TEXT[0], TEXT[1], TEXT[2]);
 }
 
+/// Whether `polish` should rebuild this control's rounded hit region.
+///
+/// Radio buttons and group boxes keep their native shape. `0x0B` is
+/// `BS_OWNERDRAW`: `polish` runs again on resize, and a button already
+/// converted on the first pass must still get a region or the old one clips
+/// the grown button.
+pub(crate) fn wants_rounded_region(class_name: &str, style: u32) -> bool {
+    match class_name {
+        "SysListView32" | "Edit" => true,
+        "Button" => matches!(style & 0x0F, 0 | 1 | 0x0B),
+        _ => false,
+    }
+}
+
+/// Low-nibble button styles that `polish` converts to `BS_OWNERDRAW`.
+pub(crate) fn converts_to_owner_draw(style: u32) -> bool {
+    matches!(style & 0x0F, 0 | 1)
+}
+
+/// Exclusive right/bottom and ellipse sizes for `CreateRoundRectRgn`.
+///
+/// Windows treats the right and bottom as exclusive, so the region is one
+/// pixel past the window. A region built from a stale smaller size clips
+/// clicks on everything the control later grew into.
+pub(crate) struct RoundRegion {
+    pub right: i32,
+    pub bottom: i32,
+    pub ellipse_width: i32,
+    pub ellipse_height: i32,
+}
+
+/// Returns the region for the control's current pixel size, or `None` when
+/// the control has no area yet.
+pub(crate) fn round_region(width: i32, height: i32, radius: i32) -> Option<RoundRegion> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(RoundRegion {
+        right: width.saturating_add(1),
+        bottom: height.saturating_add(1),
+        ellipse_width: radius.saturating_mul(2),
+        ellipse_height: radius.saturating_mul(2),
+    })
+}
+
 /// Turns push buttons into borderless owner-draw blocks and gives native
 /// controls rounded corners.
 ///
@@ -1212,42 +1257,36 @@ pub fn polish(window: &nwg::Window) {
                     }
                 }
             }
-            let rounded = match name {
-                // A combo box is painted entirely by us, corner pixels included:
-                // a window region would clip those pixels away but the light
-                // frame the system painted before the region existed can never be
-                // repainted by the parent (its DC is clipped by the child rect),
-                // leaving an L-shaped seam at every corner.
-                "SysListView32" | "Edit" => true,
-                // Only plain/def push buttons (low nibble 0 or 1) become
-                // owner-drawn and rounded; radio buttons and group boxes keep
-                // their native rendering. BS_OWNERDRAW (0x0B) is listed as well
-                // because polish() runs again on every resize: after the first
-                // pass converted the button, the style read here is the
-                // converted one, and a region built once from the creation-time
-                // size would clip clicks on everything the button grew into.
-                "Button" => matches!(style & 0x0F, 0 | 1 | 0x0B),
-                _ => false,
-            };
-            if name == "Button" {
-                match style & 0x0F {
-                    0 | 1 => {
-                        let updated = (style & !(0x0F | BS_FLAT)) | BS_OWNERDRAW;
-                        SetWindowLongW(child, GWL_STYLE, updated as i32);
-                        if !InvalidateRect(child, None, BOOL(1)).as_bool() {
-                            eprintln!("按钮重绘请求失败");
-                        }
-                    }
-                    _ => {}
+            // A combo box is painted entirely by us, corner pixels included:
+            // a window region would clip those pixels away but the light
+            // frame the system painted before the region existed can never be
+            // repainted by the parent (its DC is clipped by the child rect),
+            // leaving an L-shaped seam at every corner. `wants_rounded_region`
+            // therefore leaves combo boxes alone.
+            let rounded = wants_rounded_region(name, style);
+            if name == "Button" && converts_to_owner_draw(style) {
+                let updated = (style & !(0x0F | BS_FLAT)) | BS_OWNERDRAW;
+                SetWindowLongW(child, GWL_STYLE, updated as i32);
+                if !InvalidateRect(child, None, BOOL(1)).as_bool() {
+                    crate::diag!("按钮重绘请求失败");
                 }
             }
             if rounded {
                 // SetWindowRgn takes ownership of the region, so it must not be
                 // deleted here. Rebuilt on every resize by the caller.
-                let region =
-                    CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+                let Some(shape) = round_region(width, height, radius) else {
+                    return BOOL(1);
+                };
+                let region = CreateRoundRectRgn(
+                    0,
+                    0,
+                    shape.right,
+                    shape.bottom,
+                    shape.ellipse_width,
+                    shape.ellipse_height,
+                );
                 if SetWindowRgn(child, region, BOOL(1)) == 0 {
-                    eprintln!("设置圆角区域失败：{name}");
+                    crate::diag!("设置圆角区域失败：{name}");
                 }
                 // SetWindowRgn() clips the child's *future* painting only. A
                 // control that was just moved or un-hidden has already painted
@@ -1273,7 +1312,7 @@ pub fn polish(window: &nwg::Window) {
     // children and GDI regions owned by those children.
     unsafe {
         if !EnumChildWindows(hwnd, Some(visit), LPARAM(radius)).as_bool() {
-            eprintln!("控件圆角应用失败");
+            crate::diag!("控件圆角应用失败");
         }
         // Reshaping a child clips its *future* painting only: the light system
         // frame it drew before the region existed would stay on screen at the
@@ -1300,6 +1339,39 @@ mod card_tests {
         assert!(!card_font(&NAME_FONT, 14.0, 400).0.is_null());
         assert!(!card_font(&PERCENT_FONT, 27.0, 700).0.is_null());
         assert!(!card_font(&STATUS_FONT, 11.0, 400).0.is_null());
+    }
+
+    #[test]
+    fn owner_draw_button_still_gets_a_region() {
+        assert!(wants_rounded_region("Button", 0));
+        assert!(wants_rounded_region("Button", 1));
+        assert!(wants_rounded_region("Button", 0x0B));
+        assert!(!wants_rounded_region("Button", 4), "radio button");
+        assert!(!wants_rounded_region("Button", 7), "group box");
+        assert!(wants_rounded_region("Edit", 0));
+        assert!(!wants_rounded_region("ComboBox", 0));
+        assert!(converts_to_owner_draw(1));
+        assert!(!converts_to_owner_draw(0x0B));
+    }
+
+    #[test]
+    fn region_uses_the_current_size_plus_one() {
+        let grown = round_region(120, 34, 12);
+        assert!(grown.is_some());
+        let Some(grown) = grown else {
+            return;
+        };
+        assert_eq!(grown.right, 121);
+        assert_eq!(grown.bottom, 35);
+        assert_eq!(grown.ellipse_width, 24);
+        assert_eq!(grown.ellipse_height, 24);
+        let stale = round_region(80, 28, 12);
+        let Some(stale) = stale else {
+            return;
+        };
+        assert!(grown.right > stale.right);
+        assert!(grown.bottom > stale.bottom);
+        assert!(round_region(0, 34, 12).is_none());
     }
 
     #[test]

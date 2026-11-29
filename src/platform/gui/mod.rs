@@ -54,6 +54,29 @@ pub fn show_error(title: &str, message: &str) {
     }
 }
 
+/// Asks a yes/no question owned by `window`. A missing window handle is not a yes.
+pub(crate) fn confirm_yes(window: &nwg::Window, title: &str, message: &str) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
+
+    let Some(raw) = window.handle.hwnd() else {
+        return false;
+    };
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let message: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both UTF-16 buffers are NUL terminated and live for the modal call.
+    let answer = unsafe {
+        MessageBoxW(
+            hwnd,
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    };
+    answer == IDYES
+}
+
 /// A flat on/off control for the native panels.
 ///
 /// A native check box always paints its box white, and the colour cannot be
@@ -119,31 +142,49 @@ pub(crate) fn status_text(status: crate::protocol::ReadingStatus) -> &'static st
 /// Resource id `build.rs` assigns to `assets/app.ico` when it embeds the icon.
 const APP_ICON_RESOURCE_ID: u16 = 1;
 
+/// Frames embedded in `assets/app.ico`. `LoadImageW` with `LR_SHARED` fails
+/// unless the requested size is one of these, and a failed big-icon load is
+/// exactly what leaves the taskbar button blank while the title bar (small
+/// icon) still draws.
+const APP_ICON_SIZES: [i32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+
+/// Picks the embedded frame closest to the DPI-scaled system metric.
+fn nearest_icon_size(wanted: i32) -> i32 {
+    let mut best = 32;
+    let mut best_distance = i32::MAX;
+    for size in APP_ICON_SIZES {
+        let distance = (size - wanted).abs();
+        if distance < best_distance {
+            best = size;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
 /// Installs the embedded application icon on a window's title bar and its
-/// task-switcher entry.
+/// taskbar button.
 ///
-/// NWG registers its window class with a null icon, and `Window::set_icon`
-/// only ever sends `ICON_SMALL`, so a window keeps the generic Windows icon
-/// until both slots are filled. The bitmap is loaded straight from this
-/// executable's resource section (`LR_SHARED`, so it is never copied or
-/// freed), which is why the icon is not bundled a second time.
+/// Call this before the window is shown. The Windows 11 taskbar snapshots the
+/// icon at first show and does not re-read a later `WM_SETICON`. It also asks
+/// for `ICON_SMALL2`, a third slot the title bar never uses, and draws a blank
+/// button when that slot and the class icon are both empty. NWG registers its
+/// class with a null icon, so both have to be filled here.
 pub(crate) fn apply_window_icon(window: &nwg::Window) {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::WindowsAndMessaging::{
-        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
-        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+        SendMessageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL,
+        ICON_SMALL2, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
 
     let Some(raw) = window.handle.hwnd() else {
         return;
     };
     let hwnd = HWND(raw as *mut core::ffi::c_void);
-    // SAFETY: `LR_SHARED` hands back a handle owned by the resource section, so
-    // nothing here allocates or frees a GDI object; `WM_SETICON` takes over the
-    // handle, and both sizes are re-read from the screen metrics of this
-    // window's DPI so 125% and 150% scaling pick the matching icon rung.
+    // SAFETY: `LR_SHARED` handles belong to the resource section and are never
+    // destroyed here. `WM_SETICON` and `SetClassLongPtrW` only store them.
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else {
             return;
@@ -151,29 +192,117 @@ pub(crate) fn apply_window_icon(window: &nwg::Window) {
         let instance = HINSTANCE(module.0);
         let name = PCWSTR(APP_ICON_RESOURCE_ID as usize as *const u16);
         let dpi = GetDpiForWindow(hwnd);
-        for (slot, width, height) in [
-            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
-            (ICON_BIG, SM_CXICON, SM_CYICON),
-        ] {
-            let width = GetSystemMetricsForDpi(width, dpi).max(16);
-            let height = GetSystemMetricsForDpi(height, dpi).max(16);
-            let Ok(handle) = LoadImageW(
-                instance,
-                name,
-                IMAGE_ICON,
-                width,
-                height,
-                LR_DEFAULTCOLOR | LR_SHARED,
-            ) else {
-                continue;
-            };
+        let mut small = load_shared_icon(
+            instance,
+            name,
+            nearest_icon_size(
+                GetSystemMetricsForDpi(SM_CXSMICON, dpi)
+                    .max(GetSystemMetricsForDpi(SM_CYSMICON, dpi))
+                    .max(16),
+            ),
+        );
+        let big = load_shared_icon(
+            instance,
+            name,
+            nearest_icon_size(
+                GetSystemMetricsForDpi(SM_CXICON, dpi)
+                    .max(GetSystemMetricsForDpi(SM_CYICON, dpi))
+                    .max(16),
+            ),
+        );
+        if small.is_none() {
+            small = big;
+        }
+        let Some(small) = small else {
+            return;
+        };
+        let big = big.unwrap_or(small);
+        for slot in [ICON_SMALL, ICON_SMALL2] {
             SendMessageW(
                 hwnd,
                 WM_SETICON,
                 WPARAM(slot as usize),
-                LPARAM(handle.0 as isize),
+                LPARAM(small),
             );
         }
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            WPARAM(ICON_BIG as usize),
+            LPARAM(big),
+        );
+        SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
+        SetClassLongPtrW(hwnd, GCLP_HICON, big);
+    }
+}
+
+/// Shows a window whose icon was installed by [`apply_window_icon`].
+///
+/// The Windows 11 taskbar does not notice an icon that arrives after the
+/// button exists. Deleting and adding the button makes it read the slots that
+/// are already filled.
+pub(crate) fn show_window(window: &nwg::Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+
+    window.set_visible(true);
+    let Some(raw) = window.handle.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    // SAFETY: the taskbar list is a process-local COM object created on the
+    // GUI thread, which NWG has already initialized. `DeleteTab` on a window
+    // that has no button is a no-op; `AddTab` creates one from the icon stored
+    // on the window. The COM pointer is released when it drops.
+    unsafe {
+        let Ok(taskbar) =
+            CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+        if taskbar.HrInit().is_err() {
+            return;
+        }
+        match taskbar.DeleteTab(hwnd) {
+            Ok(()) => {}
+            Err(_) => return,
+        }
+        let _added = taskbar.AddTab(hwnd);
+    }
+}
+
+/// Loads one shared icon frame. The handle is owned by the resource section.
+///
+/// # Safety
+/// `instance` must be this process, and `name` must be a resource id pointer
+/// that stays valid for the call.
+unsafe fn load_shared_icon(
+    instance: windows::Win32::Foundation::HINSTANCE,
+    name: PCWSTR,
+    size: i32,
+) -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+    };
+
+    // SAFETY: caller guarantees the module and resource id. `LR_SHARED` does
+    // not allocate a handle this function would have to free.
+    let handle = unsafe {
+        LoadImageW(
+            instance,
+            name,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        )
+        .ok()?
+    };
+    if handle.0.is_null() {
+        None
+    } else {
+        Some(handle.0 as isize)
     }
 }
 
@@ -227,7 +356,7 @@ pub fn enable_dpi_awareness() {
         // is called exactly once here, before any window or DC exists.
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
     {
-        eprintln!("DPI 感知设置失败：{error}");
+        crate::diag!("DPI 感知设置失败：{error}");
     }
 }
 
@@ -302,7 +431,22 @@ pub(crate) fn init_gui() -> Result<()> {
         Ok(()) => {
             native_windows_gui::Font::set_global_default(Some(font));
         }
-        Err(error) => eprintln!("设置默认字体失败：{error}"),
+        Err(error) => crate::diag!("设置默认字体失败：{error}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nearest_icon_size;
+
+    #[test]
+    fn nearest_icon_size_stays_on_an_embedded_frame() {
+        assert_eq!(nearest_icon_size(32), 32);
+        assert_eq!(nearest_icon_size(16), 16);
+        // 175% scaling asks for 56, which is not in the icon file.
+        assert_eq!(nearest_icon_size(56), 48);
+        assert_eq!(nearest_icon_size(1), 16);
+        assert_eq!(nearest_icon_size(200), 256);
+    }
 }

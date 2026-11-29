@@ -349,13 +349,13 @@ impl<B: HidBackend> BatteryReader<B> {
                 };
                 match std::thread::Builder::new().spawn_scoped(scope, task) {
                     Ok(handle) => handles.push(handle),
-                    Err(error) => eprintln!("无法启动设备读取线程：{error}"),
+                    Err(error) => crate::diag!("无法启动设备读取线程：{error}"),
                 }
             }
             for handle in handles {
                 match handle.join() {
                     Ok((index, reading)) => results[index] = Some(reading),
-                    Err(_) => eprintln!("设备读取线程意外退出，稍后串行重试"),
+                    Err(_) => crate::diag!("设备读取线程意外退出，稍后串行重试"),
                 }
             }
         });
@@ -496,17 +496,19 @@ impl<B: HidBackend> BatteryReader<B> {
         let code = self.device_error.load();
         if !is_transient_error(code) {
             if self.debug {
-                eprintln!(
+                crate::diag!(
                     "[{}] 状态 error（{}，错误码 {code}），不重试",
-                    profile.key, first.message
+                    profile.key,
+                    first.message
                 );
             }
             return self.with_cached_percent(first);
         }
         if self.debug {
-            eprintln!(
+            crate::diag!(
                 "[{}] 状态 error（{}，错误码 {code}），重试一次",
-                profile.key, first.message
+                profile.key,
+                first.message
             );
         }
         self.device_error.clear();

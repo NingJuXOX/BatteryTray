@@ -26,10 +26,11 @@ pub fn run() -> Result<()> {
         .title(shell::DEBUG_TITLE)
         .size(crate::platform::gui::window_size(1060, 740))
         .center(true)
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE)
+        .flags(nwg::WindowFlags::WINDOW)
         .build(&mut window)?;
     crate::platform::gui::theme::apply(&window);
     crate::platform::gui::apply_window_icon(&window);
+    crate::platform::gui::show_window(&window);
     let mut list = nwg::ListView::default();
     nwg::ListView::builder()
         .parent(&window)

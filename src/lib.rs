@@ -7,6 +7,7 @@ pub mod battery;
 pub mod config;
 pub mod error;
 pub mod icon;
+pub mod log;
 pub mod policy;
 pub mod profiles;
 pub mod protocol;

@@ -79,10 +79,10 @@ battery-tray.exe --install-desktop
 
 1. **导入方式**：二选一 —— 「AI 分析」或「JSON 导入」。
 2. **选择设备**（仅 AI 分析）：列出当前电脑的 HID 设备，按序列号聚合，每 2 秒在后台线程刷新一次；新接入的设备标为「刚接入」，拔掉再插回也会重新标记。页面提示可「通过拔插设备确认目标设备」。选中的设备信息会作为证据写进提示词。
-3. **粘贴 JSON**：AI 分析路径可「复制提示词」（含设备型号、VID/PID、接口列表等取证信息）交给 AI，拿回协议 JSON 后粘贴；JSON 导入路径直接粘贴已有协议 JSON。点「读取并导入」后程序会按协议实测一次，**只有成功读到电量**才进入设置页，失败会留在当前页并给出原因。
-4. **设备设置**：填设备名，从四个内置图标里选一个或上传本地图片（PNG / ICO / BMP / SVG），用开关决定是否「托盘显示」，然后「保存并添加」；编辑已有设备时按钮变为「保存」，并多出「删除设备」。
+3. **粘贴 JSON**：先填设备上现在大约百分之几，再「复制提示词」（含设备型号、VID/PID、已选接口和这个大约电量）交给 AI，拿回协议 JSON 后粘贴。提示词只要求返回 JSON，模板里的空报文和 `-1` 不是示例协议，也不会让 AI 执行 `--apply-profile`、`--send` 或打开外部网页。JSON 导入路径直接粘贴已有协议 JSON。点「读取并导入」后程序会按协议实测一次。读到 0–100 后还要确认和设备上看到的一样，才会进入设置页。失败或数字对不上时，点「复制失败给 AI」，把发出的报文、收到的报文和解码说明交回去。
+4. **设备设置**：填设备名，从四个内置图标里选一个或上传本地图片（PNG / ICO / BMP / SVG），用开关决定是否「托盘显示」，然后「保存并添加」；编辑已有设备时按钮变为「保存」，并多出「删除设备」和「导出协议」。
 
-保存只合并协议 JSON 里的 `match` / `request` / `response`，本地的 `key`、`uid`、`name`、`icon`、`tray` 等身份与显示信息保持不变，避免 AI 返回的内容改错目标设备。
+保存只合并协议 JSON 里受支持的 `protocol`，以及 `match` / `request` / `response`。本地的 `key`、`uid`、`name`、`icon`、`tray` 等身份与显示信息保持不变，避免 AI 返回的内容改错目标设备。`protocol` 只能是 `hid_feature` 或 `hid_output_input`，其它值会被拒绝。
 
 ---
 
@@ -98,10 +98,11 @@ battery-tray.exe --install-desktop
 | `--debug-ui` | 打开 HID 调试窗口（枚举接口、读取 Feature/Input、「粘贴并测试」协议 JSON） |
 | `--about` | 打开关于窗口（应用图标、版本、项目地址） |
 | `--catalog` | 输出 JSON：配置、设备与全部 HID 接口 |
+| `--export-protocol <key>` | 打印该设备可粘贴的协议 JSON（`protocol` / `match` / `request` / `response`），不含名称和图标 |
 | `--scan --vid 0x1234 --pid 0x5678 [--mi N] [--passive-ms N]` | 只读收集指定设备的原始响应 |
 | `--send --hex "00 20 01" [--mode feature\|output] [--mi N] [--settle-ms N] [--timeout-ms N] [--read-len N]` | 发送一次查询报文并读取响应 |
 | `--apply-profile device.json --dry-run` | 试读电量但不写配置（推荐先跑这步） |
-| `--apply-profile device.json --test` | 正式写入配置并实测 |
+| `--apply-profile device.json --test` | 整份写入配置并实测（不走向导的字段合并） |
 | `--apply-profile -` | 从标准输入读取协议 JSON |
 | `--once [--debug]` | 打印一次全部设备读数后退出 |
 | `--probe` | 逐个读取启用设备并打印状态行 |
@@ -109,7 +110,7 @@ battery-tray.exe --install-desktop
 | `--install [--no-startup]` | 创建桌面入口、设置开机自启 |
 | `--install-desktop` | 仅创建桌面快捷方式 |
 
-`--catalog` / `--scan` / `--send` / `--apply-profile` 输出结构化 JSON，顶层 `ok` 为 `true` 时退出码 0，否则为 1，便于脚本判断。
+`--catalog` / `--scan` / `--send` / `--apply-profile` 输出结构化 JSON，顶层 `ok` 为 `true` 时退出码 0，否则为 1，便于脚本判断。`--export-protocol` 不同：成功时标准输出就是可粘贴的协议对象，没有 `ok` 信封，失败时退出码 1。`--apply-profile` 会整份写入协议文件，不走向导的字段合并；不确定时用新增向导。另一台电脑导入导出的 JSON 时，仍须实机读到电量才会保存。
 
 示例：
 
@@ -130,10 +131,11 @@ battery-tray.exe --apply-profile device.json --test > applied.json
 
 | 文件 | 说明 |
 | --- | --- |
-| `config.json` | 主配置：`interval`（秒）、`devices`（设备数组）；早期版本留下的 `calibration` 会被原样保留，程序本身不再使用 |
+| `config.json` | 主配置：`interval`（秒）、`devices`（设备数组）、`devices_version`。当前程序只认识版本 1；读到更高版本仍会加载并保留未知字段，但拒绝写回，以免把新程序的配置降级。早期版本留下的 `calibration` 会被原样保留，程序本身不再使用 |
 | `readings.json` | 托盘发布的读数快照（含递增序号与时间戳），面板订阅它；托盘退出时删除 |
 | `refresh.request` | 面板/外部投递的「请求刷新」标记，托盘每 500 ms 检查一次；与快照一样在托盘退出时清理 |
 | `config.json.corrupt-<时间戳>` | 配置文件损坏时自动备份的原始内容，不会被覆盖 |
+| `batterytray.log` | 追加诊断日志，超过 256 KiB 后旧内容改名为 `batterytray.log.1`。双击启动时 stderr 看不见，排错看这个文件 |
 
 配置采用「临时文件 + 原子替换」写入；进程内还有基于 `mtime + size` 的缓存，文件没变就不重复读盘和解析，外部改动会立即使缓存失效。
 
@@ -194,7 +196,7 @@ battery-tray.exe --apply-profile device.json --test > applied.json
 | `request` | `bytes_hex` `settle_ms` `timeout_ms` `feature_len` `read_len` `cmd` | 查询报文（十六进制，含 Report ID）、写后等待、读取超时等 |
 | `response` | `battery_offset` `battery_bytes` `battery_endian` `battery_mask` `battery_shift` `battery_scale` `battery_adjust` `valid_offset` `valid_equals` `online_offset` `online_equals` `charging_offset` `charging_mask` `charging_equals` `report_id` | 从响应中提取电量与状态；**所有偏移都相对包含 Report ID 的完整响应**，`-1` 表示禁用该检查 |
 
-支持的 `protocol`：`hid_feature`（写 Feature 报告后读 Feature 报告）与 `hid_output_input`（写 Output 报告后读 Input 报告）。两者都由 `request` / `response` 完全驱动，`request.bytes_hex` 是要发出去的字节，`response` 里的各个偏移决定从哪里取电量、在线标志和充电标志。「新增」向导取证后得到的就是这两种配置之一。
+支持的 `protocol`：`hid_feature`（写 Feature 报告后读 Feature 报告）与 `hid_output_input`（写 Output 报告后读 Input 报告）。两者都由 `request` / `response` 完全驱动，`request.bytes_hex` 是要发出去的字节，`response` 里的各个偏移决定从哪里取电量、在线标志和充电标志。充电判断取 `charging_offset` 处的单个字节，比较 `(byte & charging_mask) == charging_equals`，没有移位；`charging_mask` 为 0 表示不启用。「新增」向导取证后得到的就是这两种配置之一。设置页的「导出协议」和 `--export-protocol` 只带这四组字段，方便把测通的协议拷到另一台电脑；导入侧不会因此跳过实机读取。
 
 ---
 
@@ -233,6 +235,7 @@ battery-tray.exe --apply-profile device.json --test > applied.json
 | `src/protocol.rs` `refresh.rs` `policy.rs` | 读数结构、刷新策略、状态判定 |
 | `src/snapshot.rs` | 跨进程读数快照与刷新请求 |
 | `src/icon.rs` `error.rs` `device_api.rs` | 图标绘制（含 SVG 栅格化）、错误类型、命令行接口 |
+| `src/log.rs` | 追加诊断日志；GUI 子系统下把原先只打到 stderr 的失败写进数据目录 |
 | `assets/app.ico` `build.rs` | 应用图标（16–256 像素九档）与把它嵌进 exe 资源段的构建脚本 |
 | `tests/integration.rs` | 集成测试 |
 
@@ -245,7 +248,7 @@ cargo test
 cargo build --release
 ```
 
-当前有 44 个单元测试 + 6 个集成测试，覆盖配置读写与损坏备份、协议字段归一化、配置与图标的缓存失效、按错误码决定是否重试、并行读取保持配置顺序、休眠时沿用接收器报告的最后电量、接收器拔掉后移除图标且不误伤蓝牙设备、快照往返、锁名硬件身份、空配置不注入设备、向导保存落盘等。项目启用了较严格的 lint：禁止 `unwrap` / `expect` / `panic`，所有 `unsafe` 块必须写明安全理由。界面代码依赖真实窗口环境，主要靠手工验证（托盘启动、面板订阅、`--catalog` / `--once`、向导保存）。
+当前有 55 个单元测试 + 6 个集成测试，覆盖配置读写与损坏备份、协议字段归一化、配置与图标的缓存失效、按错误码决定是否重试、并行读取保持配置顺序、休眠时沿用接收器报告的最后电量、接收器拔掉后移除图标且不误伤蓝牙设备、快照往返、锁名硬件身份、空配置不注入设备、向导保存落盘、诊断日志追加与轮转、导出协议只保留查询字段、更新的 `devices_version` 拒绝降级、按钮热区按当前尺寸重建、提示词锁定已选接口且不带示例报文、失败记录带上发出和收到的报文等。项目启用了较严格的 lint：禁止 `unwrap` / `expect` / `panic`，所有 `unsafe` 块必须写明安全理由。界面代码依赖真实窗口环境，主要靠手工验证（托盘启动、面板订阅、`--catalog` / `--once`、向导保存）。
 
 上面四条命令由 `.github/workflows/ci.yml` 在 `windows-latest` 上对每次推送和 PR 自动执行。
 
@@ -266,6 +269,8 @@ cargo build --release
 **设备显示「未找到」？** 多半是 VID/PID 或 Usage 不匹配、接收器没插、或被别的程序占用了 HID 接口。用 `--debug-ui` 枚举接口，或 `--catalog` 导出完整清单核对。
 
 **命令行执行后什么都没打印？** exe 是 GUI 子系统程序，输出需要重定向：`battery-tray.exe --once > once.txt`，再打开该文件查看。
+
+**双击后出错，窗口里没看到原因？** 看 `%APPDATA%\BatteryTray\batterytray.log`。命令行输出仍需重定向，见上一条。
 
 **配置改坏了？** 程序会把损坏的原文件另存为 `config.json.corrupt-<时间戳>` 后回退默认值，不会静默覆盖；把备份改回来即可。
 

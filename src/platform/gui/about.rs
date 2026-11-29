@@ -40,10 +40,11 @@ pub fn run() -> Result<()> {
             WINDOW_HEIGHT,
         ))
         .center(true)
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE)
+        .flags(nwg::WindowFlags::WINDOW)
         .build(&mut window)?;
     theme::apply(&window);
     crate::platform::gui::apply_window_icon(&window);
+    super::show_window(&window);
 
     // Kept only so the handles stay reachable in this scope; the child windows
     // belong to `window` and are destroyed together with it.

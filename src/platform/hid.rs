@@ -64,7 +64,7 @@ fn close_handle(handle: HANDLE) {
     if !handle.is_invalid() {
         // SAFETY: callers only pass handles they own; failure is non-fatal cleanup.
         if let Err(error) = unsafe { CloseHandle(handle) } {
-            eprintln!("关闭 HID 句柄失败：{error}");
+            crate::diag!("关闭 HID 句柄失败：{error}");
         }
     }
 }
@@ -117,7 +117,7 @@ impl Drop for DeviceInfoSet {
     fn drop(&mut self) {
         // SAFETY: the set was returned by SetupDiGetClassDevsW and is destroyed once.
         if let Err(error) = unsafe { SetupDiDestroyDeviceInfoList(self.0) } {
-            eprintln!("销毁 HID 枚举集合失败：{error}");
+            crate::diag!("销毁 HID 枚举集合失败：{error}");
         }
     }
 }
@@ -199,7 +199,7 @@ pub fn enumerate_hid() -> Result<Vec<HidInterface>> {
         match inspect_interface(&path) {
             Ok(Some(interface)) => result.push(interface),
             Ok(None) => {}
-            Err(error) => eprintln!("读取 HID 接口信息失败：{error}"),
+            Err(error) => crate::diag!("读取 HID 接口信息失败：{error}"),
         }
     }
     Ok(result)
@@ -424,7 +424,7 @@ impl WindowsHidDevice {
                         device.transfer_event = event;
                     }
                     Err(error) => {
-                        eprintln!("为 HID 传输创建事件失败：{error}");
+                        crate::diag!("为 HID 传输创建事件失败：{error}");
                         close_handle(handle);
                     }
                 }
@@ -475,7 +475,7 @@ impl WindowsHidDevice {
             Ok(()) => {}
             // The operation already completed before the cancel arrived.
             Err(error) if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => {}
-            Err(error) => eprintln!("CancelIoEx 失败：{error}"),
+            Err(error) => crate::diag!("CancelIoEx 失败：{error}"),
         }
         // SAFETY: bounded wait for the cancellation to be observed.
         if unsafe { WaitForSingleObject(self.event, CANCEL_GRACE_MS) } == WAIT_OBJECT_0 {
@@ -488,7 +488,7 @@ impl WindowsHidDevice {
             } {
                 Ok(()) => {}
                 Err(error) if error.code() == HRESULT::from_win32(ERROR_OPERATION_ABORTED.0) => {}
-                Err(error) => eprintln!("清理已取消的 HID 读请求失败：{error}"),
+                Err(error) => crate::diag!("清理已取消的 HID 读请求失败：{error}"),
             }
             None
         } else {
@@ -536,7 +536,7 @@ impl WindowsHidDevice {
             Ok(()) => {}
             // The operation already completed before the cancel arrived.
             Err(error) if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => {}
-            Err(error) => eprintln!("CancelIoEx（传输）失败：{error}"),
+            Err(error) => crate::diag!("CancelIoEx（传输）失败：{error}"),
         }
         // SAFETY: bounded wait for the cancellation to be observed.
         if unsafe { WaitForSingleObject(self.transfer_event, CANCEL_GRACE_MS) } == WAIT_OBJECT_0 {
@@ -554,7 +554,7 @@ impl WindowsHidDevice {
             } {
                 Ok(()) => {}
                 Err(error) if error.code() == HRESULT::from_win32(ERROR_OPERATION_ABORTED.0) => {}
-                Err(error) => eprintln!("清理已取消的 HID 传输失败：{error}"),
+                Err(error) => crate::diag!("清理已取消的 HID 传输失败：{error}"),
             }
             None
         } else {
@@ -671,14 +671,14 @@ impl Drop for WindowsHidDevice {
                 // SAFETY: cancels only the operation this device started.
                 let cancelled = unsafe { CancelIoEx(self.read_handle, Some(&*pending.overlapped)) };
                 if let Err(error) = cancelled {
-                    eprintln!("关闭时取消 HID 读请求失败：{error}");
+                    crate::diag!("关闭时取消 HID 读请求失败：{error}");
                 }
                 // SAFETY: bounded wait so shutdown cannot hang on a stuck driver.
                 let status = unsafe { WaitForSingleObject(self.event, CANCEL_GRACE_MS) };
                 if status != WAIT_OBJECT_0 {
                     // The kernel may still write into these buffers. Leaking
                     // them is the only alternative to a use-after-free.
-                    eprintln!("HID 读请求在关闭时仍未完成，保留缓冲区以避免悬垂写入");
+                    crate::diag!("HID 读请求在关闭时仍未完成，保留缓冲区以避免悬垂写入");
                     let _leaked = Box::leak(Box::new(pending));
                 }
             }
@@ -690,13 +690,13 @@ impl Drop for WindowsHidDevice {
                 let cancelled =
                     unsafe { CancelIoEx(self.transfer_handle, Some(&*pending.overlapped)) };
                 if let Err(error) = cancelled {
-                    eprintln!("关闭时取消失败的 HID 传输：{error}");
+                    crate::diag!("关闭时取消失败的 HID 传输：{error}");
                 }
                 // SAFETY: bounded wait so shutdown cannot hang on a stuck driver.
                 if unsafe { WaitForSingleObject(self.transfer_event, CANCEL_GRACE_MS) }
                     != WAIT_OBJECT_0
                 {
-                    eprintln!("HID 传输在关闭时仍未完成，保留缓冲区以避免悬垂写入");
+                    crate::diag!("HID 传输在关闭时仍未完成，保留缓冲区以避免悬垂写入");
                     let _leaked = Box::leak(Box::new(pending));
                 }
             }

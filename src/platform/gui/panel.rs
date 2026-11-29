@@ -41,10 +41,11 @@ pub fn run() -> Result<()> {
         .title(shell::PANEL_TITLE)
         .size(crate::platform::gui::window_size(840, 530))
         .center(true)
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE)
+        .flags(nwg::WindowFlags::WINDOW)
         .build(&mut window)?;
     crate::platform::gui::theme::apply(&window);
     crate::platform::gui::apply_window_icon(&window);
+    crate::platform::gui::show_window(&window);
     let mut refresh = nwg::Button::default();
     nwg::Button::builder()
         .text("刷新")

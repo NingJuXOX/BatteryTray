@@ -9,7 +9,9 @@
 use crate::battery::{HidBackend, HidInterface, OpenOptions};
 use crate::config::ConfigStore;
 use crate::platform::hid::{enumerate_hid, WindowsHidBackend};
-use crate::profiles::{load_profiles, normalize_profile, save_profiles, DeviceProfile};
+use crate::profiles::{
+    load_profiles, normalize_profile, protocol_document, save_profiles, DeviceProfile,
+};
 use crate::protocol::{hex_dump, parse_hex};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -100,13 +102,13 @@ pub fn scan(vid: u16, pid: u16, mi: Option<i16>, passive_ms: u32) -> Value {
             let task = move || (index, scan_interface(interface, listen_ms));
             match std::thread::Builder::new().spawn_scoped(scope, task) {
                 Ok(handle) => handles.push(handle),
-                Err(error) => eprintln!("无法启动接口扫描线程：{error}"),
+                Err(error) => crate::diag!("无法启动接口扫描线程：{error}"),
             }
         }
         for handle in handles {
             match handle.join() {
                 Ok((index, value)) => results[index] = Some(value),
-                Err(_) => eprintln!("接口扫描线程意外退出"),
+                Err(_) => crate::diag!("接口扫描线程意外退出"),
             }
         }
     });
@@ -565,6 +567,22 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
     if has("--catalog") {
         return Some(emit_json(catalog()));
     }
+    if has("--export-protocol") {
+        let Some(index) = arguments
+            .iter()
+            .position(|item| item == "--export-protocol")
+        else {
+            return Some(fail("缺少 --export-protocol"));
+        };
+        let Some(key) = arguments
+            .iter()
+            .skip(index + 1)
+            .find(|item| !item.starts_with("--"))
+        else {
+            return Some(fail("缺少设备 key"));
+        };
+        return Some(print_protocol(key));
+    }
     if has("--scan") {
         let vid = match parse_number(options.get("--vid"), "VID") {
             Ok(value) => value,
@@ -681,18 +699,42 @@ fn print_help() {
     println!();
     println!("设备接入（输出 JSON，agent 可直接调用）：");
     println!("  --catalog                          列出配置、设备与全部 HID 接口");
+    println!("  --export-protocol <key>            打印可粘贴的协议 JSON（不含名称和图标）");
     println!("  --scan --vid 0x1234 --pid 0x5678     只读收集原始响应");
     println!("  --send --hex \"00 20 01\" [--mode output] [--mi N] [--timeout-ms N]");
-    println!("  --apply-profile device.json --dry-run  试读电量但不写配置（先问用户是否合理）");
-    println!("  --apply-profile device.json --test      正式写入并实测");
+    println!("  --apply-profile device.json --dry-run  试读电量但不写配置");
+    println!("  --apply-profile device.json --test      整份写入并实测（不走向导的字段合并）");
+    println!("向导复制的提示词只要求返回 JSON，由向导实测后合并 protocol/match/request/response。");
+    println!("--export-protocol 的标准输出就是这份 JSON，不是带 ok 字段的信封。");
     println!("  --apply-profile -                     从标准输入读取配置");
     println!();
     println!("其它：--once / --debug / --probe / --list-hid / --install / --install-desktop");
 }
 
 fn fail(message: &str) -> i32 {
-    eprintln!("错误：{message}");
+    crate::diag!("错误：{message}");
     1
+}
+
+/// Prints the pasteable protocol for `key`. Success is the document itself,
+/// not the `{ok: ...}` envelope used by the other commands, so it can be
+/// redirected and pasted into another wizard.
+fn print_protocol(key: &str) -> i32 {
+    let store = ConfigStore::from_env();
+    let profiles = load_profiles(&store);
+    let Some(profile) = profiles.iter().find(|item| item.key == key) else {
+        return fail(&format!("没有 key 为 {key} 的设备"));
+    };
+    match protocol_document(profile) {
+        Ok(document) => match serde_json::to_string_pretty(&document) {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(error) => fail(&format!("JSON 输出失败：{error}")),
+        },
+        Err(error) => fail(&error.to_string()),
+    }
 }
 
 fn emit_json(value: Value) -> i32 {

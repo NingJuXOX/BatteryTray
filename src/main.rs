@@ -2,9 +2,13 @@
 
 fn main() {
     if let Err(error) = battery_tray::platform::gui::run() {
-        // Keep the reason in stderr as well; the dialog is easy to miss when
-        // the application is started from a script or a scheduled task.
-        eprintln!("电量托盘启动失败：{error}");
-        battery_tray::platform::gui::show_error("电量托盘启动失败", &error.to_string());
+        // stderr is invisible on double-click. The dialog and the log file are
+        // what the user can actually open afterwards.
+        let detail = error.to_string();
+        battery_tray::diag!("电量托盘启动失败：{detail}");
+        battery_tray::platform::gui::show_error(
+            "电量托盘启动失败",
+            &format!("{detail}\n\n详情已写入 %APPDATA%\\BatteryTray\\batterytray.log"),
+        );
     }
 }

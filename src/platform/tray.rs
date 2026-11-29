@@ -284,7 +284,7 @@ pub fn run() -> Result<()> {
     crate::platform::gui::enable_dpi_awareness();
     nwg::init().map_err(|error| BatteryTrayError::Gui(error.to_string()))?;
     if let Err(error) = nwg::Font::set_global_family("Microsoft YaHei UI") {
-        eprintln!("设置默认字体失败：{error}");
+        crate::diag!("设置默认字体失败：{error}");
     }
     let queue = Arc::new(Mutex::new(VecDeque::new()));
     let busy = Arc::new(AtomicBool::new(false));
@@ -434,10 +434,10 @@ fn launch(argument: &str) {
     match std::env::current_exe() {
         Ok(executable) => {
             if let Err(error) = Command::new(executable).arg(argument).spawn() {
-                eprintln!("启动 {argument} 失败：{error}");
+                crate::diag!("启动 {argument} 失败：{error}");
             }
         }
-        Err(error) => eprintln!("获取程序路径失败：{error}"),
+        Err(error) => crate::diag!("获取程序路径失败：{error}"),
     }
 }
 
@@ -775,7 +775,7 @@ impl TrayState {
                         Some(found)
                     }
                     Err(error) => {
-                        eprintln!("HID 枚举失败：{error}");
+                        crate::diag!("HID 枚举失败：{error}");
                         None
                     }
                 }
@@ -802,7 +802,7 @@ impl TrayState {
         });
         if !started {
             self.queued_manual = false;
-            eprintln!("无法启动后台刷新任务");
+            crate::diag!("无法启动后台刷新任务");
         }
     }
 
@@ -832,7 +832,7 @@ impl TrayState {
                     ReadingStatus::Disabled => {}
                     _ => {
                         if self.policy.record(&reading.key, false) {
-                            eprintln!("设备 {} 连续失败，已暂停自动刷新", reading.key);
+                            crate::diag!("设备 {} 连续失败，已暂停自动刷新", reading.key);
                         }
                     }
                 }
@@ -876,7 +876,7 @@ impl TrayState {
             readings,
         };
         if let Err(error) = snapshot::publish(self.store.directory(), &published) {
-            eprintln!("发布读数快照失败：{error}");
+            crate::diag!("发布读数快照失败：{error}");
         }
     }
 
@@ -986,7 +986,7 @@ impl TrayState {
             let slot = match TraySlot::create(index) {
                 Ok(slot) => slot,
                 Err(error) => {
-                    eprintln!("创建托盘图标槽失败：{error}");
+                    crate::diag!("创建托盘图标槽失败：{error}");
                     return false;
                 }
             };
@@ -1049,9 +1049,9 @@ impl TrayState {
         match shell::set_autostart(enable) {
             Ok(message) => {
                 self.autostart = shell::autostart_state();
-                eprintln!("{message}");
+                crate::diag!("{message}");
             }
-            Err(error) => eprintln!("设置开机自启失败：{error}"),
+            Err(error) => crate::diag!("设置开机自启失败：{error}"),
         }
         for slot in &self.slots {
             slot.autostart
@@ -1070,7 +1070,7 @@ impl TrayState {
                     }
                 }
             }
-            Err(error) => eprintln!("保存刷新间隔失败：{error}"),
+            Err(error) => crate::diag!("保存刷新间隔失败：{error}"),
         }
     }
 
@@ -1085,7 +1085,7 @@ impl TrayState {
         }
         if let Some(raw) = self.raw_handler.take() {
             if let Err(error) = nwg::unbind_raw_event_handler(&raw) {
-                eprintln!("解除设备事件监听失败：{error}");
+                crate::diag!("解除设备事件监听失败：{error}");
             }
         }
         self.refresh_timer.stop();

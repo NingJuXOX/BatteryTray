@@ -594,6 +594,13 @@ pub fn load_profiles(store: &ConfigStore) -> Vec<DeviceProfile> {
         }
     }
     let config = store.load();
+    if let Some(version) = config.get("devices_version").and_then(Value::as_u64) {
+        if version > DEVICES_VERSION {
+            crate::diag!(
+                "配置 devices_version={version} 高于本程序的 {DEVICES_VERSION}，仍按当前规则读取，未知字段会保留"
+            );
+        }
+    }
     let raw = config
         .get("devices")
         .and_then(Value::as_array)
@@ -749,11 +756,41 @@ fn materialize_icons(store: &ConfigStore, profiles: &mut [DeviceProfile]) -> Res
     Ok(())
 }
 
+/// JSON another copy of the app can paste into the wizard.
+///
+/// Only `protocol`, `match`, `request` and `response` are included. Name, key,
+/// icon and local paths stay on this machine. The other side still has to read
+/// a live battery value before it will save.
+pub fn protocol_document(profile: &DeviceProfile) -> Result<Value> {
+    let value = profile.to_value()?;
+    let Some(object) = value.as_object() else {
+        return Err(BatteryTrayError::Invalid("设备结构序列化失败".to_owned()));
+    };
+    let mut exported = Map::new();
+    for field in ["protocol", "match", "request", "response"] {
+        if let Some(field_value) = object.get(field) {
+            exported.insert(field.to_owned(), field_value.clone());
+        }
+    }
+    Ok(Value::Object(exported))
+}
+
 /// Validates and saves profiles without overwriting unrelated configuration.
+///
+/// A stored `devices_version` newer than [`DEVICES_VERSION`] is left untouched.
+/// This build has no migration for that schema, so writing `1` back would hide
+/// fields a newer program still needs.
 pub fn save_profiles(
     store: &ConfigStore,
     profiles: &[DeviceProfile],
 ) -> Result<Vec<DeviceProfile>> {
+    if let Some(version) = store.load().get("devices_version").and_then(Value::as_u64) {
+        if version > DEVICES_VERSION {
+            return Err(BatteryTrayError::Invalid(format!(
+                "配置由更新的程序写入（devices_version={version}），当前程序是 {DEVICES_VERSION}，已拒绝覆盖"
+            )));
+        }
+    }
     let raw = profiles
         .iter()
         .map(DeviceProfile::to_value)
@@ -781,105 +818,80 @@ pub fn save_profiles(
 
 /// Builds the device-onboarding prompt copied by the add-device wizard.
 ///
-/// `{program_path}` resolves to the running executable at copy time, so the
-/// commands stay valid for any installation directory. `{device_block}` carries
-/// the evidence for the device the user selected (VID/PID, serial, interfaces).
-const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议分析助手。任务：为目标设备确定可导入「电量托盘 BatteryTray」的只读电量查询协议，并在实测确认后生成配置 JSON。
+/// The wizard pastes this into an external model and expects JSON back. It
+/// does not ask the model to write `config.json`: the wizard tests the pasted
+/// protocol on the live device and merges `protocol` when it is supported,
+/// plus `match`, `request` and `response`.
+/// `{program_path}` resolves to the running executable at copy time.
+/// `{device_block}` carries the evidence for the device the user selected.
+const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议分析助手。任务：为「电量托盘 BatteryTray」的新增向导生成一份可粘贴的只读电量查询协议 JSON。
 
-本提示词采用分阶段执行：阶段 A 信息收集与取证、阶段 B 候选协议与 dry-run、阶段 C 用户确认后写入、阶段 D 最终交付。只有阶段 D 才输出纯 JSON；其他阶段允许提问、列证据、给候选、报告失败。不得为了满足“纯 JSON”而跳过取证、伪造实测或猜测字段。
+用户会把你的输出粘贴回向导，点「读取并导入」。程序会按这份协议在实机上发一次查询。读到 0–100 还不够：用户必须确认数字和设备上看到的一样，才会进入保存。保存时只合并 protocol、match、request、response。protocol 只能是 hid_feature 或 hid_output_input。不会采用你给出的名称、图标或其他字段。不要自己写配置，不要执行 --apply-profile，不要让用户打开第三方网页。
 
 【目标设备与程序】
 - 目标设备：{name}
 - 设备标识：{vid_pid}
 {device_block}
 - 操作系统：Windows 10/11
-- 主程序：{program_path}（复制提示词时自动填入当前 exe 的完整路径；换机器后以其实际放置位置为准）
-- 配置位置：%APPDATA%\BatteryTray\config.json
-- 调试入口：命令行执行 "{program_path}" --debug-ui（枚举 HID 接口、读取 Feature/Input，「粘贴并测试」可导入 JSON 并立即实测）；或在主面板点「新增」→「JSON 导入」，粘贴后点「读取并导入」
+- 主程序：{program_path}
+- 配置由向导写入：%APPDATA%\BatteryTray\config.json
+- 报文由向导发送。用户点「读取并导入」后，程序按 request.bytes_hex 实机查询。失败或数字对不上时，用户点「复制失败给 AI」，把发出的报文、收到的报文和解码说明贴回来。不要让用户自己发报文，不要打开第三方网页。
+- 只看描述符、不发报文时，可以打开 "{program_path}" --debug-ui。
+- 用户看到的电量大约：{expected_percent}
+- {interface_lock}
 
 【硬性约束】
 1. 只做只读电量查询；严禁固件升级、恢复出厂、配对清除、重启设备、写存储类命令。
 2. 不支持蓝牙 GATT、串口、私有 IOCTL。
-3. 不得伪造描述符、请求响应、test_readings 或实测结果；无工具/无权限时输出待执行命令和缺失证据。
+3. 不得伪造描述符、请求响应或实测结果。证据不足时列出缺少项，不要输出 JSON。
 4. 无法确认的字段一律填 -1 或 0，绝不猜测。
 5. 所有响应偏移一律相对「完整响应」，即包含 Report ID 字节。
-6. 命令白名单：
-   - hid_feature：SetFeature 仅允许发送查询类请求，GetFeature 读取响应；若无法确认请求不改变持久状态，停止。
-   - hid_output_input：仅允许写 Output 查询报文，并在超时内读 Input。
-   - 其他写命令一律禁止。
+6. 字段必须与下方模板一致，不要添加模板里没有的字段。
+7. 证据足够时只输出一个 JSON 对象；证据不足时只输出缺少项，不要夹带猜测 JSON。
 
-【阶段 A：确认设备与收集证据】
-1. 如果用户没有明确说明设备型号、连接方式（2.4G 接收器 / 有线 / 蓝牙）、VID/PID、是否使用独立接收器、目标 HID 接口号(MI)，先问清楚再分析，不要凭名称猜测。
-2. 同一型号常有多个 HID 接口，必须确认目标 MI；无法确认时列出候选接口及描述符差异。
-3. 优先请用户提供官方驱动或配套软件：安装包、安装后驱动目录、官方调试/配置工具、配置文件或官方下载链接。
-4. 优先从官方材料逆向协议：握手与查询命令字、Report ID、报文长度与补齐方式、请求结构、校验和（sum8/xor/累加和）、响应结构、电量字段偏移、在线/充电标志、数值换算。
-5. 逆向结论必须标明依据：文件名/函数/字节序列；不要臆测。
-6. 用 https://tool.pudiu.com/zh/hid-usb-test.html 验证逆向结论：
-   - 对键盘、鼠标等被系统独占的设备使用 WebHID；不要对被内核独占的接口使用 WebUSB 声明。
-   - 查看「描述符解析」，记录 VID/PID、接口号(MI)、Usage Page/Usage、Input/Output/Feature 报告长度。
-   - 发送报文必须指定 Report ID；无 Report ID 的设备填 0x00；报文长度按接口报告长度用 0x00 补齐。
-   - 只发查询类报文；记录每组「发出的完整 Hex」与「收到的完整 Hex（含 Report ID 字节）」。
-   - 设备休眠/离线时不回应，先唤醒再重试，不要据此断定协议不支持。
-7. 没有官方驱动时，才改用网页多组只读试探，并请用户补充：
-   - 描述符解析结果（VID/PID、MI、Usage Page/Usage、三种报告长度）
-   - 至少一组「请求 Hex → 响应 Hex」原文
-   - 设备当前电量大致范围（用于定位电量字节）
-   - 插线/充电变化前后的两组响应（用于定位充电位）
-8. 证据不足时先列出缺少项向用户索要，绝不猜测。阶段 A 不输出最终 JSON。
+【取证】
+1. 上方已经给出用户选中的设备。如果型号、连接方式（2.4G 接收器 / 有线 / 蓝牙）仍不清楚，先问，不要凭名称猜测。
+2. 接口已经由向导选定，见上方锁定说明。不要另选 MI，除非上一轮失败说明这个接口没有电量报告。
+3. 优先请用户提供官方驱动或配套软件中的查询命令、Report ID、报文长度、电量偏移、充电标志。逆向结论必须标明依据：文件名、函数或字节序列。
+4. 没有官方材料时，先给一个查询候选。用户用向导实机读取；你要等「复制失败给 AI」贴回的发出/收到原文，再改偏移。设备休眠时不回应，请用户先唤醒再读，不要据此断定协议不支持。
+5. 充电标志需要插线前后两组响应才能确认。确认不了就不要启用充电判断。
+6. 证据不足时先列出缺少项，不要输出 JSON。
 
-【协议判定与字段语义】
-- hid_feature：有 Feature Report，先 SetFeature 发查询请求，再 GetFeature 读响应。
-- hid_output_input：无 Feature、有 Output+Input，写 Output 后在超时内读 Input。
+【协议与字段】
+- hid_feature：先 SetFeature 发查询，再 GetFeature 读响应。
+- hid_output_input：写 Output 后在超时内读 Input。
 - request.bytes_hex：完整发送报文，首字节为 Report ID；无 Report ID 填 00。
 - request.feature_len / request.read_len：完整报文长度（含 Report ID）；未知填 0。
 - response.report_id：只接受指定 Report ID；-1 表示不限制。
 - battery_offset：相对完整响应（含 Report ID）的字节偏移。
 - battery_bytes：1 或 2。
-- 解码公式：先按 battery_endian 将 battery_bytes 组合为整数 raw；battery_mask=0 表示不掩码，否则 value=(raw & battery_mask)>>battery_shift；电量 = value * battery_scale + battery_adjust。电量合法范围 0–100，超范围判失败。
-- valid_offset/valid_equals、online_offset/online_equals：offset=-1 或 equals=-1 表示不使用；使用时应校验原始字节或解码值与 equals 相等。
-- charging_offset/charging_mask/charging_equals：charging_mask=0 表示不启用充电判断；启用时比较 ((raw & charging_mask) >> charging_shift?) 与 charging_equals；若无法确认 shift，charging_shift 填 0。
-- battery_mask=0 表示不掩码；charging_mask=0 表示不启用。
-- 匹配优先级：interface_number 精确 > usage_page/usage > input/output/feature_len > product_contains > vid/pid。多候选时列出候选，不自动写入。
+- 解码公式：先按 battery_endian 将 battery_bytes 组合为整数 raw；battery_mask=0 表示不掩码，否则 value=(raw & battery_mask)>>battery_shift；电量 = value * battery_scale + battery_adjust。合法范围 0–100，超范围判失败。
+- valid_offset/valid_equals、online_offset/online_equals：offset=-1 或 equals=-1 表示不使用。
+- charging_offset/charging_mask/charging_equals：charging_mask=0 表示不启用。启用时取 charging_offset 处的单个字节，比较 (byte & charging_mask) == charging_equals。没有移位。无法确认充电位时 charging_mask 填 0，charging_offset 填 -1。
+- 匹配优先级：interface_number 精确 > usage_page/usage > input/output/feature_len > product_contains > vid/pid。多候选时列出候选，由用户选择，不要猜一个写进 JSON。
+- product_contains 留空。不要把产品全名写进去，全名匹配会在改名或驱动改字符串后失配。
+- 模板里的空报文和 -1 不是协议，不要照抄成查询命令或电量偏移。
 
-【阶段 B：候选协议与 dry-run】
-1. 基于证据给出一个或多个候选 JSON；每个候选必须附证据摘要：文件名/函数/字节序列，或「请求 Hex → 响应 Hex」原文。
-2. 将首选候选保存为文件，执行试读，不写配置：
-   "{program_path}" --apply-profile <文件> --dry-run
-3. 返回的 test_readings 给出每台设备的电量读数与状态。读到电量后立即告诉用户数值，并询问：
-   「读到的电量是 XX%，与设备上看到/预期的数值是否一致？这个电量是否合理？」
-4. 在用户确认合理之前，不要写入配置。试读失败（离线/超时/数值超范围）时，报告失败原因、缺失证据和下一步核对项，回到阶段 A，不要写入。
+【输出】
+证据足够时：只输出一个 JSON 对象，不要 Markdown，不要解释，JSON 前后不加任何文字。
+证据不足时：列出缺少项和下一步需要用户提供的材料，不要输出 JSON。
 
-【阶段 C：用户确认后写入】
-1. 用户确认读数合理后，执行正式写入并再次实测：
-   "{program_path}" --apply-profile <文件> --test
-2. 报告写入与实测结果。若失败，说明原因并回到取证，不重复盲目写入。
-3. 也可让用户把 JSON 粘贴到主面板「新增」→「JSON 导入」页点「读取并导入」，或用 "--debug-ui" 的「粘贴并测试」，一步完成实测与导入。
-
-【阶段 D：最终交付】
-仅当已完成 dry-run、用户确认读数合理、并明确需要最终配置时，才输出最终 JSON。
-最终输出要求：只输出一个可导入「电量托盘」的 JSON 对象；不要 Markdown、不要解释、JSON 前后不加任何文字；字段与下方模板一致，不添加额外字段。
-
-【最终 JSON 模板】
+【JSON 模板】
 {
   "name": "设备名称", "key": "device_key", "protocol": "hid_feature",
   "enabled": true, "show_in_tray": true, "icon": "device",
   "match": {"vid": 0, "pid": 0, "usage_page": null, "usage": null,
     "interface_number": -1, "product_contains": "", "input_len": 0,
     "output_len": 0, "feature_len": 0},
-  "request": {"bytes_hex": "00 F7 00", "settle_ms": 50,
+  "request": {"bytes_hex": "", "settle_ms": 50,
     "timeout_ms": 1000, "feature_len": 0, "read_len": 0},
-  "response": {"battery_offset": 3, "battery_bytes": 1, "battery_endian": "le",
+  "response": {"battery_offset": -1, "battery_bytes": 1, "battery_endian": "le",
     "battery_mask": 0, "battery_shift": 0, "battery_scale": 1, "battery_adjust": 0,
     "valid_offset": -1, "valid_equals": -1, "online_offset": -1,
     "online_equals": -1, "charging_offset": -1, "charging_mask": 0,
     "charging_equals": 0, "report_id": -1}
 }
-
-【失败与无工具兜底】
-- 证据不足：输出信息确认表、证据表、缺失项、下一步需要用户提供的材料或命令；不要输出最终 JSON。
-- 无工具/无权限：不得伪造实测；输出候选协议、待执行命令、预期记录项和缺失证据。
-- 用户坚持“直接给 JSON”但证据不足：输出缺失项报告，不猜测 JSON。
-- 只有阶段 D 才允许纯 JSON 输出。"##;
+"##;
 
 /// Builds the prompt with the current executable path filled in.
 ///
@@ -887,6 +899,18 @@ const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议�
 /// picked (VID/PID, serial, interfaces); it is inserted right below the target
 /// device line so the AI never has to guess the hardware.
 pub fn make_ai_prompt_with(profile: &DeviceProfile, evidence: &str) -> String {
+    make_ai_prompt_for(profile, evidence, "")
+}
+
+/// Builds the wizard prompt and fills in the percentage the user can see.
+///
+/// `expected_percent` is the number the user typed before copying. An empty
+/// value is stated as missing so the model does not invent one.
+pub fn make_ai_prompt_for(
+    profile: &DeviceProfile,
+    evidence: &str,
+    expected_percent: &str,
+) -> String {
     let vid_pid = if profile.match_.vid > 0 && profile.match_.pid > 0 {
         format!(
             "VID=0x{:04X}, PID=0x{:04X}",
@@ -900,6 +924,20 @@ pub fn make_ai_prompt_with(profile: &DeviceProfile, evidence: &str) -> String {
     } else {
         &profile.name
     };
+    let interface_lock = if profile.match_.interface_number >= 0 {
+        format!(
+            "向导已选定接口 MI={}，protocol={}。不要改 interface_number，除非上一轮失败说明这个接口没有电量报告。",
+            profile.match_.interface_number, profile.protocol
+        )
+    } else {
+        "向导还没有选定接口。先根据接口列表选定一个 MI，写进 interface_number，不要留 -1。"
+            .to_owned()
+    };
+    let expected = if expected_percent.trim().is_empty() {
+        "用户还没填".to_owned()
+    } else {
+        expected_percent.trim().to_owned()
+    };
     let program_path = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "电量托盘.exe".to_owned());
@@ -908,6 +946,8 @@ pub fn make_ai_prompt_with(profile: &DeviceProfile, evidence: &str) -> String {
         .replace("{vid_pid}", &vid_pid)
         .replace("{program_path}", &program_path)
         .replace("{device_block}", evidence.trim())
+        .replace("{interface_lock}", &interface_lock)
+        .replace("{expected_percent}", &expected)
 }
 
 /// Builds the prompt for a profile without extra device evidence.
@@ -958,6 +998,57 @@ mod tests {
         assert!(saved.is_ok(), "save failed: {saved:?}");
         assert_eq!(store.load().get("interval"), Some(&Value::from(300)));
         assert_eq!(load_profiles(&store).len(), 2);
+    }
+
+    #[test]
+    fn save_refuses_a_newer_devices_version() {
+        let temporary = tempfile::tempdir();
+        assert!(temporary.is_ok());
+        let Some(store) = temporary
+            .ok()
+            .map(|dir| ConfigStore::new(dir.path().join("BatteryTray")))
+        else {
+            return;
+        };
+        let saved = save_profiles(&store, &sample_profiles());
+        assert!(saved.is_ok(), "save failed: {saved:?}");
+        assert!(store
+            .update([(
+                "devices_version".to_owned(),
+                Value::from(DEVICES_VERSION + 1),
+            )])
+            .is_ok());
+        let refused = save_profiles(&store, &sample_profiles());
+        assert!(refused.is_err(), "newer schema was overwritten");
+        assert_eq!(load_profiles(&store).len(), 2);
+        assert_eq!(
+            store.load().get("devices_version").and_then(Value::as_u64),
+            Some(DEVICES_VERSION + 1)
+        );
+    }
+
+    #[test]
+    fn protocol_document_keeps_only_shareable_fields() {
+        let profile = &sample_profiles()[1];
+        let document = protocol_document(profile);
+        assert!(document.is_ok(), "export failed: {document:?}");
+        let Some(document) = document.ok() else {
+            return;
+        };
+        let Some(object) = document.as_object() else {
+            return;
+        };
+        assert_eq!(
+            object.get("protocol").and_then(Value::as_str),
+            Some("hid_output_input")
+        );
+        assert!(object.contains_key("match"));
+        assert!(object.contains_key("request"));
+        assert!(object.contains_key("response"));
+        assert!(!object.contains_key("name"));
+        assert!(!object.contains_key("key"));
+        assert!(!object.contains_key("icon"));
+        assert!(!object.contains_key("uid"));
     }
 
     #[test]
@@ -1016,14 +1107,13 @@ mod tests {
     fn prompt_contains_protocol_contract() {
         let prompt = make_ai_prompt(&sample_profiles()[0]);
         for token in [
-            "阶段 A",
+            "读取并导入",
             "battery_offset",
             "bytes_hex",
-            "只有阶段 D 才允许纯 JSON 输出",
-            "https://tool.pudiu.com/zh/hid-usb-test.html",
+            "(byte & charging_mask) == charging_equals",
+            "不要执行 --apply-profile",
             "官方驱动",
-            "--dry-run",
-            "是否合理",
+            "--debug-ui",
             ".exe",
         ] {
             assert!(prompt.contains(token), "missing {token}");
@@ -1032,9 +1122,11 @@ mod tests {
             !prompt.contains("{program_path}") && !prompt.contains("{vid_pid}"),
             "placeholder unresolved"
         );
+        assert!(!prompt.contains("charging_shift"), "prompt invents a field");
+        assert!(!prompt.contains("tool.pudiu.com"), "prompt points off-app");
         assert!(
-            prompt.contains("--debug-ui") && prompt.contains("读取并导入"),
-            "missing current debug/import entry points"
+            !prompt.contains("--dry-run"),
+            "prompt must not drive CLI writes"
         );
         // No machine-specific paths or menu entries that no longer exist.
         assert!(!prompt.contains("C:/Users/"));
@@ -1043,5 +1135,36 @@ mod tests {
         assert!(!prompt.contains("【接口证据】"));
         assert!(!prompt.contains("--catalog"));
         assert!(!prompt.contains("battery-tray-cli"));
+        assert!(
+            !prompt.contains("00 F7 00"),
+            "template teaches a fake request"
+        );
+        assert!(
+            !prompt.contains("\"battery_offset\": 3"),
+            "template teaches a fake offset"
+        );
+        assert!(
+            !prompt.contains("--send"),
+            "prompt must not send the user to the CLI"
+        );
+        assert!(prompt.contains("不要照抄"), "missing copy warning");
+        assert!(
+            prompt.contains("用户还没填"),
+            "missing expected-percent slot"
+        );
+        assert!(
+            !prompt.contains("{interface_lock}") && !prompt.contains("{expected_percent}"),
+            "placeholder unresolved"
+        );
+    }
+
+    #[test]
+    fn prompt_locks_the_selected_interface_and_expected_percent() {
+        let mut profile = sample_profiles()[0].clone();
+        profile.match_.interface_number = 1;
+        let prompt = make_ai_prompt_for(&profile, "", "60");
+        assert!(prompt.contains("向导已选定接口 MI=1"));
+        assert!(prompt.contains("用户看到的电量大约：60"));
+        assert!(!prompt.contains("用户还没填"));
     }
 }

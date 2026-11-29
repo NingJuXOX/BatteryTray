@@ -3,8 +3,8 @@
 //!
 //! Four pages share one window: how to import, which device to analyze, the
 //! prompt/JSON page, and the settings page. The wizard never touches the
-//! configuration until the device has actually reported a battery level, so a
-//! half-finished AI answer cannot pollute the playlist.
+//! configuration until the user confirms the reported percentage matches the
+//! device, so a plausible but wrong 0–100 cannot pollute the playlist.
 
 use super::{init_gui, status_text, theme, Toggle};
 use crate::battery::BatteryReader;
@@ -15,8 +15,8 @@ use crate::platform::hid::WindowsHidBackend;
 use crate::platform::shell;
 use crate::platform::sync::{NamedMutex, EDITOR_MUTEX_NAME};
 use crate::profiles::{
-    load_profiles, make_ai_prompt_with, normalize_profile, save_profiles, validate_profile,
-    DeviceProfile, MAX_PROFILES,
+    load_profiles, make_ai_prompt_for, normalize_profile, protocol_document, save_profiles,
+    validate_profile, DeviceProfile, MAX_PROFILES,
 };
 use crate::protocol::Reading;
 use native_windows_gui as nwg;
@@ -68,10 +68,11 @@ pub fn run(key: Option<String>) -> Result<()> {
         .title(shell::EDITOR_TITLE)
         .size(crate::platform::gui::window_size(780, 640))
         .center(true)
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE)
+        .flags(nwg::WindowFlags::WINDOW)
         .build(&mut window)?;
     theme::apply(&window);
     crate::platform::gui::apply_window_icon(&window);
+    super::show_window(&window);
 
     let title = label(&window, "")?;
     let hint = label(&window, "")?;
@@ -111,6 +112,16 @@ pub fn run(key: Option<String>) -> Result<()> {
         .text("读取并导入")
         .parent(&window)
         .build(&mut test)?;
+    let expected_label = label(&window, "设备上现在大约百分之几")?;
+    let mut expected = nwg::TextInput::default();
+    nwg::TextInput::builder()
+        .parent(&window)
+        .build(&mut expected)?;
+    let mut copy_failure = nwg::Button::default();
+    nwg::Button::builder()
+        .text("复制失败给 AI")
+        .parent(&window)
+        .build(&mut copy_failure)?;
     let mut json_box = nwg::TextBox::default();
     nwg::TextBox::builder()
         .parent(&window)
@@ -169,6 +180,11 @@ pub fn run(key: Option<String>) -> Result<()> {
         .text("删除设备")
         .parent(&window)
         .build(&mut delete)?;
+    let mut export = nwg::Button::default();
+    nwg::Button::builder()
+        .text("导出协议")
+        .parent(&window)
+        .build(&mut export)?;
     let mut cancel = nwg::Button::default();
     nwg::Button::builder()
         .text("取消")
@@ -198,6 +214,9 @@ pub fn run(key: Option<String>) -> Result<()> {
         copy,
         paste,
         test,
+        expected_label,
+        expected,
+        copy_failure,
         json_box,
         name_label,
         name,
@@ -211,6 +230,7 @@ pub fn run(key: Option<String>) -> Result<()> {
         next,
         save,
         delete,
+        export,
         cancel,
         notice,
         timer,
@@ -231,6 +251,7 @@ pub fn run(key: Option<String>) -> Result<()> {
         seed: None,
         pending: None,
         tested: None,
+        probe: None,
         key: editing
             .as_ref()
             .map(|item| item.key.clone())
@@ -276,6 +297,75 @@ pub fn run(key: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// One live read, kept so a wrong or failed result can be copied back to the model.
+#[derive(Clone)]
+struct Probe {
+    json: String,
+    request_hex: String,
+    expected: String,
+    reading: Option<Reading>,
+    rejected: bool,
+}
+
+/// Text the user pastes back to the model after a live read did not match.
+fn failure_packet(
+    expected: &str,
+    request_hex: &str,
+    response_hex: &str,
+    message: &str,
+    tried_json: &str,
+    percent: Option<u8>,
+    rejected: bool,
+) -> String {
+    let seen = if expected.trim().is_empty() {
+        "未填写".to_owned()
+    } else {
+        format!("{}%", expected.trim())
+    };
+    let got = match percent {
+        Some(value) => format!("{value}%"),
+        None => "没有读到 0–100 的电量".to_owned(),
+    };
+    let verdict = if rejected {
+        "用户说这个数字和设备上看到的不一致"
+    } else if percent.is_some() {
+        "用户还没确认"
+    } else {
+        "读取没有得到可用电量"
+    };
+    let request = if request_hex.trim().is_empty() {
+        "没有发出"
+    } else {
+        request_hex.trim()
+    };
+    let response = if response_hex.trim().is_empty() {
+        "没有响应".to_owned()
+    } else {
+        response_hex.trim().to_owned()
+    };
+    let length = if response_hex.trim().is_empty() {
+        0
+    } else {
+        response_hex
+            .split_whitespace()
+            .filter(|part| !part.is_empty())
+            .count()
+    };
+    format!(
+        "这是一次失败的实机读取。请根据下面的原文修正协议，不要猜，不要发明没出现过的字节。\n\n\
+用户看到的电量大约：{seen}\n\
+程序读到：{got}\n\
+结论：{verdict}\n\
+解码说明：{message}\n\
+发出：{request}\n\
+收到：{response}\n\
+响应字节数：{length}\n\n\
+试过的 JSON：\n{json}\n\n\
+只返回修正后的一个 JSON 对象。不要改 interface_number，除非这次响应明确说明选错了接口。",
+        json = tried_json.trim()
+    )
+}
+
 struct EditorState {
     window: nwg::Window,
     title: nwg::Label,
@@ -290,6 +380,9 @@ struct EditorState {
     copy: nwg::Button,
     paste: nwg::Button,
     test: nwg::Button,
+    expected_label: nwg::Label,
+    expected: nwg::TextInput,
+    copy_failure: nwg::Button,
     json_box: nwg::TextBox,
     name_label: nwg::Label,
     name: nwg::TextInput,
@@ -303,6 +396,7 @@ struct EditorState {
     next: nwg::Button,
     save: nwg::Button,
     delete: nwg::Button,
+    export: nwg::Button,
     cancel: nwg::Button,
     notice: nwg::Notice,
     timer: nwg::Timer,
@@ -319,6 +413,7 @@ struct EditorState {
     seed: Option<DeviceProfile>,
     pending: Option<DeviceProfile>,
     tested: Option<DeviceProfile>,
+    probe: Option<Probe>,
     key: String,
     uid: u32,
     icon_kind: String,
@@ -358,12 +453,16 @@ impl EditorState {
             self.paste_json();
         } else if handle == self.test.handle && event == nwg::Event::OnButtonClick {
             self.start_test();
+        } else if handle == self.copy_failure.handle && event == nwg::Event::OnButtonClick {
+            self.copy_failure();
         } else if handle == self.upload.handle && event == nwg::Event::OnButtonClick {
             self.choose_icon();
         } else if handle == self.save.handle && event == nwg::Event::OnButtonClick {
             self.save_device();
         } else if handle == self.delete.handle && event == nwg::Event::OnButtonClick {
             self.delete_device();
+        } else if handle == self.export.handle && event == nwg::Event::OnButtonClick {
+            self.export_protocol();
         } else {
             for (index, (kind, _)) in ICON_CHOICES.iter().enumerate() {
                 if self.icons.get(index).map(|item| item.handle) == Some(handle)
@@ -396,6 +495,14 @@ impl EditorState {
         self.copy.set_visible(json && self.ai_flow);
         self.paste.set_visible(json);
         self.test.set_visible(json);
+        self.expected_label.set_visible(json);
+        self.expected.set_visible(json);
+        self.copy_failure.set_visible(
+            json && self
+                .probe
+                .as_ref()
+                .is_some_and(|item| item.reading.is_some()),
+        );
         self.json_box.set_visible(json);
 
         self.name_label.set_visible(settings);
@@ -413,6 +520,7 @@ impl EditorState {
         self.back.set_visible(pick || json);
         self.save.set_visible(settings);
         self.delete.set_visible(settings && self.editing);
+        self.export.set_visible(settings);
         self.cancel.set_visible(true);
 
         if pick {
@@ -442,9 +550,9 @@ impl EditorState {
             Page::Method => "先选择一种导入方式，两种方式都会验证设备是否真的能读出电量。",
             Page::Pick => "列表每 2 秒自动刷新：可通过拔插设备确认目标设备，刚接入的会标记出来。",
             Page::Json if self.ai_flow => {
-                "把提示词交给 AI，拿回 JSON 粘贴到下面；只有成功读到电量才会进入设置页。"
+                "先填设备上现在大约百分之几，再复制提示词。读到数字后还要你确认和设备一致，才会进入设置。"
             }
-            Page::Json => "粘贴已有的协议 JSON，只有成功读到电量才会进入设置页。",
+            Page::Json => "粘贴协议 JSON。读到数字后还要你确认和设备一致，才会进入设置。",
             Page::Settings => "设置只影响显示方式，协议已在导入时验证通过。",
         };
         self.set_label(&self.hint, hint);
@@ -494,15 +602,18 @@ impl EditorState {
                 crate::place!(self.next, (pad + 96) as i32, action_y, 110, 34);
             }
             Page::Json => {
-                crate::place!(self.copy, pad as i32, 86, 118, 34);
-                crate::place!(self.paste, (pad + 126) as i32, 86, 110, 34);
-                crate::place!(self.test, (pad + 244) as i32, 86, 128, 34);
+                crate::place!(self.expected_label, pad as i32, 86, 220, 28);
+                crate::place!(self.expected, (pad + 224) as i32, 84, 72, 32);
+                crate::place!(self.copy, pad as i32, 124, 118, 34);
+                crate::place!(self.paste, (pad + 126) as i32, 124, 110, 34);
+                crate::place!(self.test, (pad + 244) as i32, 124, 128, 34);
+                crate::place!(self.copy_failure, (pad + 380) as i32, 124, 150, 34);
                 crate::place!(
                     self.json_box,
                     pad as i32,
-                    132,
+                    168,
                     content_w,
-                    (action_y - 132 - 12) as u32
+                    (action_y - 168 - 12) as u32
                 );
                 crate::place!(self.back, pad as i32, action_y, 88, 34);
             }
@@ -545,6 +656,8 @@ impl EditorState {
                     34
                 );
                 crate::place!(self.delete, pad as i32, action_y, 104, 34);
+                let export_x = if self.editing { pad + 112 } else { pad };
+                crate::place!(self.export, export_x as i32, action_y, 104, 34);
             }
         }
         theme::polish(&self.window);
@@ -720,11 +833,38 @@ impl EditorState {
             self.set_status("请先选择目标设备。");
             return;
         };
+        let percent = match self.noted_percent() {
+            Ok(percent) => percent,
+            Err(error) => {
+                self.set_status(&error);
+                return;
+            }
+        };
         self.ensure_identity(&candidate.name);
         let seed = candidate.seed_profile(&self.key, self.uid);
-        let prompt = make_ai_prompt_with(&seed, &candidate.evidence());
+        let prompt = make_ai_prompt_for(&seed, &candidate.evidence(), &percent.to_string());
         nwg::Clipboard::set_data_text(&self.window, &prompt);
-        self.set_status("提示词已复制：含设备名、VID/PID、序列号与全部接口信息。");
+        self.set_status(&format!(
+            "提示词已复制，已写明大约 {percent}%。只粘贴 AI 返回的 JSON，再点读取并导入。"
+        ));
+    }
+
+    /// Copies the shareable protocol of the device on the settings page.
+    fn export_protocol(&self) {
+        let Some(profile) = self.pending.as_ref() else {
+            self.set_status("还没有可导出的协议。");
+            return;
+        };
+        match protocol_document(profile) {
+            Ok(document) => match serde_json::to_string_pretty(&document) {
+                Ok(text) => {
+                    nwg::Clipboard::set_data_text(&self.window, &text);
+                    self.set_status("协议已复制。另一台电脑粘贴后仍须实机读成功才会保存。");
+                }
+                Err(error) => self.set_status(&format!("导出失败：{error}")),
+            },
+            Err(error) => self.set_status(&format!("导出失败：{error}")),
+        }
     }
 
     fn paste_json(&mut self) {
@@ -779,6 +919,59 @@ impl EditorState {
         Ok(profile)
     }
 
+    fn noted_percent(&self) -> std::result::Result<u8, String> {
+        let text = self.expected.text();
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("先填写设备上现在大约百分之几，再复制提示词。".to_owned());
+        }
+        match text.parse::<u8>() {
+            Ok(value) if value <= 100 => Ok(value),
+            _ => Err("大约电量要填 0 到 100 的整数。".to_owned()),
+        }
+    }
+
+    fn record_probe(&mut self, reading: &Reading) {
+        if let Some(probe) = self.probe.as_mut() {
+            probe.reading = Some(reading.clone());
+            return;
+        }
+        self.probe = Some(Probe {
+            json: self.json_box.text(),
+            request_hex: String::new(),
+            expected: self.expected.text(),
+            reading: Some(reading.clone()),
+            rejected: false,
+        });
+    }
+
+    fn copy_failure(&mut self) {
+        let Some(probe) = self.probe.clone() else {
+            self.set_status("还没有失败的读取。");
+            return;
+        };
+        let Some(reading) = probe.reading else {
+            self.set_status("读取还没结束。");
+            return;
+        };
+        let response = reading
+            .detail
+            .get("raw")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let text = failure_packet(
+            &probe.expected,
+            &probe.request_hex,
+            response,
+            &reading.message,
+            &probe.json,
+            reading.percent,
+            probe.rejected,
+        );
+        nwg::Clipboard::set_data_text(&self.window, &text);
+        self.set_status("失败记录已复制。贴回 AI，拿修正后的 JSON 再读一次。");
+    }
+
     fn start_test(&mut self) {
         let profile = match self.build_profile() {
             Ok(profile) => profile,
@@ -790,6 +983,14 @@ impl EditorState {
         if self.busy.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.probe = Some(Probe {
+            json: self.json_box.text(),
+            request_hex: profile.request.bytes_hex.clone(),
+            expected: self.expected.text(),
+            reading: None,
+            rejected: false,
+        });
+        self.copy_failure.set_visible(false);
         self.tested = Some(profile.clone());
         self.test.set_enabled(false);
         self.set_status("正在读取设备电量…");
@@ -822,26 +1023,47 @@ impl EditorState {
             .unwrap_or_default();
         for result in results {
             match result {
-                Ok(reading) => match reading.percent {
-                    Some(percent) => {
-                        let Some(profile) = self.tested.take() else {
+                Ok(reading) => {
+                    self.record_probe(&reading);
+                    if let Some(percent) = reading.percent {
+                        let same = super::confirm_yes(
+                            &self.window,
+                            "核对电量",
+                            &format!(
+                                "读到 {percent}%。和设备上看到的一样吗？\n\n选「否」会留在这一页，可以把报文复制回去给 AI。"
+                            ),
+                        );
+                        if same {
+                            let Some(profile) = self.tested.take() else {
+                                return;
+                            };
+                            self.probe = None;
+                            self.set_status(&format!(
+                                "读取成功：{} {percent}%，请设置显示方式后保存。",
+                                reading.name
+                            ));
+                            self.begin_settings(profile);
                             return;
-                        };
+                        }
+                        if let Some(probe) = self.probe.as_mut() {
+                            probe.rejected = true;
+                        }
                         self.set_status(&format!(
-                            "读取成功：{} {}%，请设置显示方式后保存。",
-                            reading.name, percent
+                            "读到 {percent}%，但和设备上看到的不一致。点「复制失败给 AI」把报文交回去。"
                         ));
-                        self.begin_settings(profile);
+                        self.show_page();
+                        return;
                     }
-                    None => {
-                        let message = if reading.message.is_empty() {
-                            status_text(reading.status).to_owned()
-                        } else {
-                            reading.message.clone()
-                        };
-                        self.set_status(&format!("没有读到电量：{message}"));
-                    }
-                },
+                    let message = if reading.message.is_empty() {
+                        status_text(reading.status).to_owned()
+                    } else {
+                        reading.message.clone()
+                    };
+                    self.set_status(&format!(
+                        "没有读到电量：{message}。点「复制失败给 AI」把报文交回去。"
+                    ));
+                    self.show_page();
+                }
                 Err(error) => self.set_status(&format!("读取失败：{error}")),
             }
         }
@@ -1085,9 +1307,10 @@ fn json_name(text: &str) -> Option<String> {
 /// Merges the protocol part of `json` into the device we already know.
 ///
 /// Everything the wizard discovered from the hardware (key, UID, matched VID/PID
-/// and interface, icon, tray flag) is kept; only `match`, `request` and
-/// `response` come from the AI answer, so a model that hallucinates a different
-/// vendor cannot redirect the query to another device.
+/// and interface, icon, tray flag) is kept. `match`, `request` and `response`
+/// come from the pasted JSON. `protocol` is copied only when it is one of the
+/// supported identifiers, so an exported `hid_output_input` document can
+/// round-trip and an unknown protocol cannot replace the seed.
 fn merge_protocol(seed: &DeviceProfile, json: &str) -> std::result::Result<DeviceProfile, String> {
     let data: Value = serde_json::from_str(json).map_err(|error| {
         format!(
@@ -1109,6 +1332,13 @@ fn merge_protocol(seed: &DeviceProfile, json: &str) -> std::result::Result<Devic
                 return Err(format!("{field} 必须是对象"));
             }
             base_object.insert(field.to_owned(), value.clone());
+        }
+    }
+    if let Some(protocol) = object.get("protocol").and_then(Value::as_str) {
+        if crate::profiles::SUPPORTED_PROTOCOLS.contains(&protocol) {
+            base_object.insert("protocol".to_owned(), Value::String(protocol.to_owned()));
+        } else if !protocol.is_empty() {
+            return Err(format!("不支持的协议：{protocol}"));
         }
     }
     Ok(normalize_profile(&base, Some(&seed.key), Some(seed.uid)))
@@ -1139,6 +1369,35 @@ mod tests {
         assert_eq!(profile.match_.vid, 4660);
         assert_eq!(profile.match_.pid, 22136);
         assert!(crate::profiles::validate_profile(&profile).is_empty());
+    }
+
+    #[test]
+    fn merge_copies_a_supported_protocol() {
+        let seed = crate::profiles::custom_profile("vk_m5", "待定设备", 7);
+        let json = serde_json::json!({
+            "name": "别的名字",
+            "protocol": "hid_output_input",
+            "key": "other",
+            "match": {"vid": 1, "pid": 2},
+            "request": {"bytes_hex": "01 02"},
+            "response": {"battery_offset": 4}
+        })
+        .to_string();
+        let merged = merge_protocol(&seed, &json);
+        assert!(merged.is_ok(), "merge failed: {merged:?}");
+        let Some(profile) = merged.ok() else {
+            return;
+        };
+        assert_eq!(profile.protocol, "hid_output_input");
+        assert_eq!(profile.key, "vk_m5");
+        assert_eq!(profile.name, "待定设备");
+    }
+
+    #[test]
+    fn merge_rejects_an_unknown_protocol() {
+        let seed = crate::profiles::custom_profile("a", "b", 1);
+        let json = r#"{"protocol":"vendor_secret","match":{"vid":1,"pid":2}}"#;
+        assert!(merge_protocol(&seed, json).is_err());
     }
 
     #[test]
@@ -1173,5 +1432,26 @@ mod tests {
         let saved = save_profiles(&store, &profiles);
         assert!(saved.is_ok(), "save failed: {saved:?}");
         assert_eq!(load_profiles(&store).len(), before + 1);
+    }
+
+    #[test]
+    fn failure_packet_carries_the_bytes_and_a_rejected_percent() {
+        let text = super::failure_packet(
+            "60",
+            "00 F7",
+            "00 3C 01",
+            "电量值超出范围：120",
+            "{\"request\":{}}",
+            None,
+            false,
+        );
+        assert!(text.contains("发出：00 F7"));
+        assert!(text.contains("收到：00 3C 01"));
+        assert!(text.contains("响应字节数：3"));
+        assert!(text.contains("大约：60%"));
+        assert!(text.contains("没有读到 0–100"));
+        let rejected = super::failure_packet("60", "00 F7", "00 1E", "ok", "{}", Some(30), true);
+        assert!(rejected.contains("程序读到：30%"));
+        assert!(rejected.contains("不一致"));
     }
 }

@@ -125,12 +125,12 @@ impl Drop for NamedMutex {
         if self.release_on_drop {
             // SAFETY: this owner acquired the mutex and releases it once.
             if let Err(error) = unsafe { ReleaseMutex(self.handle) } {
-                eprintln!("释放互斥体失败：{error}");
+                crate::diag!("释放互斥体失败：{error}");
             }
         }
         // SAFETY: the handle is valid and this Drop is its sole final close.
         if let Err(error) = unsafe { CloseHandle(self.handle) } {
-            eprintln!("关闭互斥体失败：{error}");
+            crate::diag!("关闭互斥体失败：{error}");
         }
     }
 }
