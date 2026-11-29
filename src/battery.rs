@@ -770,27 +770,6 @@ pub fn has_matching_interface(profile: &DeviceProfile, interfaces: &[HidInterfac
     !matching_interfaces(profile, interfaces).is_empty()
 }
 
-/// Returns whether `interface` is a Bluetooth HID node.
-///
-/// USB devices are enumerated as `\\?\hid#vid_1234&pid_5678&mi_02#...`, while a
-/// Bluetooth node carries a service GUID right after `hid#`
-/// (`\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&...`). Windows drops a
-/// Bluetooth node from the device list as soon as the device sleeps, so its
-/// presence says nothing about whether the hardware is still around.
-pub fn is_bluetooth_interface(interface: &HidInterface) -> bool {
-    match interface.path.to_ascii_lowercase().split_once("hid#") {
-        Some((_, rest)) => rest.starts_with('{'),
-        None => false,
-    }
-}
-
-/// Returns whether any interface matched by `profile` is a Bluetooth node.
-pub fn has_bluetooth_interface(profile: &DeviceProfile, interfaces: &[HidInterface]) -> bool {
-    matching_interfaces(profile, interfaces)
-        .iter()
-        .any(|item| is_bluetooth_interface(item))
-}
-
 fn matching_interfaces<'a>(
     profile: &DeviceProfile,
     interfaces: &'a [HidInterface],
