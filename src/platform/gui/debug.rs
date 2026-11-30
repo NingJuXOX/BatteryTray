@@ -30,7 +30,6 @@ pub fn run() -> Result<()> {
         .build(&mut window)?;
     crate::platform::gui::theme::apply(&window);
     crate::platform::gui::apply_window_icon(&window);
-    crate::platform::gui::show_window(&window);
     let mut list = nwg::ListView::default();
     nwg::ListView::builder()
         .parent(&window)
@@ -158,6 +157,7 @@ pub fn run() -> Result<()> {
         state.borrow_mut().handlers.push(handler);
     }
     state.borrow_mut().apply_layout();
+    crate::platform::gui::show_window(&state.borrow().window);
     state.borrow_mut().refresh_interfaces();
     nwg::dispatch_thread_events();
     if let Ok(mut state) = state.try_borrow_mut() {

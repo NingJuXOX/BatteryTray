@@ -44,7 +44,6 @@ pub fn run() -> Result<()> {
         .build(&mut window)?;
     theme::apply(&window);
     crate::platform::gui::apply_window_icon(&window);
-    super::show_window(&window);
 
     // Kept only so the handles stay reachable in this scope; the child windows
     // belong to `window` and are destroyed together with it.
@@ -86,6 +85,7 @@ pub fn run() -> Result<()> {
     crate::place!(open, 24, 254, 150, 32);
     crate::place!(close, 348, 306, 88, 34);
     theme::polish(&window);
+    super::show_window(&window);
 
     let mut handlers = Vec::new();
     let handle = nwg::full_bind_event_handler(&window.handle, move |event, _data, event_handle| {

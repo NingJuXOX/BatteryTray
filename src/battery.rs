@@ -735,7 +735,7 @@ fn decode_with_sleep_fallback(profile: &DeviceProfile, response: &[u8]) -> Readi
         return reading;
     }
     sleeping.status = ReadingStatus::Sleeping;
-    sleeping.message = "设备已休眠，显示接收器报告的最后电量".to_owned();
+    sleeping.message = "设备已休眠，显示接收器报告的最后电量。动一下设备即可重新读取".to_owned();
     sleeping
         .detail
         .insert("online".to_owned(), Value::from(false));

@@ -2,8 +2,10 @@
 //!
 //! One physical receiver exposes several HID interfaces (keyboard, mouse,
 //! vendor collection, ...). The wizard lets the user pick a *device*, so the
-//! interfaces are grouped by their Windows instance id, and the group carries
-//! everything the AI prompt needs to identify the hardware.
+//! interfaces are grouped into one row. A serial number is the best identity.
+//! Devices that do not report one are grouped by VID, PID and product name:
+//! Windows gives every collection its own instance id, and listing those as
+//! separate devices is what made the picker show the same receiver many times.
 
 use crate::battery::HidInterface;
 use crate::platform::hid::enumerate_hid;
@@ -16,9 +18,8 @@ const MAX_PROMPT_INTERFACES: usize = 8;
 /// One physical device with all of its HID interfaces.
 #[derive(Debug, Clone)]
 pub struct DeviceCandidate {
-    /// Identity used to keep the list selection: the serial number when the
-    /// device exposes one (every collection of the same unit repeats it),
-    /// otherwise the Windows instance id.
+    /// Identity used to keep the list selection: VID, PID and serial when the
+    /// device exposes one, otherwise VID, PID and the product name.
     pub id: String,
     /// Windows instance id of the first interface.
     pub instance: String,
@@ -179,19 +180,26 @@ pub fn candidates() -> Result<Vec<DeviceCandidate>> {
 
 /// Identity of a physical device.
 ///
-/// Every top-level collection of one unit reports the same serial, so the serial
-/// is the best identity; devices without one fall back to the instance id of the
-/// HID path, which is what Windows assigns per plugged-in unit.
+/// Every collection of one unit reports the same serial, so the serial is the
+/// best identity. Devices without one cannot use the HID path: each collection
+/// gets a different instance id (`...&0000`, `...&0001`), which split one
+/// receiver into several identical rows. VID, PID and the product name still
+/// tell two different products apart. Two units of the same nameless product
+/// cannot be told apart in this list, so they share a row.
 fn group_key(interface: &HidInterface) -> String {
     let serial = interface.serial.trim();
-    if serial.is_empty() {
-        instance_of(&interface.path)
-    } else {
-        format!(
+    if !serial.is_empty() {
+        return format!(
             "{:04X}:{:04X}:{serial}",
             interface.vendor_id, interface.product_id
-        )
+        );
     }
+    format!(
+        "{:04X}:{:04X}:{}",
+        interface.vendor_id,
+        interface.product_id,
+        display_name(interface).to_lowercase()
+    )
 }
 
 /// Extracts the Windows instance id: the third `#`-separated path segment.
@@ -224,6 +232,96 @@ mod tests {
         let path = r"\\?\hid#vid_374a&pid_a322&mi_01&col02#8&1f4b2c3d&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}";
         assert_eq!(instance_of(path), "8&1f4b2c3d&0&0001");
         assert_eq!(instance_of("no-separators"), "no-separators");
+    }
+
+    #[test]
+    fn collections_of_one_receiver_share_a_row() {
+        let mouse = sample_interface(
+            r"\\?\hid#vid_374a&pid_a322&mi_01&col01#9&2e780d70&0&0000#{guid}",
+            0x374A,
+            0xA322,
+            "VK M5",
+            "",
+            1,
+        );
+        let vendor = sample_interface(
+            r"\\?\hid#vid_374a&pid_a322&mi_02#9&aa0cfae&0&0000#{guid}",
+            0x374A,
+            0xA322,
+            "VK M5",
+            "",
+            2,
+        );
+        let other = sample_interface(
+            r"\\?\hid#vid_374a&pid_a322&mi_00#9&other&0&0000#{guid}",
+            0x374A,
+            0xA322,
+            "Other Mouse",
+            "",
+            0,
+        );
+        assert_eq!(group_key(&mouse), group_key(&vendor));
+        assert_ne!(group_key(&mouse), group_key(&other));
+        let grouped = group_for_test(vec![mouse, vendor, other]);
+        assert_eq!(grouped.len(), 2);
+        let receiver = grouped.iter().find(|item| item.name == "VK M5");
+        assert!(receiver.is_some(), "receiver row missing");
+        if let Some(receiver) = receiver {
+            assert_eq!(receiver.interfaces.len(), 2);
+            assert!(receiver.label(false).contains("2 个接口"));
+        }
+    }
+
+    #[test]
+    fn serial_keeps_two_units_apart() {
+        let left = sample_interface("left", 0x1CA6, 0x300A, "AE64 Pro", "A", 0);
+        let right = sample_interface("right", 0x1CA6, 0x300A, "AE64 Pro", "B", 0);
+        assert_ne!(group_key(&left), group_key(&right));
+    }
+
+    fn sample_interface(
+        path: &str,
+        vid: u16,
+        pid: u16,
+        product: &str,
+        serial: &str,
+        interface_number: i16,
+    ) -> HidInterface {
+        HidInterface {
+            path: path.to_owned(),
+            vendor_id: vid,
+            product_id: pid,
+            product: product.to_owned(),
+            manufacturer: String::new(),
+            serial: serial.to_owned(),
+            usage_page: 1,
+            usage: 6,
+            input_len: 8,
+            output_len: 0,
+            feature_len: 0,
+            interface_number,
+        }
+    }
+
+    fn group_for_test(interfaces: Vec<HidInterface>) -> Vec<DeviceCandidate> {
+        let mut grouped: Vec<DeviceCandidate> = Vec::new();
+        for interface in interfaces {
+            let id = group_key(&interface);
+            match grouped.iter_mut().find(|item| item.id == id) {
+                Some(item) => item.interfaces.push(interface),
+                None => grouped.push(DeviceCandidate {
+                    id,
+                    instance: instance_of(&interface.path),
+                    name: display_name(&interface),
+                    manufacturer: interface.manufacturer.clone(),
+                    serial: interface.serial.clone(),
+                    vid: interface.vendor_id,
+                    pid: interface.product_id,
+                    interfaces: vec![interface],
+                }),
+            }
+        }
+        grouped
     }
 
     #[test]

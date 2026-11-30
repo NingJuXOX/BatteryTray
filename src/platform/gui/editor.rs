@@ -72,7 +72,6 @@ pub fn run(key: Option<String>) -> Result<()> {
         .build(&mut window)?;
     theme::apply(&window);
     crate::platform::gui::apply_window_icon(&window);
-    super::show_window(&window);
 
     let title = label(&window, "")?;
     let hint = label(&window, "")?;
@@ -80,13 +79,13 @@ pub fn run(key: Option<String>) -> Result<()> {
 
     let mut ai = nwg::Button::default();
     nwg::Button::builder()
-        .text("AI 分析")
+        .text(&theme::primary_text("AI 分析"))
         .parent(&window)
         .build(&mut ai)?;
     let ai_hint = label(&window, "复制提示词交给 AI，拿回协议 JSON 后导入")?;
     let mut import = nwg::Button::default();
     nwg::Button::builder()
-        .text("JSON 导入")
+        .text(&theme::ghost_text("JSON 导入"))
         .parent(&window)
         .build(&mut import)?;
     let import_hint = label(&window, "已有协议 JSON，直接粘贴并验证")?;
@@ -99,29 +98,35 @@ pub fn run(key: Option<String>) -> Result<()> {
 
     let mut copy = nwg::Button::default();
     nwg::Button::builder()
-        .text("复制提示词")
+        .text(&theme::ghost_text("复制提示词"))
         .parent(&window)
         .build(&mut copy)?;
     let mut paste = nwg::Button::default();
     nwg::Button::builder()
-        .text("粘贴 JSON")
+        .text(&theme::ghost_text("粘贴 JSON"))
         .parent(&window)
         .build(&mut paste)?;
     let mut test = nwg::Button::default();
     nwg::Button::builder()
-        .text("读取并导入")
+        .text(&theme::primary_text("读取并导入"))
         .parent(&window)
         .build(&mut test)?;
-    let expected_label = label(&window, "设备上现在大约百分之几")?;
+    let expected_label = label(&window, "现在大致的电量")?;
     let mut expected = nwg::TextInput::default();
     nwg::TextInput::builder()
         .parent(&window)
         .build(&mut expected)?;
+    let expected_unit = label(&window, "%")?;
     let mut copy_failure = nwg::Button::default();
     nwg::Button::builder()
-        .text("复制失败给 AI")
+        .text(&theme::ghost_text("复制失败给 AI"))
         .parent(&window)
         .build(&mut copy_failure)?;
+    let mut switch_if = nwg::Button::default();
+    nwg::Button::builder()
+        .text(&theme::ghost_text("换一个接口"))
+        .parent(&window)
+        .build(&mut switch_if)?;
     let mut json_box = nwg::TextBox::default();
     nwg::TextBox::builder()
         .parent(&window)
@@ -149,7 +154,7 @@ pub fn run(key: Option<String>) -> Result<()> {
     }
     let mut upload = nwg::Button::default();
     nwg::Button::builder()
-        .text("上传本地图标…")
+        .text(&theme::ghost_text("上传本地图标…"))
         .parent(&window)
         .build(&mut upload)?;
     let icon_path_label = label(&window, "")?;
@@ -158,36 +163,36 @@ pub fn run(key: Option<String>) -> Result<()> {
 
     let mut back = nwg::Button::default();
     nwg::Button::builder()
-        .text("上一步")
+        .text(&theme::ghost_text("上一步"))
         .parent(&window)
         .build(&mut back)?;
     let mut next = nwg::Button::default();
     nwg::Button::builder()
-        .text("下一步")
+        .text(&theme::primary_text("下一步"))
         .parent(&window)
         .build(&mut next)?;
     let mut save = nwg::Button::default();
     nwg::Button::builder()
-        .text(if mode_edit {
+        .text(&theme::primary_text(if mode_edit {
             "保存"
         } else {
             "保存并添加"
-        })
+        }))
         .parent(&window)
         .build(&mut save)?;
     let mut delete = nwg::Button::default();
     nwg::Button::builder()
-        .text("删除设备")
+        .text(&theme::danger_text("删除设备"))
         .parent(&window)
         .build(&mut delete)?;
     let mut export = nwg::Button::default();
     nwg::Button::builder()
-        .text("导出协议")
+        .text(&theme::ghost_text("导出协议"))
         .parent(&window)
         .build(&mut export)?;
     let mut cancel = nwg::Button::default();
     nwg::Button::builder()
-        .text("取消")
+        .text(&theme::ghost_text("取消"))
         .parent(&window)
         .build(&mut cancel)?;
 
@@ -216,7 +221,9 @@ pub fn run(key: Option<String>) -> Result<()> {
         test,
         expected_label,
         expected,
+        expected_unit,
         copy_failure,
+        switch_if,
         json_box,
         name_label,
         name,
@@ -252,6 +259,7 @@ pub fn run(key: Option<String>) -> Result<()> {
         pending: None,
         tested: None,
         probe: None,
+        awaiting_wake: false,
         key: editing
             .as_ref()
             .map(|item| item.key.clone())
@@ -288,6 +296,7 @@ pub fn run(key: Option<String>) -> Result<()> {
         state.borrow_mut().handlers.push(handler);
     }
     state.borrow_mut().show_page();
+    super::show_window(&state.borrow().window);
     nwg::dispatch_thread_events();
     if let Ok(mut state) = state.try_borrow_mut() {
         state.cleanup();
@@ -382,7 +391,9 @@ struct EditorState {
     test: nwg::Button,
     expected_label: nwg::Label,
     expected: nwg::TextInput,
+    expected_unit: nwg::Label,
     copy_failure: nwg::Button,
+    switch_if: nwg::Button,
     json_box: nwg::TextBox,
     name_label: nwg::Label,
     name: nwg::TextInput,
@@ -414,6 +425,9 @@ struct EditorState {
     pending: Option<DeviceProfile>,
     tested: Option<DeviceProfile>,
     probe: Option<Probe>,
+    /// A silent read: the device may be asleep, so the primary button rereads
+    /// instead of sending the user straight to the AI.
+    awaiting_wake: bool,
     key: String,
     uid: u32,
     icon_kind: String,
@@ -455,6 +469,8 @@ impl EditorState {
             self.start_test();
         } else if handle == self.copy_failure.handle && event == nwg::Event::OnButtonClick {
             self.copy_failure();
+        } else if handle == self.switch_if.handle && event == nwg::Event::OnButtonClick {
+            self.switch_interface_and_read();
         } else if handle == self.upload.handle && event == nwg::Event::OnButtonClick {
             self.choose_icon();
         } else if handle == self.save.handle && event == nwg::Event::OnButtonClick {
@@ -497,12 +513,22 @@ impl EditorState {
         self.test.set_visible(json);
         self.expected_label.set_visible(json);
         self.expected.set_visible(json);
+        self.expected_unit.set_visible(json);
         self.copy_failure.set_visible(
             json && self
                 .probe
                 .as_ref()
-                .is_some_and(|item| item.reading.is_some()),
+                .is_some_and(|item| item.reading.is_some())
+                && !self.awaiting_wake,
         );
+        self.switch_if
+            .set_visible(json && self.awaiting_wake && self.next_interface().is_some());
+        let test_label = if self.awaiting_wake {
+            theme::primary_text("再读一次")
+        } else {
+            theme::primary_text("读取并导入")
+        };
+        self.test.set_text(&test_label);
         self.json_box.set_visible(json);
 
         self.name_label.set_visible(settings);
@@ -550,7 +576,7 @@ impl EditorState {
             Page::Method => "先选择一种导入方式，两种方式都会验证设备是否真的能读出电量。",
             Page::Pick => "列表每 2 秒自动刷新：可通过拔插设备确认目标设备，刚接入的会标记出来。",
             Page::Json if self.ai_flow => {
-                "先填设备上现在大约百分之几，再复制提示词。读到数字后还要你确认和设备一致，才会进入设置。"
+                "读取前先动一下设备。先填现在大致的电量，再复制提示词。读到数字后还要你确认和设备一致，才会进入设置。"
             }
             Page::Json => "粘贴协议 JSON。读到数字后还要你确认和设备一致，才会进入设置。",
             Page::Settings => "设置只影响显示方式，协议已在导入时验证通过。",
@@ -602,12 +628,20 @@ impl EditorState {
                 crate::place!(self.next, (pad + 96) as i32, action_y, 110, 34);
             }
             Page::Json => {
-                crate::place!(self.expected_label, pad as i32, 86, 220, 28);
-                crate::place!(self.expected, (pad + 224) as i32, 84, 72, 32);
+                crate::place!(self.expected_label, pad as i32, 86, 128, 28);
+                crate::place!(self.expected, (pad + 132) as i32, 84, 64, 32);
+                crate::place!(self.expected_unit, (pad + 202) as i32, 86, 24, 28);
                 crate::place!(self.copy, pad as i32, 124, 118, 34);
                 crate::place!(self.paste, (pad + 126) as i32, 124, 110, 34);
                 crate::place!(self.test, (pad + 244) as i32, 124, 128, 34);
-                crate::place!(self.copy_failure, (pad + 380) as i32, 124, 150, 34);
+                crate::place!(self.copy_failure, (pad + 380) as i32, 124, 140, 34);
+                crate::place!(
+                    self.switch_if,
+                    (pad + content_w).saturating_sub(132) as i32,
+                    124,
+                    132,
+                    34
+                );
                 crate::place!(
                     self.json_box,
                     pad as i32,
@@ -693,8 +727,9 @@ impl EditorState {
         };
         self.ensure_identity(&candidate.name);
         self.seed = Some(candidate.seed_profile(&self.key, self.uid));
+        self.awaiting_wake = false;
         self.page = Page::Json;
-        self.set_status("点“复制提示词”，把它连同设备信息一起交给 AI。");
+        self.set_status("");
         self.show_page();
     }
 
@@ -888,7 +923,9 @@ impl EditorState {
             return;
         }
         self.json_box.set_text(candidate);
+        self.awaiting_wake = false;
         self.set_status("已粘贴 JSON，点“读取并导入”开始验证。");
+        self.show_page();
     }
 
     /// Merges the pasted protocol into the selected device and validates it.
@@ -923,12 +960,55 @@ impl EditorState {
         let text = self.expected.text();
         let text = text.trim();
         if text.is_empty() {
-            return Err("先填写设备上现在大约百分之几，再复制提示词。".to_owned());
+            return Err("先填写现在大致的电量，再复制提示词。".to_owned());
         }
         match text.parse::<u8>() {
             Ok(value) if value <= 100 => Ok(value),
             _ => Err("大约电量要填 0 到 100 的整数。".to_owned()),
         }
+    }
+
+    fn next_interface(&self) -> Option<crate::battery::HidInterface> {
+        let candidate = self.candidate.as_ref()?;
+        let current = self.current_interface_number();
+        let start = candidate
+            .interfaces
+            .iter()
+            .position(|item| Some(item.interface_number) == current)
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        candidate
+            .interfaces
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(candidate.interfaces.len())
+            .find(|item| Some(item.interface_number) != current)
+            .cloned()
+    }
+
+    fn current_interface_number(&self) -> Option<i16> {
+        let value: Value = serde_json::from_str(&self.json_box.text()).ok()?;
+        let number = value.pointer("/match/interface_number")?.as_i64()?;
+        let number = i16::try_from(number).ok()?;
+        (number >= 0).then_some(number)
+    }
+
+    fn switch_interface_and_read(&mut self) {
+        let Some(interface) = self.next_interface() else {
+            self.set_status("这台设备没有其他接口可以试。");
+            return;
+        };
+        let Some(text) = retarget_interface(&self.json_box.text(), &interface) else {
+            self.set_status("当前 JSON 无法改接口，请先粘贴一份完整协议。");
+            return;
+        };
+        self.json_box.set_text(&text);
+        self.set_status(&format!(
+            "已改到接口 MI {}，正在再读。",
+            interface.interface_number
+        ));
+        self.start_test();
     }
 
     fn record_probe(&mut self, reading: &Reading) {
@@ -991,9 +1071,15 @@ impl EditorState {
             rejected: false,
         });
         self.copy_failure.set_visible(false);
+        self.switch_if.set_enabled(false);
         self.tested = Some(profile.clone());
         self.test.set_enabled(false);
-        self.set_status("正在读取设备电量…");
+        let reading = if profile.match_.interface_number >= 0 {
+            format!("正在读取接口 MI {}…", profile.match_.interface_number)
+        } else {
+            "正在读取设备电量…".to_owned()
+        };
+        self.set_status(&reading);
         let queue = Arc::clone(&self.queue);
         let busy = Arc::clone(&self.busy);
         let sender = self.notice.sender();
@@ -1010,12 +1096,14 @@ impl EditorState {
         });
         if !started {
             self.test.set_enabled(true);
+            self.switch_if.set_enabled(true);
             self.set_status("无法启动后台读取任务，请稍后重试。");
         }
     }
 
     fn drain_test(&mut self) {
         self.test.set_enabled(true);
+        self.switch_if.set_enabled(true);
         let results = self
             .queue
             .lock()
@@ -1026,6 +1114,7 @@ impl EditorState {
                 Ok(reading) => {
                     self.record_probe(&reading);
                     if let Some(percent) = reading.percent {
+                        self.awaiting_wake = false;
                         let same = super::confirm_yes(
                             &self.window,
                             "核对电量",
@@ -1059,9 +1148,28 @@ impl EditorState {
                     } else {
                         reading.message.clone()
                     };
-                    self.set_status(&format!(
-                        "没有读到电量：{message}。点「复制失败给 AI」把报文交回去。"
-                    ));
+                    let raw = reading
+                        .detail
+                        .get("raw")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    let asleep = raw.is_empty()
+                        || matches!(
+                            reading.status,
+                            crate::protocol::ReadingStatus::Sleeping
+                                | crate::protocol::ReadingStatus::Offline
+                        );
+                    self.awaiting_wake = asleep;
+                    let next = if asleep {
+                        if self.next_interface().is_some() {
+                            "先动一下设备或按一下按键，再点「再读一次」。这个接口一直没报文，可点「换一个接口」。"
+                        } else {
+                            "先动一下设备或按一下按键，再点「再读一次」。"
+                        }
+                    } else {
+                        "点「复制失败给 AI」把报文交回去。"
+                    };
+                    self.set_status(&format!("没有读到电量：{message}。{next}"));
                     self.show_page();
                 }
                 Err(error) => self.set_status(&format!("读取失败：{error}")),
@@ -1344,6 +1452,41 @@ fn merge_protocol(seed: &DeviceProfile, json: &str) -> std::result::Result<Devic
     Ok(normalize_profile(&base, Some(&seed.key), Some(seed.uid)))
 }
 
+/// Points a pasted protocol at another collection of the same device.
+///
+/// The request bytes stay as the AI wrote them. Only the match fields that
+/// select the interface change, so the next read talks to that collection.
+fn retarget_interface(text: &str, interface: &crate::battery::HidInterface) -> Option<String> {
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    let object = value.as_object_mut()?;
+    let match_ = object
+        .entry("match")
+        .or_insert_with(|| serde_json::json!({}));
+    let match_ = match_.as_object_mut()?;
+    match_.insert(
+        "interface_number".to_owned(),
+        serde_json::json!(interface.interface_number),
+    );
+    match_.insert(
+        "usage_page".to_owned(),
+        serde_json::json!(interface.usage_page),
+    );
+    match_.insert("usage".to_owned(), serde_json::json!(interface.usage));
+    match_.insert(
+        "input_len".to_owned(),
+        serde_json::json!(interface.input_len),
+    );
+    match_.insert(
+        "output_len".to_owned(),
+        serde_json::json!(interface.output_len),
+    );
+    match_.insert(
+        "feature_len".to_owned(),
+        serde_json::json!(interface.feature_len),
+    );
+    serde_json::to_string_pretty(&value).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,6 +1499,38 @@ mod tests {
             "response": {"battery_offset": 3}
         })
         .to_string()
+    }
+
+    #[test]
+    fn retarget_changes_only_the_interface_match() {
+        let interface = crate::battery::HidInterface {
+            path: "other".to_owned(),
+            vendor_id: 1,
+            product_id: 2,
+            product: String::new(),
+            manufacturer: String::new(),
+            serial: String::new(),
+            usage_page: 1,
+            usage: 5,
+            input_len: 16,
+            output_len: 0,
+            feature_len: 0,
+            interface_number: 2,
+        };
+        let text = retarget_interface(&sample_json(), &interface);
+        assert!(text.is_some(), "retarget returned nothing");
+        let Some(text) = text else {
+            return;
+        };
+        let parsed = serde_json::from_str::<Value>(&text);
+        assert!(parsed.is_ok(), "retargeted JSON did not parse");
+        let Some(value) = parsed.ok() else {
+            return;
+        };
+        assert_eq!(value["match"]["interface_number"], 2);
+        assert_eq!(value["match"]["usage"], 5);
+        assert_eq!(value["request"]["bytes_hex"], "00 F7");
+        assert_eq!(value["name"], "测试鼠标");
     }
 
     #[test]

@@ -130,7 +130,7 @@ pub(crate) fn status_text(status: crate::protocol::ReadingStatus) -> &'static st
         S::Charging => "充电中",
         S::Offline => "离线",
         S::NotFound => "未找到",
-        S::Sleeping => "休眠",
+        S::Sleeping => "休眠，请唤醒",
         S::Unsupported => "不支持",
         S::Busy => "占用中",
         S::Error => "错误",
@@ -218,19 +218,9 @@ pub(crate) fn apply_window_icon(window: &nwg::Window) {
         };
         let big = big.unwrap_or(small);
         for slot in [ICON_SMALL, ICON_SMALL2] {
-            SendMessageW(
-                hwnd,
-                WM_SETICON,
-                WPARAM(slot as usize),
-                LPARAM(small),
-            );
+            SendMessageW(hwnd, WM_SETICON, WPARAM(slot as usize), LPARAM(small));
         }
-        SendMessageW(
-            hwnd,
-            WM_SETICON,
-            WPARAM(ICON_BIG as usize),
-            LPARAM(big),
-        );
+        SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big));
         SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
         SetClassLongPtrW(hwnd, GCLP_HICON, big);
     }
@@ -238,19 +228,38 @@ pub(crate) fn apply_window_icon(window: &nwg::Window) {
 
 /// Shows a window whose icon was installed by [`apply_window_icon`].
 ///
+/// The window is shown at alpha 0, painted, then revealed. Otherwise Windows
+/// presents one frame of the class brush before the theme runs, which is white.
 /// The Windows 11 taskbar does not notice an icon that arrives after the
-/// button exists. Deleting and adding the button makes it read the slots that
-/// are already filled.
+/// button exists, so the button is recreated after the window is opaque.
 pub(crate) fn show_window(window: &nwg::Window) {
     use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+    };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 
-    window.set_visible(true);
     let Some(raw) = window.handle.hwnd() else {
+        window.set_visible(true);
         return;
     };
     let hwnd = HWND(raw as *mut core::ffi::c_void);
+    let cloaked = cloak(hwnd);
+    window.set_visible(true);
+    // SAFETY: hwnd is a live window of this process. The paint runs while the
+    // window is still fully transparent, so a white erase is not presented.
+    unsafe {
+        _ = RedrawWindow(
+            hwnd,
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
+    if cloaked {
+        reveal(hwnd);
+    }
     // SAFETY: the taskbar list is a process-local COM object created on the
     // GUI thread, which NWG has already initialized. `DeleteTab` on a window
     // that has no button is a no-op; `AddTab` creates one from the icon stored
@@ -269,6 +278,50 @@ pub(crate) fn show_window(window: &nwg::Window) {
             Err(_) => return,
         }
         let _added = taskbar.AddTab(hwnd);
+    }
+}
+
+/// Makes `hwnd` layered and fully transparent. Returns whether that succeeded.
+fn cloak(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
+        WS_EX_LAYERED,
+    };
+
+    // SAFETY: hwnd belongs to this process and has not been shown yet.
+    unsafe {
+        let previous = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(hwnd, GWL_EXSTYLE, previous | WS_EX_LAYERED.0 as i32);
+        if SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_ok() {
+            true
+        } else {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, previous);
+            false
+        }
+    }
+}
+
+/// Shows a window that [`cloak`] hid, and drops the layered style.
+///
+/// Keeping `WS_EX_LAYERED` would hide the drop shadow. The buffer is already
+/// painted, and the class brush is dark, so this reveal is not a white frame.
+fn reveal(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
+        WS_EX_LAYERED,
+    };
+
+    // SAFETY: hwnd is the window cloak() just marked layered.
+    unsafe {
+        if SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).is_err() {
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as i32));
+            return;
+        }
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as i32));
     }
 }
 

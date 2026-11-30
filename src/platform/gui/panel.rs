@@ -45,25 +45,24 @@ pub fn run() -> Result<()> {
         .build(&mut window)?;
     crate::platform::gui::theme::apply(&window);
     crate::platform::gui::apply_window_icon(&window);
-    crate::platform::gui::show_window(&window);
     let mut refresh = nwg::Button::default();
     nwg::Button::builder()
-        .text("刷新")
+        .text(&crate::platform::gui::theme::ghost_text("刷新"))
         .parent(&window)
         .build(&mut refresh)?;
     let mut add = nwg::Button::default();
     nwg::Button::builder()
-        .text("新增")
+        .text(&crate::platform::gui::theme::primary_text("新增"))
         .parent(&window)
         .build(&mut add)?;
     let mut about = nwg::Button::default();
     nwg::Button::builder()
-        .text("关于")
+        .text(&crate::platform::gui::theme::ghost_text("关于"))
         .parent(&window)
         .build(&mut about)?;
     let mut interval_label = nwg::Label::default();
     nwg::Label::builder()
-        .text("刷新间隔")
+        .text("间隔")
         .parent(&window)
         .build(&mut interval_label)?;
     let labels: Vec<String> = INTERVAL_CHOICES
@@ -165,6 +164,9 @@ pub fn run() -> Result<()> {
     }
     state.borrow_mut().apply_layout();
     state.borrow_mut().start();
+    // Shown only after the cards exist and the theme has been applied, so the
+    // first paint is the finished window instead of controls appearing one by one.
+    crate::platform::gui::show_window(&state.borrow().window);
     nwg::dispatch_thread_events();
     if let Ok(mut state) = state.try_borrow_mut() {
         state.cleanup();
@@ -216,27 +218,25 @@ impl PanelState {
         let width = width.max(620);
         let pad = 18_u32;
 
-        let mut x = pad as i32;
-        let y = 12_i32;
-        crate::place!(self.add, x, y, 76, 30);
-        x += 76 + 8;
-        crate::place!(self.refresh, x, y, 76, 30);
-        x += 76 + 16;
-        crate::place!(self.interval_label, x, y + 4, 64, 22);
-        x += 64 + 8;
-        // Combo box height reserves the dropdown area; a short value makes the
-        // interval list impossible to open.
-        crate::place!(self.interval, x, y, 108, 240);
-        x += 108 + 16;
-        crate::place!(self.autostart.button, x, y + 2, 104, 26);
-        x += 104 + 12;
-        // The about button is pinned to the right edge; the hint takes what is
-        // left between the toolbar and that button.
+        let y = 16_i32;
+        let tool_h = 32_i32;
+        crate::place!(self.add, pad as i32, y, 88, tool_h as u32);
+        crate::place!(self.refresh, pad as i32 + 88 + 8, y, 72, tool_h as u32);
+        // Settings sit on the right. The status line is its own row, so it no
+        // longer competes with the buttons for the leftover gap.
         let about_w = 64_i32;
         let about_x = width as i32 - pad as i32 - about_w;
-        crate::place!(self.about, about_x, y, about_w, 30);
-        let hint_w = (about_x - x - 8).max(80) as u32;
-        crate::place!(self.status, x, y + 4, hint_w, 22);
+        crate::place!(self.about, about_x, y, about_w, tool_h as u32);
+        let auto_w = 112_i32;
+        let auto_x = about_x - 12 - auto_w;
+        crate::place!(self.autostart.button, auto_x, y + 3, auto_w, 26);
+        let combo_w = 108_i32;
+        let combo_x = auto_x - 12 - combo_w;
+        // Combo box height reserves the dropdown area; a short value makes the
+        // interval list impossible to open.
+        crate::place!(self.interval, combo_x, y, combo_w, 240);
+        crate::place!(self.interval_label, combo_x - 8 - 40, y + 5, 40, 22);
+        crate::place!(self.status, pad as i32, y + tool_h + 8, width - pad * 2, 18);
 
         self.layout_cards();
         crate::platform::gui::theme::polish(&self.window);
@@ -256,7 +256,8 @@ impl PanelState {
         let min_card_w = 220_u32;
         let columns = ((content_w + gap) / (min_card_w + gap)).clamp(1, 4);
         let card_w = content_w.saturating_sub(gap * (columns - 1)) / columns;
-        let top = 30 + 12 + 14;
+        // Toolbar (16 + 32) plus the status row (8 + 18) plus a gap.
+        let top = 16 + 32 + 8 + 18 + 12;
         let available = height.saturating_sub(top + pad);
         let rows_visible = ((available + gap) / (card_h + gap)).max(1);
         let max_scroll = self

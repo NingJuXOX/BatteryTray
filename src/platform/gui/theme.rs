@@ -57,6 +57,24 @@ pub const BUTTON_ACTIVE_BG: [u8; 3] = [78, 100, 140];
 pub const BUTTON_DISABLED_BG: [u8; 3] = [38, 44, 56];
 /// Button label colour.
 pub const BUTTON_TEXT: [u8; 3] = [240, 245, 252];
+/// Primary action. One per screen, so it is not another blue-grey block.
+pub const PRIMARY_BG: [u8; 3] = [36, 150, 104];
+/// Primary action while pressed.
+pub const PRIMARY_ACTIVE_BG: [u8; 3] = [28, 122, 84];
+/// Primary action label.
+pub const PRIMARY_TEXT: [u8; 3] = [244, 255, 248];
+/// Secondary action: close to the window, not a filled toolbar chip.
+pub const GHOST_BG: [u8; 3] = [36, 44, 58];
+/// Secondary action while pressed.
+pub const GHOST_ACTIVE_BG: [u8; 3] = [50, 60, 78];
+/// Secondary action label.
+pub const GHOST_TEXT: [u8; 3] = [203, 213, 225];
+/// Destructive action. Quieter than the primary green, still distinct.
+pub const DANGER_BG: [u8; 3] = [122, 58, 68];
+/// Destructive action while pressed.
+pub const DANGER_ACTIVE_BG: [u8; 3] = [148, 68, 78];
+/// Destructive action label.
+pub const DANGER_TEXT: [u8; 3] = [255, 236, 238];
 /// Device card surface: lighter than the window, no outline needed.
 pub const CARD_SURFACE: [u8; 3] = [42, 50, 66];
 /// Toggle box while the switch is off.
@@ -74,6 +92,52 @@ pub(crate) fn toggle_text(on: bool, label: &str) -> String {
 
 /// First character of an icon tile's text.
 pub(crate) const ICON_MARK: char = '\u{2}';
+/// First character of a primary action's text.
+pub(crate) const PRIMARY_MARK: char = '\u{3}';
+/// First character of a secondary action's text.
+pub(crate) const GHOST_MARK: char = '\u{4}';
+/// First character of a destructive action's text.
+pub(crate) const DANGER_MARK: char = '\u{5}';
+
+/// Marks a button as the one action this screen is asking for.
+pub(crate) fn primary_text(label: &str) -> String {
+    format!("{PRIMARY_MARK}{label}")
+}
+
+/// Marks a button as a secondary action.
+pub(crate) fn ghost_text(label: &str) -> String {
+    format!("{GHOST_MARK}{label}")
+}
+
+/// Marks a button as a destructive action.
+pub(crate) fn danger_text(label: &str) -> String {
+    format!("{DANGER_MARK}{label}")
+}
+
+/// Role encoded in a button label, and the label the user should see.
+pub(crate) fn button_role(text: &str) -> (ButtonRole, &str) {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(PRIMARY_MARK) => (ButtonRole::Primary, chars.as_str()),
+        Some(GHOST_MARK) => (ButtonRole::Ghost, chars.as_str()),
+        Some(DANGER_MARK) => (ButtonRole::Danger, chars.as_str()),
+        _ => (ButtonRole::Normal, text),
+    }
+}
+
+/// Which fill an ordinary push button uses. Cards, toggles and icon tiles are
+/// not roles: they have their own painters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ButtonRole {
+    /// Unmarked. About and debug keep this blue-grey.
+    Normal,
+    /// The action the screen is asking for.
+    Primary,
+    /// Everything else the user might press.
+    Ghost,
+    /// Delete, and only delete.
+    Danger,
+}
 
 /// Encodes an icon tile: which built-in shape it shows, whether it is the
 /// selected one, and the caption underneath.
@@ -537,32 +601,46 @@ fn draw_button(lparam: isize) {
         // fields; anything else is an ordinary toolbar button.
         let mut card_label = [0u16; 256];
         let card_length = GetWindowTextW(item.hwndItem, &mut card_label);
-        if card_length > 0 {
-            let length = (card_length as usize).min(card_label.len());
-            let text = String::from_utf16_lossy(&card_label[..length]);
-            if text.starts_with(TOGGLE_MARK) {
-                draw_toggle(item, &text);
-                return;
-            }
-            if text.starts_with(ICON_MARK) {
-                draw_icon_tile(item, &text);
-                return;
-            }
-            if text.contains('\n') {
-                draw_card(item, &text);
-                return;
-            }
+        let length = (card_length as usize).min(card_label.len());
+        let text = String::from_utf16_lossy(&card_label[..length]);
+        if text.starts_with(TOGGLE_MARK) {
+            draw_toggle(item, &text);
+            return;
         }
+        if text.starts_with(ICON_MARK) {
+            draw_icon_tile(item, &text);
+            return;
+        }
+        if text.contains('\n') {
+            draw_card(item, &text);
+            return;
+        }
+        let (role, label) = button_role(&text);
         let disabled = item.itemState.0 & 0x0004 != 0; // ODS_DISABLED
         let pressed = item.itemState.0 & 0x0001 != 0; // ODS_SELECTED
-        let background = if disabled {
-            BUTTON_DISABLED_BG
-        } else if pressed {
-            BUTTON_ACTIVE_BG
+        let (background, foreground) = if disabled {
+            (BUTTON_DISABLED_BG, MUTED)
         } else {
-            BUTTON_BG
+            match role {
+                ButtonRole::Primary => (
+                    if pressed {
+                        PRIMARY_ACTIVE_BG
+                    } else {
+                        PRIMARY_BG
+                    },
+                    PRIMARY_TEXT,
+                ),
+                ButtonRole::Ghost => (if pressed { GHOST_ACTIVE_BG } else { GHOST_BG }, GHOST_TEXT),
+                ButtonRole::Danger => (
+                    if pressed { DANGER_ACTIVE_BG } else { DANGER_BG },
+                    DANGER_TEXT,
+                ),
+                ButtonRole::Normal => (
+                    if pressed { BUTTON_ACTIVE_BG } else { BUTTON_BG },
+                    BUTTON_TEXT,
+                ),
+            }
         };
-        let foreground = if disabled { MUTED } else { BUTTON_TEXT };
 
         // Erase the full rectangle with the window tone so nothing stale stays
         // in the corners that the rounded fill leaves untouched.
@@ -599,18 +677,11 @@ fn draw_button(lparam: isize) {
             Some(SelectObject(item.hDC, HGDIOBJ(font.0)))
         };
 
-        let mut label = [0u16; 256];
-        let length = GetWindowTextW(item.hwndItem, &mut label);
-        if length > 0 {
-            let length = (length as usize).min(label.len());
+        if !label.is_empty() {
+            let mut wide: Vec<u16> = label.encode_utf16().collect();
             let mut rect = item.rcItem;
-            // DT_CENTER | DT_VCENTER | DT_SINGLELINE
-            _ = DrawTextW(
-                item.hDC,
-                &mut label[..length],
-                &mut rect,
-                DRAW_TEXT_FORMAT(1 | 4 | 32),
-            );
+            // DT_CENTER | DT_VCENTER | DT_SINGLELINE. The role mark is not drawn.
+            _ = DrawTextW(item.hDC, &mut wide, &mut rect, DRAW_TEXT_FORMAT(1 | 4 | 32));
         }
         if let Some(previous) = previous {
             _ = SelectObject(item.hDC, previous);
@@ -844,6 +915,75 @@ fn strip_borders(hwnd: HWND) {
     }
 }
 
+unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // A single-line edit draws its light frame in WM_NCPAINT, and Windows 11
+    // also strokes a 1px border inside the client. Covering that ring with the
+    // field colour is the only way the white edge actually disappears.
+    if msg == WM_NCPAINT {
+        flatten_edit_frame(hwnd);
+        return LRESULT(0);
+    }
+    // SAFETY: forwarding the exact message to the previous procedure is what a
+    // subclass does; the handle is the same window.
+    let result = unsafe { CallWindowProcW(original_proc(hwnd), hwnd, msg, w, l) };
+    if msg == WM_PAINT {
+        flatten_edit_frame(hwnd);
+    }
+    result
+}
+
+/// Paints over the light ring around a single-line edit without touching the text.
+fn flatten_edit_frame(hwnd: HWND) {
+    // SAFETY: hwnd is the live control inside its own paint path; the window DC
+    // is released before returning.
+    unsafe {
+        let mut frame = RECT::default();
+        if GetWindowRect(hwnd, &mut frame).is_err() {
+            return;
+        }
+        let width = frame.right - frame.left;
+        let height = frame.bottom - frame.top;
+        if width <= 4 || height <= 4 {
+            return;
+        }
+        let hdc = GetWindowDC(hwnd);
+        if hdc.0.is_null() {
+            return;
+        }
+        let brush = HBRUSH(card_brush() as *mut core::ffi::c_void);
+        let thickness = 2;
+        for rect in [
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: thickness,
+            },
+            RECT {
+                left: 0,
+                top: height - thickness,
+                right: width,
+                bottom: height,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: thickness,
+                bottom: height,
+            },
+            RECT {
+                left: width - thickness,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+        ] {
+            _ = FillRect(hdc, &rect, brush);
+        }
+        ReleaseDC(hwnd, hdc);
+    }
+}
+
 unsafe extern "system" fn combo_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // A combo box draws its light 3D frame in the non-client area, which is
     // (re)painted by its own WM_NCPAINT - after our WM_PAINT overpaint. Taking
@@ -1001,7 +1141,29 @@ pub fn apply(window: &nwg::Window) {
     // returned handle is only a thin, non-Drop marker, so dropping it here is
     // enough and does not unbind the hook.
     drop(hook);
+    // The system paints the class brush before our erase handler runs. Leaving
+    // it as COLOR_WINDOW is the white frame on open.
+    install_class_background(window);
     apply_dwm(window);
+}
+
+/// Points the window class at the dark background brush.
+///
+/// The brush is process-owned and must outlive the class. Every top-level
+/// window shares NWG's class, and they all use the same surface.
+fn install_class_background(window: &nwg::Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SetClassLongPtrW, GCLP_HBRBACKGROUND};
+
+    let Some(raw) = window.handle.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    let brush = window_brush();
+    // SAFETY: hwnd belongs to this process. The brush is kept in a OnceLock.
+    unsafe {
+        SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush);
+    }
 }
 
 /// Windows 11: dark immersive caption bar, matching border, rounded corners.
@@ -1171,7 +1333,7 @@ pub(crate) fn round_region(width: i32, height: i32, radius: i32) -> Option<Round
 /// the window is resized (and DPI-scaled radii stay correct).
 pub fn polish(window: &nwg::Window) {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::EnumChildWindows;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, IsWindowVisible};
 
     let Some(raw) = window.handle.hwnd() else {
         return;
@@ -1226,14 +1388,28 @@ pub fn polish(window: &nwg::Window) {
                 subclass(child, Some(combo_proc));
             }
             if name == "Edit" {
-                // Multiline editors draw system scrollbars; Windows 11 honours
-                // this theme class and paints them dark.
-                let class: Vec<u16> = "DarkMode_Explorer"
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                if SetWindowTheme(child, PCWSTR(class.as_ptr()), PCWSTR::null()).is_err() {
-                    // Older systems keep the light scrollbars.
+                // The sunken client edge is a light frame that colour messages
+                // never cover. Single-line fields also keep a themed border
+                // unless visual styles are turned off.
+                strip_borders(child);
+                let multiline = style & 0x0004 != 0;
+                if multiline {
+                    // Multiline editors draw system scrollbars; Windows 11
+                    // honours this theme class and paints them dark.
+                    let class: Vec<u16> = "DarkMode_Explorer"
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    if SetWindowTheme(child, PCWSTR(class.as_ptr()), PCWSTR::null()).is_err() {
+                        // Older systems keep the light scrollbars.
+                    }
+                } else {
+                    let empty = [0u16; 1];
+                    let empty = PCWSTR(empty.as_ptr());
+                    if SetWindowTheme(child, empty, empty).is_err() {
+                        // The frame overpaint below still covers the light edge.
+                    }
+                    subclass(child, Some(edit_proc));
                 }
             }
             if matches!(name, "ComboBox" | "SysListView32" | "SysHeader32") {
@@ -1314,6 +1490,11 @@ pub fn polish(window: &nwg::Window) {
         if !EnumChildWindows(hwnd, Some(visit), LPARAM(radius)).as_bool() {
             crate::diag!("控件圆角应用失败");
         }
+        // A hidden window has nothing on screen to correct. Repainting it here
+        // only delays the first show; the show itself paints once.
+        if !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
         // Reshaping a child clips its *future* painting only: the light system
         // frame it drew before the region existed would stay on screen at the
         // clipped corners forever, and a control that moved while hidden keeps
@@ -1339,6 +1520,23 @@ mod card_tests {
         assert!(!card_font(&NAME_FONT, 14.0, 400).0.is_null());
         assert!(!card_font(&PERCENT_FONT, 27.0, 700).0.is_null());
         assert!(!card_font(&STATUS_FONT, 11.0, 400).0.is_null());
+    }
+
+    #[test]
+    fn button_role_strips_the_mark() {
+        assert_eq!(button_role("新增"), (ButtonRole::Normal, "新增"));
+        assert_eq!(
+            button_role(&primary_text("新增")),
+            (ButtonRole::Primary, "新增")
+        );
+        assert_eq!(
+            button_role(&ghost_text("刷新")),
+            (ButtonRole::Ghost, "刷新")
+        );
+        assert_eq!(
+            button_role(&danger_text("删除设备")),
+            (ButtonRole::Danger, "删除设备")
+        );
     }
 
     #[test]
