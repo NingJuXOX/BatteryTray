@@ -479,6 +479,8 @@ impl EditorState {
             self.delete_device();
         } else if handle == self.export.handle && event == nwg::Event::OnButtonClick {
             self.export_protocol();
+        } else if handle == self.tray.button.handle && event == nwg::Event::OnButtonClick {
+            self.tray.flip();
         } else {
             for (index, (kind, _)) in ICON_CHOICES.iter().enumerate() {
                 if self.icons.get(index).map(|item| item.handle) == Some(handle)
