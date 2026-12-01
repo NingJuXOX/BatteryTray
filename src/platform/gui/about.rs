@@ -85,7 +85,7 @@ pub fn run() -> Result<()> {
     crate::place!(open, 24, 254, 150, 32);
     crate::place!(close, 348, 306, 88, 34);
     theme::polish(&window);
-    super::show_window(&window);
+    super::show_fading(&window);
 
     let mut handlers = Vec::new();
     let handle = nwg::full_bind_event_handler(&window.handle, move |event, _data, event_handle| {

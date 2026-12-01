@@ -1,6 +1,7 @@
 //! Native Windows panels: compact battery list, add-device wizard and HID debugger.
 
 mod about;
+mod d2d;
 mod debug;
 mod editor;
 mod panel;
@@ -81,7 +82,7 @@ pub(crate) fn confirm_yes(window: &nwg::Window, title: &str, message: &str) -> b
 ///
 /// A native check box always paints its box white, and the colour cannot be
 /// overridden, so a plain push button carries the state instead: the label is
-/// encoded into the button text and `theme` draws a rounded box plus the label.
+/// encoded into the button text and `theme` draws a small switch plus the label.
 pub(crate) struct Toggle {
     pub(crate) button: nwg::Button,
     label: String,
@@ -276,6 +277,43 @@ pub(crate) fn show_window(window: &nwg::Window) {
         match taskbar.DeleteTab(hwnd) {
             Ok(()) => {}
             Err(_) => return,
+        }
+        let _added = taskbar.AddTab(hwnd);
+    }
+}
+
+/// Fades a window in over 0.2 seconds. The panel paints its own open motion, so
+/// this is for the editor, about, and debug windows, which are still native
+/// controls and have no card animation of their own.
+pub(crate) fn show_fading(window: &nwg::Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+    use windows::Win32::UI::WindowsAndMessaging::{AnimateWindow, AW_ACTIVATE, AW_BLEND};
+
+    let Some(raw) = window.handle.hwnd() else {
+        window.set_visible(true);
+        return;
+    };
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    // SAFETY: hwnd is a hidden window of this process. The call fades it in and
+    // pumps messages for the duration.
+    if unsafe { AnimateWindow(hwnd, 200, AW_ACTIVATE | AW_BLEND) }.is_err() {
+        window.set_visible(true);
+    }
+    // SAFETY: same taskbar refresh as show_window. The button is created after
+    // the fade so it picks up the window icon.
+    unsafe {
+        let Ok(taskbar) =
+            CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+        if taskbar.HrInit().is_err() {
+            return;
+        }
+        if taskbar.DeleteTab(hwnd).is_err() {
+            return;
         }
         let _added = taskbar.AddTab(hwnd);
     }

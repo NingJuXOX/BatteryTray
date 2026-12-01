@@ -10,11 +10,13 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
+    CombineRgn, CreateEllipticRgn, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn,
+    CreateSolidBrush, DeleteObject,
+    DrawTextW,
     FillRect, FillRgn, GetWindowDC, InvalidateRect, LineTo, MoveToEx, RedrawWindow, ReleaseDC,
     SelectObject, SetBkColor, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, HBRUSH, HDC, HFONT, HGDIOBJ, OPAQUE, PS_SOLID,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RGN_DIFF, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -77,10 +79,8 @@ pub const DANGER_ACTIVE_BG: [u8; 3] = [148, 68, 78];
 pub const DANGER_TEXT: [u8; 3] = [255, 236, 238];
 /// Device card surface: lighter than the window, no outline needed.
 pub const CARD_SURFACE: [u8; 3] = [42, 50, 66];
-/// Toggle box while the switch is off.
+/// Switch track while the switch is off.
 pub const CHECK_BOX_BG: [u8; 3] = [64, 80, 112];
-/// Toggle box while the switch is on.
-pub const CHECK_BOX_ON: [u8; 3] = [86, 128, 214];
 /// First character of a toggle button's text; it marks the button as an on/off
 /// switch so the custom paint knows to draw a box instead of a label only.
 pub(crate) const TOGGLE_MARK: char = '\u{1}';
@@ -143,6 +143,24 @@ pub(crate) enum ButtonRole {
 /// selected one, and the caption underneath.
 pub(crate) fn icon_text(kind: &str, selected: bool, label: &str) -> String {
     format!("{ICON_MARK}{kind}\n{}\n{label}", u8::from(selected))
+}
+
+/// Centers the text of a single-line edit. The number fields are only two
+/// digits wide, and the default left alignment leaves them looking unfinished.
+pub(crate) fn center_edit(control: &nwg::ControlHandle) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_STYLE};
+    const ES_CENTER: i32 = 0x0001;
+    let Some(raw) = control.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    // SAFETY: the handle belongs to a live edit control created by this process.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+    // SAFETY: only the alignment bit is added; the rest of the style is kept.
+    unsafe {
+        SetWindowLongW(hwnd, GWL_STYLE, style | ES_CENTER);
+    }
 }
 
 /// Corner radius shared by buttons and fields, in logical pixels.
@@ -280,6 +298,10 @@ fn draw_text_line(hdc: HDC, text: &str, rect: &mut RECT, font: HFONT, color: [u8
 fn draw_glyph(hdc: HDC, kind: &str, x: i32, y: i32, size: i32, background: [u8; 3]) {
     let size = size.clamp(8, 256);
     let image = crate::icon::device_glyph_rgba(kind, size as u32, TEXT);
+    blit_rgba(hdc, &image, x, y, background);
+}
+
+fn blit_rgba(hdc: HDC, image: &image::RgbaImage, x: i32, y: i32, background: [u8; 3]) {
     let width = image.width() as i32;
     let height = image.height() as i32;
     let mut bits: Vec<u8> = Vec::with_capacity(image.as_raw().len());
@@ -327,8 +349,9 @@ fn draw_glyph(hdc: HDC, kind: &str, x: i32, y: i32, size: i32, background: [u8; 
 /// Draws one device card: a rounded, borderless colour block containing the
 /// tray-style device silhouette, the name, the percentage and a status line.
 ///
-/// Card buttons encode their data as four newline-separated fields so the
-/// drawing stays inside this module and no extra child controls are needed.
+/// Card buttons encode their data as newline-separated fields so the drawing
+/// stays inside this module and no extra child controls are needed. The fifth
+/// field, when present, is a custom image path.
 fn draw_card(item: &DRAWITEMSTRUCT, text: &str) {
     let hdc = item.hDC;
     let r = item.rcItem;
@@ -342,6 +365,7 @@ fn draw_card(item: &DRAWITEMSTRUCT, text: &str) {
         .unwrap_or(-1);
     let status = parts.next().unwrap_or("");
     let kind = parts.next().unwrap_or("device");
+    let custom = parts.next().unwrap_or("").trim();
 
     // SAFETY: hdc belongs to the control being drawn; all rectangles are
     // derived from its own rcItem and every brush/font is process-lifetime.
@@ -371,7 +395,17 @@ fn draw_card(item: &DRAWITEMSTRUCT, text: &str) {
         let glyph_size = px(44.0);
         let glyph_x = r.left + px(18.0);
         let glyph_y = r.top + ((r.bottom - r.top) - glyph_size) / 2;
-        draw_glyph(hdc, kind, glyph_x, glyph_y, glyph_size, CARD_SURFACE);
+        if custom.is_empty() {
+            draw_glyph(hdc, kind, glyph_x, glyph_y, glyph_size, CARD_SURFACE);
+        } else {
+            match crate::icon::custom_glyph_rgba(
+                std::path::Path::new(custom),
+                glyph_size.clamp(8, 256) as u32,
+            ) {
+                Ok(image) => blit_rgba(hdc, &image, glyph_x, glyph_y, CARD_SURFACE),
+                Err(_) => draw_glyph(hdc, "device", glyph_x, glyph_y, glyph_size, CARD_SURFACE),
+            }
+        }
 
         let text_x = r.left + px(74.0);
         let mut name_rect = RECT {
@@ -431,7 +465,7 @@ fn draw_card(item: &DRAWITEMSTRUCT, text: &str) {
     }
 }
 
-/// Draws a toggle button: a rounded on/off box followed by its label.
+/// Draws a toggle as a small switch: a pill track, a round knob, then the label.
 ///
 /// The state lives in the button text (see `toggle_text`), so no native check
 /// box is involved - the system would always paint that one white.
@@ -448,50 +482,58 @@ fn draw_toggle(item: &DRAWITEMSTRUCT, text: &str) {
     // from its own rcItem; brushes and fonts live for the process lifetime.
     unsafe {
         _ = FillRect(hdc, &r, HBRUSH(window_brush() as *mut core::ffi::c_void));
-        if pressed {
-            let diameter = px(CORNER_RADIUS) * 2;
-            let region =
-                CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, diameter, diameter);
-            _ = FillRgn(hdc, region, handle_brush(brush(&BUTTON_BRUSH, BUTTON_BG)));
-            _ = DeleteObject(HGDIOBJ(region.0));
-        }
 
-        let size = px(16.0).max(12);
+        let track_w = px(28.0).max(22);
+        let track_h = px(16.0).max(12);
         let left = r.left + px(2.0);
-        let top = r.top + ((r.bottom - r.top) - size) / 2;
-        let diameter = px(4.0) * 2;
-        let region = CreateRoundRectRgn(
+        let top = r.top + ((r.bottom - r.top) - track_h) / 2;
+        let track = CreateRoundRectRgn(
             left,
             top,
-            left + size + 1,
-            top + size + 1,
-            diameter,
-            diameter,
+            left + track_w + 1,
+            top + track_h + 1,
+            track_h,
+            track_h,
         );
         let fill = if disabled {
             brush(&DISABLED_BRUSH, BUTTON_DISABLED_BG)
         } else if on {
-            brush(&CHECK_ON_BRUSH, CHECK_BOX_ON)
+            brush(
+                &SWITCH_ON_BRUSH,
+                if pressed {
+                    PRIMARY_ACTIVE_BG
+                } else {
+                    PRIMARY_BG
+                },
+            )
         } else {
-            brush(&CHECK_OFF_BRUSH, CHECK_BOX_BG)
+            brush(
+                &CHECK_OFF_BRUSH,
+                if pressed {
+                    GHOST_ACTIVE_BG
+                } else {
+                    CHECK_BOX_BG
+                },
+            )
         };
-        _ = FillRgn(hdc, region, handle_brush(fill));
-        _ = DeleteObject(HGDIOBJ(region.0));
+        _ = FillRgn(hdc, track, handle_brush(fill));
+        _ = DeleteObject(HGDIOBJ(track.0));
 
-        if on && !disabled {
-            let pen = CreatePen(PS_SOLID, px(1.6).max(2), colorref(BUTTON_TEXT));
-            let previous = SelectObject(hdc, HGDIOBJ(pen.0));
-            let edge = f64::from(size);
-            let point = |fx: f64, fy: f64| (left + (edge * fx) as i32, top + (edge * fy) as i32);
-            let (start_x, start_y) = point(0.24, 0.50);
-            let (mid_x, mid_y) = point(0.43, 0.70);
-            let (end_x, end_y) = point(0.77, 0.29);
-            _ = MoveToEx(hdc, start_x, start_y, None);
-            _ = LineTo(hdc, mid_x, mid_y);
-            _ = LineTo(hdc, end_x, end_y);
-            _ = SelectObject(hdc, previous);
-            _ = DeleteObject(HGDIOBJ(pen.0));
-        }
+        let knob = px(12.0).max(8);
+        let inset = px(2.0).max(1);
+        let knob_x = if on {
+            left + track_w - inset - knob
+        } else {
+            left + inset
+        };
+        let knob_y = top + (track_h - knob) / 2;
+        let knob_region = CreateEllipticRgn(knob_x, knob_y, knob_x + knob + 1, knob_y + knob + 1);
+        _ = FillRgn(
+            hdc,
+            knob_region,
+            handle_brush(brush(&SWITCH_KNOB_BRUSH, BUTTON_TEXT)),
+        );
+        _ = DeleteObject(HGDIOBJ(knob_region.0));
 
         let font = SendMessageW(item.hwndItem, WM_GETFONT, WPARAM(0), LPARAM(0));
         let font = HFONT(font.0 as *mut core::ffi::c_void);
@@ -505,7 +547,7 @@ fn draw_toggle(item: &DRAWITEMSTRUCT, text: &str) {
             _ = SetBkMode(hdc, TRANSPARENT);
             _ = SetTextColor(hdc, colorref(if disabled { MUTED } else { TEXT }));
             let mut text_rect = RECT {
-                left: left + size + px(8.0),
+                left: left + track_w + px(8.0),
                 top: r.top,
                 right: r.right,
                 bottom: r.bottom,
@@ -838,7 +880,8 @@ fn draw_combo(lparam: isize) {
 /// Original window procedure of every subclassed control, keyed by HWND.
 static SUBCLASSED: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
 static CHECK_OFF_BRUSH: OnceLock<isize> = OnceLock::new();
-static CHECK_ON_BRUSH: OnceLock<isize> = OnceLock::new();
+static SWITCH_ON_BRUSH: OnceLock<isize> = OnceLock::new();
+static SWITCH_KNOB_BRUSH: OnceLock<isize> = OnceLock::new();
 
 fn subclassed() -> &'static Mutex<HashMap<isize, isize>> {
     SUBCLASSED.get_or_init(|| Mutex::new(HashMap::new()))
@@ -932,10 +975,15 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     result
 }
 
-/// Paints over the light ring around a single-line edit without touching the text.
+/// Covers the light frame of a single-line edit without squaring its corners.
+///
+/// A square 2px strip cuts the curve, which is what made the short toolbar
+/// fields look notched. The pixels outside the rounded shape are painted with
+/// the window colour, and only a rounded ring covers the system border, so the
+/// text in the middle is left alone.
 fn flatten_edit_frame(hwnd: HWND) {
     // SAFETY: hwnd is the live control inside its own paint path; the window DC
-    // is released before returning.
+    // is released and every region is deleted before returning.
     unsafe {
         let mut frame = RECT::default();
         if GetWindowRect(hwnd, &mut frame).is_err() {
@@ -950,37 +998,35 @@ fn flatten_edit_frame(hwnd: HWND) {
         if hdc.0.is_null() {
             return;
         }
-        let brush = HBRUSH(card_brush() as *mut core::ffi::c_void);
-        let thickness = 2;
-        for rect in [
-            RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: thickness,
-            },
-            RECT {
-                left: 0,
-                top: height - thickness,
-                right: width,
-                bottom: height,
-            },
-            RECT {
-                left: 0,
-                top: 0,
-                right: thickness,
-                bottom: height,
-            },
-            RECT {
-                left: width - thickness,
-                top: 0,
-                right: width,
-                bottom: height,
-            },
-        ] {
-            _ = FillRect(hdc, &rect, brush);
+        let radius = px(FIELD_RADIUS).clamp(1, height / 2);
+        let diameter = radius.saturating_mul(2);
+        let round = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        let full = CreateRectRgn(0, 0, width, height);
+        if !round.0.is_null() && !full.0.is_null() {
+            // Corners outside the curve must match the window, not the old square fill.
+            _ = CombineRgn(full, full, round, RGN_DIFF);
+            _ = FillRgn(hdc, full, handle_brush(window_brush()));
         }
-        ReleaseDC(hwnd, hdc);
+        let inset = 2;
+        let inner_radius = (radius - inset).max(1);
+        let inner = CreateRoundRectRgn(
+            inset,
+            inset,
+            width + 1 - inset,
+            height + 1 - inset,
+            inner_radius.saturating_mul(2),
+            inner_radius.saturating_mul(2),
+        );
+        if !round.0.is_null() && !inner.0.is_null() {
+            _ = CombineRgn(round, round, inner, RGN_DIFF);
+            _ = FillRgn(hdc, round, handle_brush(card_brush()));
+        }
+        for region in [round, full, inner] {
+            if !region.0.is_null() {
+                _ = DeleteObject(HGDIOBJ(region.0));
+            }
+        }
+        _ = ReleaseDC(hwnd, hdc);
     }
 }
 
@@ -1289,7 +1335,10 @@ pub fn style_list(list: &nwg::ListView) {
 /// the grown button.
 pub(crate) fn wants_rounded_region(class_name: &str, style: u32) -> bool {
     match class_name {
-        "SysListView32" | "Edit" => true,
+        // A single-line edit paints its own corners. A window region would clip
+        // them away and leave the light frame stuck in the curve.
+        "SysListView32" => true,
+        "Edit" => style & 0x0004 != 0,
         "Button" => matches!(style & 0x0F, 0 | 1 | 0x0B),
         _ => false,
     }
@@ -1546,7 +1595,11 @@ mod card_tests {
         assert!(wants_rounded_region("Button", 0x0B));
         assert!(!wants_rounded_region("Button", 4), "radio button");
         assert!(!wants_rounded_region("Button", 7), "group box");
-        assert!(wants_rounded_region("Edit", 0));
+        assert!(
+            !wants_rounded_region("Edit", 0),
+            "single-line edit paints its own corners"
+        );
+        assert!(wants_rounded_region("Edit", 0x0004), "multiline keeps a region");
         assert!(!wants_rounded_region("ComboBox", 0));
         assert!(converts_to_owner_draw(1));
         assert!(!converts_to_owner_draw(0x0B));

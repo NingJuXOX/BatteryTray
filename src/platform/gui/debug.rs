@@ -157,7 +157,7 @@ pub fn run() -> Result<()> {
         state.borrow_mut().handlers.push(handler);
     }
     state.borrow_mut().apply_layout();
-    crate::platform::gui::show_window(&state.borrow().window);
+    crate::platform::gui::show_fading(&state.borrow().window);
     state.borrow_mut().refresh_interfaces();
     nwg::dispatch_thread_events();
     if let Ok(mut state) = state.try_borrow_mut() {

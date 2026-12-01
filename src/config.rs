@@ -12,6 +12,8 @@ pub const CONFIG_INTERVAL_DEFAULT: u32 = 60;
 pub const CONFIG_INTERVAL_MIN: u32 = 30;
 /// Maximum refresh interval in seconds.
 pub const CONFIG_INTERVAL_MAX: u32 = 1800;
+/// Default percent that raises a low-battery notification. Zero disables it.
+pub const LOW_PERCENT_DEFAULT: u8 = 20;
 /// Shared refresh interval menu entries.
 pub const INTERVAL_CHOICES: &[(u32, &str)] = &[
     (30, "30 秒"),
@@ -102,6 +104,19 @@ pub fn clamp_interval(value: Option<&Value>) -> u32 {
         _ => CONFIG_INTERVAL_DEFAULT as i64,
     };
     parsed.clamp(CONFIG_INTERVAL_MIN as i64, CONFIG_INTERVAL_MAX as i64) as u32
+}
+
+/// Clamps the low-battery threshold. `0` turns the reminder off.
+pub fn clamp_low_percent(value: Option<&Value>) -> u8 {
+    let parsed = match value {
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(LOW_PERCENT_DEFAULT as i64),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(LOW_PERCENT_DEFAULT as i64),
+        _ => LOW_PERCENT_DEFAULT as i64,
+    };
+    parsed.clamp(0, 100) as u8
 }
 
 /// JSON configuration store rooted at the BatteryTray data directory.
@@ -326,6 +341,18 @@ impl ConfigStore {
                 "配置文件正被其他进程占用",
             )
         })))
+    }
+
+    /// Reads the low-battery threshold. Missing or invalid values use 20.
+    pub fn low_percent(&self) -> u8 {
+        clamp_low_percent(self.load().get("low_percent"))
+    }
+
+    /// Saves the low-battery threshold. `0` turns the reminder off.
+    pub fn set_low_percent(&self, percent: u8) -> Result<u8> {
+        let clamped = percent.min(100);
+        self.update([("low_percent".to_owned(), Value::from(clamped))])?;
+        Ok(clamped)
     }
 
     /// Changes only the refresh interval.

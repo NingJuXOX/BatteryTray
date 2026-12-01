@@ -12,11 +12,11 @@ use crate::profiles::{
     custom_profile, enabled_profiles, load_profiles, tray_profiles, DeviceProfile, MAX_PROFILES,
 };
 use crate::protocol::{Reading, ReadingStatus};
-use crate::refresh::compose_tooltip;
+use crate::refresh::{compose_tooltip, low_battery_action, LowBattery};
 use crate::snapshot;
 use native_windows_gui as nwg;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
 use std::rc::{Rc, Weak};
@@ -287,6 +287,7 @@ pub fn run() -> Result<()> {
         raw_handler: None,
         policy: FailurePolicy::default(),
         readings: HashMap::new(),
+        alerted: HashSet::new(),
         interval: 60,
         autostart: AutostartState::Disabled,
         queue,
@@ -531,6 +532,8 @@ struct TrayState {
     raw_handler: Option<nwg::RawEventHandler>,
     policy: FailurePolicy,
     readings: HashMap<String, Reading>,
+    /// Devices already notified for the current below-threshold episode.
+    alerted: HashSet<String>,
     interval: u32,
     autostart: AutostartState,
     queue: Arc<Mutex<VecDeque<WorkerResult>>>,
@@ -786,6 +789,7 @@ impl TrayState {
         }
         self.sync_configuration();
         self.refresh_all_visuals();
+        self.note_low_battery(&result.readings);
         self.publish_snapshot();
         if self.queued_manual && !self.busy.load(Ordering::Acquire) {
             self.queued_manual = false;
@@ -936,6 +940,56 @@ impl TrayState {
         true
     }
 
+    /// Sends one Windows notification the first time a device is read below
+    /// the configured threshold. A later reading at or above it arms the
+    /// reminder again.
+    fn note_low_battery(&mut self, readings: &[Reading]) {
+        let threshold = self.store.low_percent();
+        for reading in readings {
+            if reading.key.is_empty() || reading.key == EMPTY_SLOT_KEY {
+                continue;
+            }
+            let already = self.alerted.contains(&reading.key);
+            match low_battery_action(already, reading.percent, threshold) {
+                LowBattery::Notify => {
+                    if self.show_low_alert(reading, threshold) {
+                        self.alerted.insert(reading.key.clone());
+                    }
+                }
+                LowBattery::Clear => {
+                    self.alerted.remove(&reading.key);
+                }
+                LowBattery::Keep => {}
+            }
+        }
+    }
+
+    fn show_low_alert(&self, reading: &Reading, threshold: u8) -> bool {
+        let Some(percent) = reading.percent else {
+            return false;
+        };
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.shown && slot.assigned_key.as_deref() == Some(reading.key.as_str()))
+            .or_else(|| self.slots.iter().find(|slot| slot.shown));
+        let Some(slot) = slot else {
+            return false;
+        };
+        let name = if reading.name.trim().is_empty() {
+            "设备"
+        } else {
+            reading.name.trim()
+        };
+        slot.tray.show(
+            &format!("{name} 电量 {percent}%，已低于 {threshold}%"),
+            Some("电量偏低"),
+            Some(nwg::TrayNotificationFlags::WARNING_ICON),
+            None,
+        );
+        true
+    }
+
     fn refresh_all_visuals(&mut self) {
         // The theme is one registry value for the whole taskbar; reading it per
         // slot reopened the same key up to 32 times on every refresh.
@@ -1045,9 +1099,10 @@ fn make_icon(
     light: bool,
     size: u32,
 ) -> Option<nwg::Icon> {
-    let image = if profile.icon == "custom" && !profile.icon_path.is_empty() {
+    let kind = profile.tray_kind();
+    let image = if kind == "custom" && !profile.tray_image().is_empty() {
         custom_icon_rgba(
-            Path::new(&profile.icon_path),
+            Path::new(profile.tray_image()),
             percent,
             size,
             charging,
@@ -1055,11 +1110,7 @@ fn make_icon(
         )
         .unwrap_or_else(|_| device_icon_rgba("device", percent, size, charging, light))
     } else {
-        let kind = if profile.icon == "custom" {
-            "device"
-        } else {
-            profile.icon.as_str()
-        };
+        let kind = if kind == "custom" { "device" } else { kind };
         device_icon_rgba(kind, percent, size, charging, light)
     };
     let bytes = icon_bytes(&image).ok()?;

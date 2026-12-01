@@ -70,6 +70,38 @@ pub fn compose_tooltip(reading: &Reading, policy: &FailurePolicy) -> String {
     clip_tooltip(&format_tooltip(&adjusted))
 }
 
+/// What to do with one device's low-battery reminder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LowBattery {
+    /// First reading of this episode is below the threshold.
+    Notify,
+    /// A real percent is back at or above the threshold.
+    Clear,
+    /// Missing percent, already notified, or reminders are off.
+    Keep,
+}
+
+/// Decides whether this reading should raise a Windows notification.
+///
+/// `already` stays set until a later reading is at or above the threshold.
+/// A missing percent does not clear it, so a sleeping device does not notify
+/// again the moment it answers with the same low value.
+pub fn low_battery_action(already: bool, percent: Option<u8>, threshold: u8) -> LowBattery {
+    if threshold == 0 {
+        return LowBattery::Clear;
+    }
+    let Some(percent) = percent else {
+        return LowBattery::Keep;
+    };
+    if percent >= threshold {
+        LowBattery::Clear
+    } else if already {
+        LowBattery::Keep
+    } else {
+        LowBattery::Notify
+    }
+}
+
 /// Creates a fallback reading for a missing device response.
 pub fn missing_reading(key: &str, name: &str) -> Reading {
     Reading {
@@ -103,5 +135,14 @@ mod tests {
         let clipped = clip_tooltip(&"字".repeat(200));
         assert_eq!(clipped.encode_utf16().count(), 127);
         assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn low_battery_notifies_once_until_it_recovers() {
+        assert_eq!(low_battery_action(false, Some(19), 20), LowBattery::Notify);
+        assert_eq!(low_battery_action(true, Some(15), 20), LowBattery::Keep);
+        assert_eq!(low_battery_action(true, None, 20), LowBattery::Keep);
+        assert_eq!(low_battery_action(true, Some(20), 20), LowBattery::Clear);
+        assert_eq!(low_battery_action(false, Some(8), 0), LowBattery::Clear);
     }
 }

@@ -1,8 +1,9 @@
 #![allow(deprecated)]
 
-use super::{init_gui, status_text, Toggle};
+use super::d2d::{self, CardScene, PanelPainter, Rect, Scene, Toolbar};
+use super::{init_gui, status_text};
 use crate::battery::{BatteryReader, SharedReadingCache};
-use crate::config::{ConfigStore, INTERVAL_CHOICES};
+use crate::config::{clamp_interval, clamp_low_percent, ConfigStore};
 use crate::error::Result;
 use crate::platform::hid::WindowsHidBackend;
 use crate::platform::shell;
@@ -13,13 +14,12 @@ use crate::snapshot;
 use native_windows_gui as nwg;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-/// Maximum number of device cards the panel can show. Matches the number of
-/// devices a config file may hold, so no enabled device is left out; when the
-/// grid does not fit the window the cards scroll with the mouse wheel.
+/// Maximum number of device cards the panel can show.
 const MAX_CARDS: usize = crate::profiles::MAX_PROFILES;
 /// Wheel notch reported by Windows; one notch scrolls one card row.
 const WHEEL_STEP: i32 = 120;
@@ -27,6 +27,21 @@ const WHEEL_STEP: i32 = 120;
 const SUBSCRIBE_INTERVAL_MS: u32 = 1500;
 /// Older snapshots are ignored (for example left over after a tray crash).
 const SNAPSHOT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
+const FADE_MS: f32 = 200.0;
+const SCALE_MS: f32 = 400.0;
+const FLOAT_MS: f32 = 1000.0;
+const SWITCH_MS: f32 = 120.0;
+
+struct CardView {
+    key: String,
+    name: String,
+    percent: String,
+    status: String,
+    color: [u8; 3],
+    kind: String,
+    custom: String,
+    rect: Rect,
+}
 
 /// Opens the compact battery panel, focusing an existing instance if present.
 pub fn run() -> Result<()> {
@@ -45,274 +60,214 @@ pub fn run() -> Result<()> {
         .build(&mut window)?;
     crate::platform::gui::theme::apply(&window);
     crate::platform::gui::apply_window_icon(&window);
-    let mut refresh = nwg::Button::default();
-    nwg::Button::builder()
-        .text(&crate::platform::gui::theme::ghost_text("刷新"))
+    let mut interval = nwg::TextInput::default();
+    nwg::TextInput::builder()
+        .text("5")
+        .limit(2)
         .parent(&window)
-        .build(&mut refresh)?;
-    let mut add = nwg::Button::default();
-    nwg::Button::builder()
-        .text(&crate::platform::gui::theme::primary_text("新增"))
-        .parent(&window)
-        .build(&mut add)?;
-    let mut about = nwg::Button::default();
-    nwg::Button::builder()
-        .text(&crate::platform::gui::theme::ghost_text("关于"))
-        .parent(&window)
-        .build(&mut about)?;
-    let mut interval_label = nwg::Label::default();
-    nwg::Label::builder()
-        .text("间隔")
-        .parent(&window)
-        .build(&mut interval_label)?;
-    let labels: Vec<String> = INTERVAL_CHOICES
-        .iter()
-        .map(|(_, label)| (*label).to_owned())
-        .collect();
-    let mut interval = nwg::ComboBox::default();
-    nwg::ComboBox::builder()
-        .parent(&window)
-        .collection(labels)
         .build(&mut interval)?;
-    let autostart_on = shell::autostart_state() == shell::AutostartState::Enabled;
-    let autostart = Toggle::build(&window, "开机自启", autostart_on)?;
-    let mut status = nwg::Label::default();
-    nwg::Label::builder()
-        .text("")
+    let mut alert = nwg::TextInput::default();
+    nwg::TextInput::builder()
+        .text("20")
+        .limit(3)
         .parent(&window)
-        .build(&mut status)?;
-    let mut cards = Vec::with_capacity(MAX_CARDS);
-    for _ in 0..MAX_CARDS {
-        let mut card = nwg::Button::default();
-        nwg::Button::builder()
-            .text("")
-            .parent(&window)
-            .build(&mut card)?;
-        card.set_visible(false);
-        cards.push(card);
-    }
+        .build(&mut alert)?;
+    crate::platform::gui::theme::polish(&window);
+    crate::platform::gui::theme::center_edit(&interval.handle);
+    crate::platform::gui::theme::center_edit(&alert.handle);
     let mut notice = nwg::Notice::default();
     nwg::Notice::builder().parent(&window).build(&mut notice)?;
     let mut timer = nwg::Timer::default();
-    nwg::Timer::builder()
-        .parent(&window)
-        .interval(60_000)
-        .stopped(true)
-        .build(&mut timer)?;
-    let tray_managed = NamedMutex::exists(TRAY_MUTEX_NAME);
+    nwg::Timer::builder().parent(&window).build(&mut timer)?;
+    let mut anim = nwg::Timer::default();
+    nwg::Timer::builder().parent(&window).build(&mut anim)?;
+
     let store = ConfigStore::from_env();
-    let interval_seconds = store
-        .load()
-        .get("interval")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(60)
-        .clamp(30, 1800) as u32;
-    let initial_index = INTERVAL_CHOICES
-        .iter()
-        .position(|(seconds, _)| *seconds == interval_seconds)
-        .unwrap_or(1);
-    interval.set_selection(Some(initial_index));
+    let interval_seconds = clamp_interval(store.load().get("interval"));
+    let low_percent = clamp_low_percent(store.load().get("low_percent"));
+    interval.set_text(&minutes_from(interval_seconds).to_string());
+    alert.set_text(&low_percent.to_string());
+    let tray_managed = NamedMutex::create(TRAY_MUTEX_NAME)?.is_none();
+    let autostart_on = shell::autostart_state() == shell::AutostartState::Enabled;
+    let painter = PanelPainter::open()?;
+
     let state = Rc::new(RefCell::new(PanelState {
         window,
-        refresh,
-        add,
-        about,
-        interval_label,
         interval,
-        autostart,
-        status,
-        cards,
-        card_keys: vec![None; MAX_CARDS],
-        card_active: vec![false; MAX_CARDS],
-        scroll_rows: 0,
+        alert,
         notice,
         timer,
+        anim,
+        painter: Some(painter),
+        cards: Vec::new(),
+        scroll_rows: 0,
+        scroll_max: 0,
+        toolbar: toolbar_at(840.0),
+        hover: d2d::Hover::None,
+        leave_armed: false,
+        appear: 0.0,
+        switch_shown: if autostart_on { 1.0 } else { 0.0 },
+        autostart_on,
+        refresh_enabled: true,
+        status: String::new(),
+        anim_at: Instant::now(),
         store,
         interval_seconds,
+        low_percent,
         tray_managed,
         snapshot_sequence: None,
-        busy: Arc::new(AtomicBool::new(false)),
-        reload_pending: Arc::new(AtomicBool::new(false)),
-        queue: Arc::new(Mutex::new(VecDeque::new())),
         reading_cache: SharedReadingCache::default(),
+        reload_pending: Arc::new(AtomicBool::new(false)),
+        busy: Arc::new(AtomicBool::new(false)),
+        queue: Arc::new(Mutex::new(VecDeque::new())),
         handlers: Vec::new(),
+        paint_hook: None,
+        about: false,
+        page_blend: 0.0,
         closing: false,
     }));
-    {
-        let weak: Weak<RefCell<PanelState>> = Rc::downgrade(&state);
-        let handler = nwg::full_bind_event_handler(
-            &state.borrow().window.handle,
-            move |event, data, handle| {
-                if let Some(state) = weak.upgrade() {
-                    if let Ok(mut state) = state.try_borrow_mut() {
-                        state.on_event(event, data, handle);
-                    }
+
+    let weak = Rc::downgrade(&state);
+    let handler = nwg::full_bind_event_handler(
+        &state.borrow().window.handle,
+        move |event, data, handle| {
+            if let Some(state) = weak.upgrade() {
+                if let Ok(mut state) = state.try_borrow_mut() {
+                    state.on_event(event, data, handle);
                 }
-            },
-        );
-        state.borrow_mut().handlers.push(handler);
-    }
+            }
+        },
+    );
+    let paint_weak = Rc::downgrade(&state);
+    let paint_hook = nwg::bind_raw_event_handler(
+        &state.borrow().window.handle,
+        0x20002,
+        move |hwnd, msg, _w, lparam| {
+            const WM_MOUSEMOVE: u32 = 0x0200;
+            const WM_MOUSELEAVE: u32 = 0x02A3;
+            const WM_SETCURSOR: u32 = 0x0020;
+            if msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE || msg == WM_SETCURSOR {
+                let state = paint_weak.upgrade()?;
+                let Ok(mut state) = state.try_borrow_mut() else {
+                    return None;
+                };
+                if msg == WM_MOUSEMOVE {
+                    state.pointer_moved(hwnd.cast(), lparam);
+                    return None;
+                }
+                if msg == WM_MOUSELEAVE {
+                    state.pointer_left();
+                    return None;
+                }
+                if state.hover != d2d::Hover::None && set_hand_cursor() {
+                    return Some(1);
+                }
+                return None;
+            }
+            if msg != windows::Win32::UI::WindowsAndMessaging::WM_PAINT {
+                return None;
+            }
+            let painted = paint_weak.upgrade().and_then(|state| {
+                state
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut state| state.paint_frame(hwnd.cast()))
+            });
+            if painted.is_none() {
+                validate_paint(hwnd.cast());
+            }
+            Some(0)
+        },
+    );
     {
-        let state_ref = state.borrow();
-        let interval = if tray_managed {
-            SUBSCRIBE_INTERVAL_MS
-        } else {
-            interval_seconds.saturating_mul(1000)
-        };
-        state_ref.timer.set_interval(interval);
-        state_ref.timer.start();
+        let mut state = state.borrow_mut();
+        state.handlers.push(handler);
+        if let Ok(hook) = paint_hook {
+            state.paint_hook = Some(hook);
+        }
+        state.layout();
+        // Hidden until the open motion has started, so it does not pop in
+        // before the cards.
+        state.interval.set_visible(false);
+        state.alert.set_visible(false);
     }
-    state.borrow_mut().apply_layout();
-    state.borrow_mut().start();
-    // Shown only after the cards exist and the theme has been applied, so the
-    // first paint is the finished window instead of controls appearing one by one.
+    // Released before the first paint so the hook can borrow the state.
+    // The open motion starts after the reveal. Starting it earlier lets the
+    // cloaked paint finish the animation before the user can see it.
     crate::platform::gui::show_window(&state.borrow().window);
+    {
+        let mut state = state.borrow_mut();
+        state.appear = 0.0;
+        state.start_anim();
+        state.start();
+    }
     nwg::dispatch_thread_events();
-    if let Ok(mut state) = state.try_borrow_mut() {
-        state.cleanup();
-    }
+    state.borrow_mut().cleanup();
     drop(state);
-    if let Some(instance) = instance {
-        drop(instance);
-    }
+    drop(instance);
     Ok(())
 }
 
 struct PanelState {
     window: nwg::Window,
-    refresh: nwg::Button,
-    add: nwg::Button,
-    about: nwg::Button,
-    interval_label: nwg::Label,
-    interval: nwg::ComboBox<String>,
-    autostart: Toggle,
-    status: nwg::Label,
-    cards: Vec<nwg::Button>,
-    card_keys: Vec<Option<String>>,
-    // Whether a slot currently carries a reading; layout decides visibility so
-    // that scrolling and the "no device" case cannot fight over `set_visible`.
-    card_active: Vec<bool>,
-    scroll_rows: usize,
+    interval: nwg::TextInput,
+    alert: nwg::TextInput,
     notice: nwg::Notice,
     timer: nwg::Timer,
-    // Kept alive so the layouts stay bound to the window for its lifetime.
+    anim: nwg::Timer,
+    painter: Option<PanelPainter>,
+    cards: Vec<CardView>,
+    scroll_rows: usize,
+    scroll_max: usize,
+    toolbar: Toolbar,
+    hover: d2d::Hover,
+    leave_armed: bool,
+    appear: f32,
+    switch_shown: f32,
+    autostart_on: bool,
+    refresh_enabled: bool,
+    status: String,
+    anim_at: Instant,
     store: ConfigStore,
     interval_seconds: u32,
+    low_percent: u8,
     tray_managed: bool,
     snapshot_sequence: Option<u64>,
-    busy: Arc<AtomicBool>,
-    reload_pending: Arc<AtomicBool>,
-    queue: Arc<Mutex<VecDeque<Vec<Reading>>>>,
     reading_cache: SharedReadingCache,
+    reload_pending: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
+    queue: Arc<Mutex<VecDeque<Vec<Reading>>>>,
     handlers: Vec<nwg::EventHandler>,
+    paint_hook: Option<nwg::RawEventHandler>,
+    about: bool,
+    page_blend: f32,
     closing: bool,
 }
 
 impl PanelState {
-    /// Single source of geometry for the panel: toolbar, a responsive grid of
-    /// device cards and a compact hint on the toolbar. Re-run on every resize.
-    fn apply_layout(&mut self) {
-        let (width, _) = self.window.size();
-        let scale = crate::platform::gui::ui_scale();
-        let width = (width as f64 / scale).round() as u32;
-        let width = width.max(620);
-        let pad = 18_u32;
-
-        let y = 16_i32;
-        let tool_h = 32_i32;
-        crate::place!(self.add, pad as i32, y, 88, tool_h as u32);
-        crate::place!(self.refresh, pad as i32 + 88 + 8, y, 72, tool_h as u32);
-        // Settings sit on the right. The status line is its own row, so it no
-        // longer competes with the buttons for the leftover gap.
-        let about_w = 64_i32;
-        let about_x = width as i32 - pad as i32 - about_w;
-        crate::place!(self.about, about_x, y, about_w, tool_h as u32);
-        let auto_w = 112_i32;
-        let auto_x = about_x - 12 - auto_w;
-        crate::place!(self.autostart.button, auto_x, y + 3, auto_w, 26);
-        let combo_w = 108_i32;
-        let combo_x = auto_x - 12 - combo_w;
-        // Combo box height reserves the dropdown area; a short value makes the
-        // interval list impossible to open.
-        crate::place!(self.interval, combo_x, y, combo_w, 240);
-        crate::place!(self.interval_label, combo_x - 8 - 40, y + 5, 40, 22);
-        crate::place!(self.status, pad as i32, y + tool_h + 8, width - pad * 2, 18);
-
-        self.layout_cards();
-        crate::platform::gui::theme::polish(&self.window);
-    }
-
-    /// Places the cards in a grid and shows only the rows the window can hold;
-    /// devices past that stay reachable by scrolling the wheel.
-    fn layout_cards(&mut self) {
-        let (width, height) = self.window.size();
-        let scale = crate::platform::gui::ui_scale();
-        let width = ((width as f64 / scale).round() as u32).max(620);
-        let height = (height as f64 / scale).round() as u32;
-        let pad = 18_u32;
-        let content_w = width.saturating_sub(pad * 2);
-        let gap = 14_u32;
-        let card_h = 100_u32;
-        let min_card_w = 220_u32;
-        let columns = ((content_w + gap) / (min_card_w + gap)).clamp(1, 4);
-        let card_w = content_w.saturating_sub(gap * (columns - 1)) / columns;
-        // Toolbar (16 + 32) plus the status row (8 + 18) plus a gap.
-        let top = 16 + 32 + 8 + 18 + 12;
-        let available = height.saturating_sub(top + pad);
-        let rows_visible = ((available + gap) / (card_h + gap)).max(1);
-        let max_scroll = self
-            .rows_used(columns)
-            .saturating_sub(rows_visible as usize);
-        self.scroll_rows = self.scroll_rows.min(max_scroll);
-        for (index, card) in self.cards.iter().enumerate() {
-            let column = (index % columns as usize) as u32;
-            let row = index / columns as usize;
-            let offset = row.saturating_sub(self.scroll_rows) as u32;
-            let card_x = pad + column * (card_w + gap);
-            let card_y = top + offset * (card_h + gap);
-            crate::place!(card, card_x as i32, card_y as i32, card_w, card_h);
-            let filled = self.card_active.get(index).copied().unwrap_or(false);
-            card.set_visible(
-                filled && row >= self.scroll_rows && row < self.scroll_rows + rows_visible as usize,
-            );
-        }
-    }
-
-    /// Number of grid rows needed for the slots that currently hold a reading.
-    fn rows_used(&self, columns: u32) -> usize {
-        let columns = columns.max(1) as usize;
-        self.card_active
-            .iter()
-            .rposition(|active| *active)
-            .map_or(0, |index| index / columns + 1)
-    }
-
-    /// Scrolls the card grid by whole rows. Windows reports a positive delta
-    /// when the wheel turns away from the user, which reveals earlier devices.
-    fn scroll_cards(&mut self, delta: i32) {
-        if delta == 0 {
-            return;
-        }
-        let notches = delta / WHEEL_STEP;
-        let steps = if notches == 0 {
-            delta.signum()
-        } else {
-            notches
-        };
-        let before = self.scroll_rows;
-        let distance = steps.unsigned_abs() as usize;
-        if steps > 0 {
-            self.scroll_rows = self.scroll_rows.saturating_sub(distance);
-        } else {
-            self.scroll_rows = self.scroll_rows.saturating_add(distance);
-        }
-        if self.scroll_rows != before {
-            self.layout_cards();
-        }
-    }
-
     fn on_event(&mut self, event: nwg::Event, data: nwg::EventData, handle: nwg::ControlHandle) {
-        if event == nwg::Event::OnMouseWheel {
+        if handle == self.window.handle && event == nwg::Event::OnWindowClose {
+            self.close();
+        } else if handle == self.window.handle && event == nwg::Event::OnResize {
+            self.layout();
+            self.redraw();
+        } else if handle == self.window.handle
+            && event == nwg::Event::OnMousePress(nwg::MousePressEvent::MousePressLeftUp)
+        {
+            // Down and up both arrive as OnMousePress. Handling both toggles
+            // the switch off and immediately back on.
+            self.commit_interval();
+            self.commit_alert();
+            self.on_click();
+        } else if handle == self.anim.handle && event == nwg::Event::OnTimerTick {
+            self.step_anim();
+        } else if handle == self.timer.handle && event == nwg::Event::OnTimerTick {
+            if self.tray_managed {
+                self.poll_snapshot();
+            } else {
+                self.request_refresh();
+            }
+        } else if event == nwg::Event::OnMouseWheel {
             if let nwg::EventData::OnMouseWheel(delta) = data {
                 self.scroll_cards(delta);
             }
@@ -321,43 +276,247 @@ impl PanelState {
             if self.reload_pending.swap(false, Ordering::AcqRel) {
                 self.request_refresh();
             }
-        } else if handle == self.refresh.handle && event == nwg::Event::OnButtonClick {
-            self.request_refresh();
-        } else if handle == self.add.handle && event == nwg::Event::OnButtonClick {
+        } else if handle == self.interval.handle && event == nwg::Event::OnKeyEnter {
+            self.commit_interval();
+        } else if handle == self.alert.handle && event == nwg::Event::OnKeyEnter {
+            self.commit_alert();
+        }
+    }
+
+    fn pointer_moved(&mut self, hwnd: *mut std::ffi::c_void, lparam: isize) {
+        self.arm_leave(hwnd);
+        let scale = crate::platform::gui::ui_scale() as f32;
+        let packed = lparam as u32;
+        let x = (packed & 0xffff) as i16 as f32 / scale;
+        let y = (packed >> 16) as i16 as f32 / scale;
+        let next = self.hover_at(x, y);
+        if next != self.hover {
+            self.hover = next;
+            self.redraw();
+        }
+    }
+
+    fn pointer_left(&mut self) {
+        self.leave_armed = false;
+        if self.hover != d2d::Hover::None {
+            self.hover = d2d::Hover::None;
+            self.redraw();
+        }
+    }
+
+    fn hover_at(&self, x: f32, y: f32) -> d2d::Hover {
+        if self.toolbar.add.contains(x, y) {
+            d2d::Hover::Add
+        } else if self.toolbar.refresh.contains(x, y) && self.refresh_enabled {
+            d2d::Hover::Refresh
+        } else if self.toolbar.about.contains(x, y) {
+            d2d::Hover::About
+        } else if self.toolbar.switch.contains(x, y) {
+            d2d::Hover::Switch
+        } else if let Some(index) = self
+            .cards
+            .iter()
+            .position(|card| card.rect.w > 0.0 && card.rect.contains(x, y))
+        {
+            d2d::Hover::Card(index)
+        } else {
+            d2d::Hover::None
+        }
+    }
+
+    fn arm_leave(&mut self, raw_hwnd: *mut std::ffi::c_void) {
+        if self.leave_armed {
+            return;
+        }
+        let hwnd = windows::Win32::Foundation::HWND(raw_hwnd);
+        let mut track = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<
+                windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT,
+            >() as u32,
+            dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        // SAFETY: track is a local describing this window.
+        let armed = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut track).is_ok()
+        };
+        self.leave_armed = armed;
+    }
+
+    fn on_click(&mut self) {
+        let Some((x, y)) = cursor_logical(&self.window) else {
+            return;
+        };
+        if self.toolbar.add.contains(x, y) {
             self.launch_editor(None);
-        } else if handle == self.about.handle && event == nwg::Event::OnButtonClick {
+        } else if self.toolbar.refresh.contains(x, y) && self.refresh_enabled {
+            self.request_refresh();
+        } else if self.toolbar.about.contains(x, y) {
             self.launch_about();
-        } else if handle == self.autostart.button.handle && event == nwg::Event::OnButtonClick {
+        } else if self.toolbar.switch.contains(x, y) {
             self.toggle_autostart();
-        } else if handle == self.interval.handle && event == nwg::Event::OnComboxBoxSelection {
-            self.change_interval();
-        } else if handle == self.timer.handle && event == nwg::Event::OnTimerTick {
-            if self.tray_managed {
-                self.poll_snapshot();
-            } else {
-                self.request_refresh();
-            }
-        } else if handle == self.window.handle && event == nwg::Event::OnResize {
-            self.apply_layout();
-        } else if handle == self.window.handle && event == nwg::Event::OnWindowClose {
-            self.close();
-        } else if event == nwg::Event::OnButtonClick {
-            for (index, card) in self.cards.iter().enumerate() {
-                if card.handle == handle {
-                    let key = self.card_keys.get(index).cloned().flatten();
-                    if let Some(key) = key {
-                        self.launch_editor(Some(&key));
-                    }
-                    return;
-                }
+        } else if let Some(card) = self
+            .cards
+            .iter()
+            .find(|card| card.rect.w > 0.0 && card.rect.contains(x, y))
+        {
+            let key = card.key.clone();
+            self.launch_editor(Some(&key));
+        }
+    }
+
+    fn layout(&mut self) {
+        let (width, height) = self.logical_size();
+        self.toolbar = toolbar_at(width);
+        let field = self.toolbar.field;
+        crate::place!(
+            self.interval,
+            field.x as i32,
+            field.y as i32,
+            field.w as u32,
+            field.h as u32
+        );
+        let alert = self.toolbar.alert_field;
+        if alert.w > 0.0 {
+            crate::place!(
+                self.alert,
+                alert.x as i32,
+                alert.y as i32,
+                alert.w as u32,
+                alert.h as u32
+            );
+        }
+        let (visible, max_scroll) = card_layout(width, height, self.cards.len(), self.scroll_rows);
+        self.scroll_rows = self.scroll_rows.min(max_scroll);
+        self.scroll_max = max_scroll;
+        for card in &mut self.cards {
+            card.rect = Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            };
+        }
+        for (index, rect) in visible {
+            if let Some(card) = self.cards.get_mut(index) {
+                card.rect = rect;
             }
         }
     }
 
-    /// Opens the add/settings window and refreshes the cards once it closes.
+    fn logical_size(&self) -> (f32, f32) {
+        let (width, height) = self.window.size();
+        let scale = crate::platform::gui::ui_scale() as f32;
+        (
+            (width as f32 / scale).max(620.0),
+            (height as f32 / scale).max(360.0),
+        )
+    }
+
+    fn paint_frame(&mut self, raw_hwnd: *mut std::ffi::c_void) {
+        let hwnd = windows::Win32::Foundation::HWND(raw_hwnd);
+        let _dc = begin_paint(hwnd);
+        let scale = crate::platform::gui::ui_scale() as f32;
+        let cards = self
+            .cards
+            .iter()
+            .filter(|card| card.rect.w > 0.0)
+            .map(|card| CardScene {
+                name: card.name.clone(),
+                percent: card.percent.clone(),
+                status: card.status.clone(),
+                color: card.color,
+                kind: card.kind.clone(),
+                custom: card.custom.clone(),
+                rect: card.rect,
+            })
+            .collect::<Vec<_>>();
+        let (width, _) = self.logical_size();
+        let scene = Scene {
+            appear: self.appear,
+            fade: (self.appear * (FLOAT_MS / FADE_MS)).clamp(0.0, 1.0),
+            scale: (self.appear * (FLOAT_MS / SCALE_MS)).clamp(0.0, 1.0),
+            switch: self.switch_shown,
+            refresh_enabled: self.refresh_enabled,
+            hover: self.hover,
+            status: &self.status,
+            status_rect: Rect {
+                x: 18.0,
+                y: 56.0,
+                w: (width - 36.0).max(80.0),
+                h: 18.0,
+            },
+            toolbar: self.toolbar,
+            cards: &cards,
+            page: self.page_blend,
+            cover: false,
+            about: if self.about {
+                "版本 0.5.0\n通过 USB HID 只读查询无线设备电量。\n再点一次「关于」或点空白处返回。"
+            } else {
+                ""
+            },
+        };
+        if let Some(painter) = self.painter.as_mut() {
+            if let Err(error) = painter.paint(hwnd, scale * 96.0, &scene) {
+                self.status = format!("绘制失败：{error}");
+            }
+        }
+        end_paint(hwnd, _dc);
+    }
+
+    fn step_anim(&mut self) {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.anim_at).as_secs_f32() * 1000.0;
+        self.anim_at = now;
+        let target = if self.autostart_on { 1.0 } else { 0.0 };
+        self.appear = d2d::approach(self.appear, 1.0, dt, FLOAT_MS);
+        self.switch_shown = d2d::approach(self.switch_shown, target, dt, SWITCH_MS);
+        let faded = self.appear * (FLOAT_MS / FADE_MS);
+        let page_target = if self.about { 1.0 } else { 0.0 };
+        self.page_blend = d2d::approach(self.page_blend, page_target, dt, 280.0);
+        let show_fields = !self.about && faded > 0.4;
+        if show_fields && !self.interval.visible() {
+            self.interval.set_visible(true);
+            self.alert.set_visible(self.toolbar.alert_field.w > 0.0);
+        }
+        self.redraw();
+        if self.appear >= 1.0
+            && (self.switch_shown - target).abs() < 0.001
+            && (self.page_blend - page_target).abs() < 0.001
+        {
+            self.anim.stop();
+        }
+    }
+
+    fn start_anim(&mut self) {
+        self.anim_at = Instant::now();
+        self.anim.set_interval(16);
+        self.anim.start();
+    }
+
+    fn redraw(&self) {
+        let Some(raw) = self.window.handle.hwnd() else {
+            return;
+        };
+        let hwnd = windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void);
+        // SAFETY: hwnd is this panel. Erase is false so the class brush does not flash white.
+        let invalidated = unsafe {
+            windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false).as_bool()
+        };
+        if !invalidated {
+            crate::diag!("刷新面板失败");
+        }
+    }
+
+    fn set_status(&mut self, text: &str) {
+        self.status = text.to_owned();
+        self.redraw();
+    }
+
     fn launch_editor(&mut self, key: Option<&str>) {
         let Ok(executable) = std::env::current_exe() else {
-            self.status.set_text("无法定位程序自身路径。");
+            self.set_status("无法定位程序自身路径。");
             return;
         };
         let mut command = std::process::Command::new(executable);
@@ -369,56 +528,56 @@ impl PanelState {
             Ok(mut child) => {
                 let reload = Arc::clone(&self.reload_pending);
                 let sender = self.notice.sender();
-                std::thread::Builder::new()
+                if std::thread::Builder::new()
                     .name("battery-tray-editor-wait".to_owned())
                     .spawn(move || {
-                        _ = child.wait();
+                        if let Err(error) = child.wait() {
+                            crate::diag!("等待设备窗口结束失败：{error}");
+                        }
                         reload.store(true, Ordering::Release);
                         sender.notice();
                     })
-                    .ok();
+                    .is_err()
+                {
+                    self.set_status("无法等待设备窗口关闭。");
+                }
             }
-            Err(error) => self
-                .status
-                .set_text(&format!("打开添加设备窗口失败：{error}")),
+            Err(error) => self.set_status(&format!("打开添加设备窗口失败：{error}")),
         }
     }
 
-    /// Opens the about window; it reads the same icon resource as this panel.
     fn launch_about(&mut self) {
         let Ok(executable) = std::env::current_exe() else {
-            self.status.set_text("无法定位程序自身路径。");
+            self.set_status("无法定位程序自身路径。");
             return;
         };
-        if let Err(error) = std::process::Command::new(executable)
-            .arg("--about")
-            .spawn()
-        {
-            self.status.set_text(&format!("打开关于窗口失败：{error}"));
+        if let Err(error) = std::process::Command::new(executable).arg("--about").spawn() {
+            self.set_status(&format!("打开关于窗口失败：{error}"));
         }
     }
 
-    /// Initial load: either ask the tray for its snapshot, or read HID locally.
     fn start(&mut self) {
         if self.tray_managed {
+            self.timer.set_interval(SUBSCRIBE_INTERVAL_MS);
+            self.timer.start();
             self.poll_snapshot();
             if self.snapshot_sequence.is_none() {
-                self.status.set_text("正在等待托盘首次刷新…");
+                self.set_status("正在等待托盘首次刷新…");
             }
             if let Err(error) = snapshot::request(self.store.directory()) {
-                self.status.set_text(&format!("请求托盘刷新失败：{error}"));
+                self.set_status(&format!("请求托盘刷新失败：{error}"));
             }
         } else {
+            self.timer
+                .set_interval(self.interval_seconds.saturating_mul(1000));
+            self.timer.start();
             self.request_refresh();
         }
     }
 
-    /// Applies a newly published snapshot, if it changed since the last tick.
     fn poll_snapshot(&mut self) {
         let directory = self.store.directory();
         let Some(published) = snapshot::load(directory) else {
-            // A tray that exits removes its snapshot. Panels that had already
-            // received one fall back to reading locally instead of freezing.
             if self.tray_managed
                 && self.snapshot_sequence.is_some()
                 && !snapshot::path(directory).exists()
@@ -441,17 +600,15 @@ impl PanelState {
         self.timer
             .set_interval(self.interval_seconds.saturating_mul(1000));
         self.timer.start();
-        self.status.set_text("托盘已退出，面板改为本地读取。");
+        self.set_status("托盘已退出，面板改为本地读取。");
         self.request_refresh();
     }
 
     fn request_refresh(&mut self) {
         if self.tray_managed {
-            // The tray owns the HID handles; a manual refresh is a request,
-            // answered by the tray's 500 ms poller.
             match snapshot::request(self.store.directory()) {
-                Ok(()) => self.status.set_text("已通知托盘刷新…"),
-                Err(error) => self.status.set_text(&format!("请求托盘刷新失败：{error}")),
+                Ok(()) => self.set_status("已通知托盘刷新…"),
+                Err(error) => self.set_status(&format!("请求托盘刷新失败：{error}")),
             }
             self.poll_snapshot();
             return;
@@ -459,8 +616,8 @@ impl PanelState {
         if self.closing || self.busy.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.refresh.set_enabled(false);
-        self.status.set_text("正在读取设备…");
+        self.refresh_enabled = false;
+        self.set_status("正在读取设备…");
         let queue = Arc::clone(&self.queue);
         let busy = Arc::clone(&self.busy);
         let reading_cache = Arc::clone(&self.reading_cache);
@@ -480,8 +637,8 @@ impl PanelState {
             }
         });
         if !started {
-            self.refresh.set_enabled(true);
-            self.status.set_text("无法启动后台读取任务，请稍后重试。");
+            self.refresh_enabled = true;
+            self.set_status("无法启动后台读取任务，请稍后重试。");
         }
     }
 
@@ -491,8 +648,9 @@ impl PanelState {
             .lock()
             .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
             .unwrap_or_default();
+        self.refresh_enabled = true;
         if results.is_empty() {
-            self.refresh.set_enabled(true);
+            self.redraw();
             return;
         }
         let mut latest = Vec::new();
@@ -500,92 +658,145 @@ impl PanelState {
             latest = readings;
         }
         self.populate(&latest);
-        self.refresh.set_enabled(true);
     }
 
     fn populate(&mut self, readings: &[Reading]) {
         let profiles = crate::profiles::load_profiles(&self.store);
-        for (index, card) in self.cards.iter().enumerate() {
-            if let Some(reading) = readings.get(index) {
-                let percent = reading
-                    .percent
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "-".to_owned());
-                // Same glyph kind as the tray icon; custom images fall back to
-                // the generic device silhouette for now.
-                let kind = profiles
-                    .iter()
-                    .find(|profile| profile.key == reading.key)
-                    .map(|profile| {
-                        if profile.icon == "custom" {
-                            "device"
-                        } else {
-                            profile.icon.as_str()
-                        }
-                    })
-                    .unwrap_or("device");
-                // Four newline-separated fields read by theme::draw_card.
-                let text = format!(
-                    "{}\n{}\n{}\n{}",
-                    reading.name,
-                    percent,
-                    status_text(reading.status),
-                    kind
-                );
-                card.set_text(&text);
-                if let Some(slot) = self.card_keys.get_mut(index) {
-                    *slot = Some(reading.key.clone());
-                }
-                if let Some(active) = self.card_active.get_mut(index) {
-                    *active = true;
-                }
-            } else {
-                if let Some(slot) = self.card_keys.get_mut(index) {
-                    *slot = None;
-                }
-                if let Some(active) = self.card_active.get_mut(index) {
-                    *active = false;
-                }
-            }
+        self.cards.clear();
+        for reading in readings.iter().take(MAX_CARDS) {
+            let matched = profiles.iter().find(|profile| profile.key == reading.key);
+            let custom = matched
+                .filter(|profile| profile.icon == "custom")
+                .map(|profile| profile.icon_path.clone())
+                .unwrap_or_default();
+            let kind = matched
+                .filter(|profile| profile.icon != "custom")
+                .map(|profile| profile.icon.clone())
+                .unwrap_or_else(|| "device".to_owned());
+            let percent = reading
+                .percent
+                .map(|value| format!("{value}%"))
+                .unwrap_or_else(|| "-".to_owned());
+            self.cards.push(CardView {
+                key: reading.key.clone(),
+                name: reading.name.clone(),
+                percent,
+                status: status_text(reading.status).to_owned(),
+                color: crate::icon::percent_color(reading.percent),
+                kind,
+                custom,
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                },
+            });
         }
-        self.layout_cards();
-        // The old "已读取 X/Y 台设备" bottom line is intentionally gone; this
-        // toolbar hint only carries transient messages.
-        self.status.set_text(if readings.is_empty() {
-            "没有启用的设备，点“新增”添加设备。"
+        self.layout();
+        if readings.is_empty() {
+            self.set_status("没有启用的设备，点“新增”添加设备。");
         } else {
-            ""
-        });
+            self.set_status("");
+        }
     }
 
     fn toggle_autostart(&mut self) {
-        let enable = self.autostart.flip();
+        let enable = !self.autostart_on;
         match shell::set_autostart(enable) {
-            Ok(message) => self.status.set_text(&message),
-            Err(error) => {
-                self.status.set_text(&format!("设置开机自启失败：{error}"));
-                self.autostart.set(!enable);
+            Ok(message) => {
+                self.autostart_on = enable;
+                self.set_status(&message);
+                self.start_anim();
             }
+            Err(error) => self.set_status(&format!("设置开机自启失败：{error}")),
         }
     }
 
-    fn change_interval(&mut self) {
-        let Some(index) = self.interval.selection() else {
+    fn commit_interval(&mut self) {
+        let typed = self.interval.text();
+        let shown = minutes_from(self.interval_seconds).to_string();
+        if typed.trim() == shown {
+            return;
+        }
+        let Some(minutes) = typed
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| (1..=30).contains(value))
+        else {
+            self.interval.set_text(&shown);
+            self.set_status("请填写 1 到 30 的整数分钟。");
             return;
         };
-        let Some((seconds, _)) = INTERVAL_CHOICES.get(index) else {
-            return;
-        };
-        match self.store.set_interval(*seconds) {
+        let seconds = minutes.saturating_mul(60);
+        match self.store.set_interval(seconds) {
             Ok(value) => {
                 self.interval_seconds = value;
+                self.interval.set_text(&minutes_from(value).to_string());
                 if !self.tray_managed {
                     self.timer.set_interval(value.saturating_mul(1000));
                     self.timer.start();
                 }
-                self.status.set_text("刷新间隔已保存。");
+                self.set_status("刷新间隔已保存。");
             }
-            Err(error) => self.status.set_text(&format!("保存刷新间隔失败：{error}")),
+            Err(error) => self.set_status(&format!("保存刷新间隔失败：{error}")),
+        }
+    }
+
+    /// Saves the low-battery percent. `0` turns the reminder off.
+    fn commit_alert(&mut self) {
+        let typed = self.alert.text();
+        let shown = self.low_percent.to_string();
+        if typed.trim() == shown {
+            return;
+        }
+        let Some(percent) = typed
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|value| *value <= 100)
+        else {
+            self.alert.set_text(&shown);
+            self.set_status("请填写 0 到 100。0 表示关闭提醒。");
+            return;
+        };
+        match self.store.set_low_percent(percent) {
+            Ok(value) => {
+                self.low_percent = value;
+                self.alert.set_text(&value.to_string());
+                let message = if value == 0 {
+                    "已关闭低电量提醒。"
+                } else {
+                    "低电量提醒已保存。低于该值时通知一次。"
+                };
+                self.set_status(message);
+            }
+            Err(error) => self.set_status(&format!("保存低电量提醒失败：{error}")),
+        }
+    }
+
+    fn scroll_cards(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let notches = delta / WHEEL_STEP;
+        let steps = if notches == 0 {
+            delta.signum()
+        } else {
+            notches
+        };
+        let before = self.scroll_rows;
+        let distance = steps.unsigned_abs() as usize;
+        if steps > 0 {
+            self.scroll_rows = self.scroll_rows.saturating_sub(distance);
+        } else {
+            self.scroll_rows = self.scroll_rows.saturating_add(distance);
+        }
+        self.scroll_rows = self.scroll_rows.min(self.scroll_max);
+        if self.scroll_rows != before {
+            self.layout();
+            self.redraw();
         }
     }
 
@@ -595,15 +806,25 @@ impl PanelState {
         }
         self.closing = true;
         self.timer.stop();
+        self.anim.stop();
         nwg::stop_thread_dispatch();
     }
 
     fn cleanup(&mut self) {
         self.timer.stop();
+        self.anim.stop();
+        // Drop the render target while the window still exists.
+        self.painter = None;
+        if let Some(hook) = self.paint_hook.take() {
+            if let Err(error) = nwg::unbind_raw_event_handler(&hook) {
+                crate::diag!("解除面板绘制钩子失败：{error}");
+            }
+        }
         for handler in self.handlers.drain(..) {
             nwg::unbind_event_handler(&handler);
         }
     }
+
 }
 
 impl Drop for PanelState {
@@ -611,5 +832,206 @@ impl Drop for PanelState {
         if !self.closing {
             self.cleanup();
         }
+    }
+}
+
+fn toolbar_at(width: f32) -> Toolbar {
+    let y = 16.0;
+    let h = 32.0;
+    let about = Rect {
+        x: width - 18.0 - 64.0,
+        y,
+        w: 64.0,
+        h,
+    };
+    let switch = Rect {
+        x: about.x - 10.0 - 118.0,
+        y,
+        w: 118.0,
+        h,
+    };
+    let unit = Rect {
+        x: switch.x - 8.0 - 36.0,
+        y,
+        w: 36.0,
+        h,
+    };
+    let field = Rect {
+        x: unit.x - 4.0 - 48.0,
+        y: y + 2.0,
+        w: 48.0,
+        h: 28.0,
+    };
+    let label = Rect {
+        x: field.x - 6.0 - 36.0,
+        y,
+        w: 36.0,
+        h,
+    };
+    // The reminder field sits left of the interval group. A narrow window
+    // hides it rather than covering the refresh button; the saved value remains.
+    let alert_unit = Rect {
+        x: label.x - 8.0 - 16.0,
+        y,
+        w: 16.0,
+        h,
+    };
+    let alert_field = Rect {
+        x: alert_unit.x - 4.0 - 40.0,
+        y: y + 2.0,
+        w: 40.0,
+        h: 28.0,
+    };
+    let alert_label = Rect {
+        x: alert_field.x - 6.0 - 36.0,
+        y,
+        w: 36.0,
+        h,
+    };
+    let fits = alert_label.x >= 98.0 + 72.0 + 12.0;
+    let hidden = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
+    Toolbar {
+        add: Rect {
+            x: 18.0,
+            y,
+            w: 72.0,
+            h,
+        },
+        refresh: Rect {
+            x: 98.0,
+            y,
+            w: 72.0,
+            h,
+        },
+        about,
+        switch,
+        label,
+        field,
+        unit,
+        alert_label: if fits { alert_label } else { hidden },
+        alert_field: if fits { alert_field } else { hidden },
+        alert_unit: if fits { alert_unit } else { hidden },
+    }
+}
+
+fn card_layout(
+    width: f32,
+    height: f32,
+    count: usize,
+    scroll: usize,
+) -> (Vec<(usize, Rect)>, usize) {
+    let gap = 14.0;
+    let card_h = 120.0;
+    let content_w = (width - 36.0).max(220.0);
+    let columns = ((content_w + gap) / (220.0 + gap)).clamp(1.0, 4.0) as usize;
+    let card_w = (content_w - gap * (columns.saturating_sub(1) as f32)) / columns as f32;
+    let top = 16.0 + 32.0 + 8.0 + 18.0 + 12.0;
+    let available = (height - top - 16.0).max(card_h);
+    let visible_rows = ((available + gap) / (card_h + gap)).max(1.0) as usize;
+    let rows = count.div_ceil(columns);
+    let max_scroll = rows.saturating_sub(visible_rows);
+    let scroll = scroll.min(max_scroll);
+    let mut visible = Vec::new();
+    for index in 0..count {
+        let row = index / columns;
+        if row < scroll || row >= scroll + visible_rows {
+            continue;
+        }
+        let col = index % columns;
+        visible.push((
+            index,
+            Rect {
+                x: 18.0 + col as f32 * (card_w + gap),
+                y: top + (row - scroll) as f32 * (card_h + gap),
+                w: card_w,
+                h: card_h,
+            },
+        ));
+    }
+    (visible, max_scroll)
+}
+
+fn minutes_from(seconds: u32) -> u32 {
+    (seconds / 60).clamp(1, 30)
+}
+
+fn set_hand_cursor() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, IDC_HAND};
+    // SAFETY: IDC_HAND is a system cursor; no module handle is required.
+    let Ok(cursor) = (unsafe { LoadCursorW(None, IDC_HAND) }) else {
+        return false;
+    };
+    // SAFETY: the cursor remains valid for the process lifetime.
+    let _previous = unsafe { SetCursor(cursor) };
+    true
+}
+
+fn cursor_logical(window: &nwg::Window) -> Option<(f32, f32)> {
+    let raw = window.handle.hwnd()?;
+    let hwnd = windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void);
+    let mut point = windows::Win32::Foundation::POINT::default();
+    // SAFETY: point is a local; hwnd is the panel window.
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).is_err() {
+            return None;
+        }
+        if !windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point).as_bool() {
+            return None;
+        }
+    }
+    let scale = crate::platform::gui::ui_scale() as f32;
+    Some((point.x as f32 / scale, point.y as f32 / scale))
+}
+
+struct PaintGuard {
+    paint: windows::Win32::Graphics::Gdi::PAINTSTRUCT,
+}
+
+fn begin_paint(hwnd: windows::Win32::Foundation::HWND) -> PaintGuard {
+    let mut paint = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+    // SAFETY: paint is a local; BeginPaint validates the update region.
+    unsafe {
+        windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut paint);
+    }
+    PaintGuard { paint }
+}
+
+fn end_paint(hwnd: windows::Win32::Foundation::HWND, guard: PaintGuard) {
+    // SAFETY: pairs with begin_paint on the same HWND.
+    let ended = unsafe { windows::Win32::Graphics::Gdi::EndPaint(hwnd, &guard.paint).as_bool() };
+    if !ended {
+        crate::diag!("结束面板绘制失败");
+    }
+}
+
+fn validate_paint(raw_hwnd: *mut std::ffi::c_void) {
+    let hwnd = windows::Win32::Foundation::HWND(raw_hwnd);
+    let guard = begin_paint(hwnd);
+    end_paint(hwnd, guard);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{card_layout, toolbar_at};
+
+    #[test]
+    fn toolbar_keeps_the_field_between_the_label_and_the_unit() {
+        let bar = toolbar_at(840.0);
+        assert!(bar.label.x < bar.field.x);
+        assert!(bar.field.x + bar.field.w <= bar.unit.x);
+        assert!(bar.switch.x + bar.switch.w <= bar.about.x);
+        assert!(bar.add.x < bar.refresh.x);
+    }
+
+    #[test]
+    fn cards_share_rows_and_scroll_hides_the_rest() {
+        let (visible, max_scroll) = card_layout(840.0, 530.0, 8, 0);
+        assert!(visible.len() < 8 || max_scroll == 0);
+        assert!(visible.iter().all(|(_, rect)| rect.w >= 220.0));
     }
 }

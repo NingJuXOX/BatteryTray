@@ -168,10 +168,16 @@ pub struct DeviceProfile {
     pub show_in_tray: bool,
     /// Notification-area icon ID.
     pub uid: u32,
-    /// Built-in shape or `custom`.
+    /// Built-in shape or `custom`. Shown on the panel.
     pub icon: String,
-    /// Absolute custom-image path.
+    /// Absolute custom-image path for the panel.
     pub icon_path: String,
+    /// Tray shape. Empty means the tray uses [`Self::icon`].
+    #[serde(default)]
+    pub tray_icon: String,
+    /// Tray image. Used only when [`Self::tray_icon`] is `custom`.
+    #[serde(default)]
+    pub tray_icon_path: String,
     /// HID matching rules.
     #[serde(rename = "match")]
     pub match_: MatchConfig,
@@ -185,6 +191,25 @@ pub struct DeviceProfile {
 }
 
 impl DeviceProfile {
+    /// Tray glyph. An empty choice keeps the panel icon.
+    pub fn tray_kind(&self) -> &str {
+        if self.tray_icon.is_empty() {
+            self.icon.as_str()
+        } else {
+            self.tray_icon.as_str()
+        }
+    }
+
+    /// Tray image. Follows [`Self::tray_kind`]: a separate tray icon uses its
+    /// own path, otherwise the panel image.
+    pub fn tray_image(&self) -> &str {
+        if self.tray_icon.is_empty() {
+            self.icon_path.as_str()
+        } else {
+            self.tray_icon_path.as_str()
+        }
+    }
+
     /// Serializes using the legacy `match` field name.
     pub fn to_value(&self) -> Result<Value> {
         // `match_` carries `#[serde(rename = "match")]`, so every serializer
@@ -335,6 +360,8 @@ pub fn custom_profile(key: &str, name: &str, uid: u32) -> DeviceProfile {
         uid: uid.max(1),
         icon: "device".to_owned(),
         icon_path: String::new(),
+        tray_icon: String::new(),
+        tray_icon_path: String::new(),
         match_: MatchConfig::default(),
         request: RequestConfig::default(),
         response: ResponseConfig::default(),
@@ -447,6 +474,8 @@ pub fn normalize_profile(raw: &Value, key: Option<&str>, uid: Option<u32>) -> De
         "uid",
         "icon",
         "icon_path",
+        "tray_icon",
+        "tray_icon_path",
         "match",
         "request",
         "response",
@@ -471,6 +500,15 @@ pub fn normalize_profile(raw: &Value, key: Option<&str>, uid: Option<u32>) -> De
             "device".to_owned()
         },
         icon_path: absolute_path(&text(&data, "icon_path", "")),
+        tray_icon: {
+            let value = text(&data, "tray_icon", "");
+            if value.is_empty() || ICON_KINDS.contains(&value.as_str()) {
+                value
+            } else {
+                String::new()
+            }
+        },
+        tray_icon_path: absolute_path(&text(&data, "tray_icon_path", "")),
         match_: normalize_match(data.get("match").and_then(Value::as_object), &base.match_),
         request: normalize_request(
             data.get("request").and_then(Value::as_object),
@@ -1111,6 +1149,19 @@ mod tests {
         );
         assert_eq!(blank.match_.vid, 0);
         assert_eq!(blank.protocol, "hid_feature");
+    }
+
+    #[test]
+    fn empty_tray_icon_uses_the_panel_icon() {
+        let mut profile = custom_profile("mouse", "鼠标", 1);
+        profile.icon = "mouse".to_owned();
+        profile.icon_path = "panel.png".to_owned();
+        assert_eq!(profile.tray_kind(), "mouse");
+        assert_eq!(profile.tray_image(), "panel.png");
+        profile.tray_icon = "headphone".to_owned();
+        profile.tray_icon_path = "tray.png".to_owned();
+        assert_eq!(profile.tray_kind(), "headphone");
+        assert_eq!(profile.tray_image(), "tray.png");
     }
 
     #[test]

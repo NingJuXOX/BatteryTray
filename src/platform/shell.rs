@@ -352,7 +352,18 @@ pub fn set_autostart(enabled: bool) -> Result<String> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        // The Python build left its own startup shortcut. Leaving it would
+        // keep launching a tray after the user turned autostart off.
+        if let Ok(startup) = known_folder("startup") {
+            let legacy = startup.join(format!("{LEGACY_APP_NAME}.lnk"));
+            match fs::remove_file(&legacy) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         clear_startup_approved(APP_NAME);
+        clear_startup_approved(LEGACY_APP_NAME);
         Ok("已关闭开机自启".to_owned())
     }
 }
@@ -499,8 +510,8 @@ pub struct DesktopEntry {
 
 /// Returns startup and desktop entries created by the Python build.
 ///
-/// Used only to warn the user during installation; this build never edits or
-/// removes them.
+/// Installation only warns about them. Turning autostart off removes the
+/// startup shortcut, because leaving it would keep launching a tray.
 pub fn legacy_entries() -> Vec<PathBuf> {
     let mut found = Vec::new();
     if let Ok(desktop) = known_folder("desktop") {

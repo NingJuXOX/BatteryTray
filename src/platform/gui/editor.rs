@@ -21,6 +21,7 @@ use crate::profiles::{
 use crate::protocol::Reading;
 use native_windows_gui as nwg;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,14 +48,31 @@ enum Page {
     Settings,
 }
 
-/// Opens the wizard. `key` selects an existing device for editing.
+/// Opens the wizard in its own window. `key` selects an existing device.
 pub fn run(key: Option<String>) -> Result<()> {
     let instance = NamedMutex::create(EDITOR_MUTEX_NAME)?;
     if instance.is_none() {
         shell::focus_window(shell::EDITOR_TITLE);
         return Ok(());
     }
+    let state = open(None, key, None)?;
+    super::show_fading(&state.borrow().window);
+    nwg::dispatch_thread_events();
+    if let Ok(mut state) = state.try_borrow_mut() {
+        state.cleanup();
+    }
+    drop(state);
+    drop(instance);
+    Ok(())
+}
+
+fn open(
+    host: Option<&nwg::Window>,
+    key: Option<String>,
+    host_notice: Option<nwg::NoticeSender>,
+) -> Result<Rc<RefCell<EditorState>>> {
     init_gui()?;
+    let owns_window = host.is_none();
     let store = ConfigStore::from_env();
     let profiles = load_profiles(&store);
     let editing = key
@@ -64,15 +82,21 @@ pub fn run(key: Option<String>) -> Result<()> {
     let mode_edit = editing.is_some();
 
     let mut window = nwg::Window::default();
-    nwg::Window::builder()
-        .title(shell::EDITOR_TITLE)
-        .size(crate::platform::gui::window_size(780, 640))
-        .center(true)
-        .flags(nwg::WindowFlags::WINDOW)
-        .build(&mut window)?;
-    theme::apply(&window);
-    crate::platform::gui::apply_window_icon(&window);
-
+    if let Some(host) = host {
+        window.handle = host.handle;
+        let (width, height) = crate::platform::gui::window_size(780, 640);
+        window.set_size(width as u32, height as u32);
+        window.set_text(shell::EDITOR_TITLE);
+    } else {
+        nwg::Window::builder()
+            .title(shell::EDITOR_TITLE)
+            .size(crate::platform::gui::window_size(780, 640))
+            .center(true)
+            .flags(nwg::WindowFlags::WINDOW)
+            .build(&mut window)?;
+        theme::apply(&window);
+        crate::platform::gui::apply_window_icon(&window);
+    }
     let title = label(&window, "")?;
     let hint = label(&window, "")?;
     let status = label(&window, "")?;
@@ -143,6 +167,21 @@ pub fn run(key: Option<String>) -> Result<()> {
     let mut name = nwg::TextInput::default();
     nwg::TextInput::builder().parent(&window).build(&mut name)?;
     let icon_label = label(&window, "图标")?;
+    let mut icon_panel = nwg::Button::default();
+    nwg::Button::builder()
+        .text(&theme::primary_text("界面图标"))
+        .parent(&window)
+        .build(&mut icon_panel)?;
+    let mut icon_tray = nwg::Button::default();
+    nwg::Button::builder()
+        .text(&theme::ghost_text("托盘图标"))
+        .parent(&window)
+        .build(&mut icon_tray)?;
+    let mut same_as_panel = nwg::Button::default();
+    nwg::Button::builder()
+        .text(&theme::ghost_text("与界面相同"))
+        .parent(&window)
+        .build(&mut same_as_panel)?;
     let mut icons = Vec::with_capacity(ICON_CHOICES.len());
     for (kind, label) in ICON_CHOICES {
         let mut button = nwg::Button::default();
@@ -207,6 +246,11 @@ pub fn run(key: Option<String>) -> Result<()> {
 
     let mut state = EditorState {
         window,
+        owns_window,
+        concealed: false,
+        finished: false,
+        host_notice,
+        hosted_gate: None,
         title,
         hint,
         status,
@@ -228,6 +272,9 @@ pub fn run(key: Option<String>) -> Result<()> {
         name_label,
         name,
         icon_label,
+        icon_panel,
+        icon_tray,
+        same_as_panel,
         icons,
         upload,
         icon_path_label,
@@ -267,6 +314,9 @@ pub fn run(key: Option<String>) -> Result<()> {
         uid: editing.as_ref().map(|item| item.uid).unwrap_or(0),
         icon_kind: "device".to_owned(),
         icon_path: String::new(),
+        icon_for_tray: false,
+        tray_icon: String::new(),
+        tray_icon_path: String::new(),
         busy: Arc::new(AtomicBool::new(false)),
         scan_busy: Arc::new(AtomicBool::new(false)),
         queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -283,9 +333,19 @@ pub fn run(key: Option<String>) -> Result<()> {
     let state = Rc::new(std::cell::RefCell::new(state));
     {
         let weak: Weak<std::cell::RefCell<EditorState>> = Rc::downgrade(&state);
+        let hosted = Arc::new(AtomicBool::new(!owns_window));
+        state.borrow_mut().hosted_gate = Some(Arc::clone(&hosted));
         let handler = nwg::full_bind_event_handler(
             &state.borrow().window.handle,
-            move |event, _data, handle| {
+            move |event, data, handle| {
+                // This subclass is installed after the panel's, so it runs first.
+                // Leaving WM_CLOSE's default `should_exit` set destroys the shared
+                // window before the panel can return to the cards.
+                if event == nwg::Event::OnWindowClose && hosted.load(Ordering::Relaxed) {
+                    if let nwg::EventData::OnWindowClose(close) = data {
+                        close.close(false);
+                    }
+                }
                 if let Some(state) = weak.upgrade() {
                     if let Ok(mut state) = state.try_borrow_mut() {
                         state.on_event(event, handle);
@@ -296,14 +356,7 @@ pub fn run(key: Option<String>) -> Result<()> {
         state.borrow_mut().handlers.push(handler);
     }
     state.borrow_mut().show_page();
-    super::show_window(&state.borrow().window);
-    nwg::dispatch_thread_events();
-    if let Ok(mut state) = state.try_borrow_mut() {
-        state.cleanup();
-    }
-    drop(state);
-    drop(instance);
-    Ok(())
+    Ok(state)
 }
 
 /// One live read, kept so a wrong or failed result can be copied back to the model.
@@ -377,6 +430,13 @@ fn failure_packet(
 
 struct EditorState {
     window: nwg::Window,
+    owns_window: bool,
+    concealed: bool,
+    finished: bool,
+    host_notice: Option<nwg::NoticeSender>,
+    /// While true, this wizard's subclass must not let WM_CLOSE destroy the
+    /// shared window. Cleared when the wizard returns to the panel.
+    hosted_gate: Option<Arc<AtomicBool>>,
     title: nwg::Label,
     hint: nwg::Label,
     status: nwg::Label,
@@ -398,6 +458,9 @@ struct EditorState {
     name_label: nwg::Label,
     name: nwg::TextInput,
     icon_label: nwg::Label,
+    icon_panel: nwg::Button,
+    icon_tray: nwg::Button,
+    same_as_panel: nwg::Button,
     icons: Vec<nwg::Button>,
     upload: nwg::Button,
     icon_path_label: nwg::Label,
@@ -432,6 +495,10 @@ struct EditorState {
     uid: u32,
     icon_kind: String,
     icon_path: String,
+    /// When set, the icon tiles edit the tray choice instead of the panel.
+    icon_for_tray: bool,
+    tray_icon: String,
+    tray_icon_path: String,
     busy: Arc<AtomicBool>,
     scan_busy: Arc<AtomicBool>,
     queue: Arc<Mutex<VecDeque<std::result::Result<Reading, String>>>>,
@@ -443,6 +510,10 @@ struct EditorState {
 impl EditorState {
     fn on_event(&mut self, event: nwg::Event, handle: nwg::ControlHandle) {
         if handle == self.window.handle && event == nwg::Event::OnWindowClose {
+            // Hosted in the panel: this click must not destroy that window.
+            if !self.owns_window {
+                return;
+            }
             self.close();
         } else if handle == self.notice.handle && event == nwg::Event::OnNotice {
             self.drain_test();
@@ -471,6 +542,14 @@ impl EditorState {
             self.copy_failure();
         } else if handle == self.switch_if.handle && event == nwg::Event::OnButtonClick {
             self.switch_interface_and_read();
+        } else if handle == self.icon_panel.handle && event == nwg::Event::OnButtonClick {
+            self.set_icon_target(false);
+        } else if handle == self.icon_tray.handle && event == nwg::Event::OnButtonClick {
+            self.set_icon_target(true);
+        } else if handle == self.same_as_panel.handle && event == nwg::Event::OnButtonClick {
+            self.tray_icon.clear();
+            self.tray_icon_path.clear();
+            self.refresh_icons();
         } else if handle == self.upload.handle && event == nwg::Event::OnButtonClick {
             self.choose_icon();
         } else if handle == self.save.handle && event == nwg::Event::OnButtonClick {
@@ -496,6 +575,10 @@ impl EditorState {
     // -- pages ------------------------------------------------------------
 
     fn show_page(&mut self) {
+        if self.concealed {
+            self.conceal();
+            return;
+        }
         let page = self.page;
         let method = page == Page::Method;
         let pick = page == Page::Pick;
@@ -535,7 +618,10 @@ impl EditorState {
 
         self.name_label.set_visible(settings);
         self.name.set_visible(settings);
-        self.icon_label.set_visible(settings);
+        self.icon_label.set_visible(false);
+        self.icon_panel.set_visible(settings);
+        self.icon_tray.set_visible(settings);
+        self.same_as_panel.set_visible(settings && self.icon_for_tray);
         for icon in &self.icons {
             icon.set_visible(settings);
         }
@@ -550,6 +636,9 @@ impl EditorState {
         self.delete.set_visible(settings && self.editing);
         self.export.set_visible(settings);
         self.cancel.set_visible(true);
+        self.title.set_visible(true);
+        self.hint.set_visible(true);
+        self.status.set_visible(true);
 
         if pick {
             // Enumeration now runs on a worker; the list fills in as soon as
@@ -662,7 +751,9 @@ impl EditorState {
                     content_w.saturating_sub(82),
                     32
                 );
-                crate::place!(self.icon_label, pad as i32, 138, content_w, 22);
+                crate::place!(self.icon_panel, pad as i32, 134, 96, 30);
+                crate::place!(self.icon_tray, (pad + 104) as i32, 134, 96, 30);
+                crate::place!(self.same_as_panel, (pad + 208) as i32, 134, 112, 30);
                 let tile = 104_u32;
                 for (index, icon) in self.icons.iter().enumerate() {
                     crate::place!(
@@ -755,6 +846,9 @@ impl EditorState {
             profile.icon.clone()
         };
         self.icon_path = profile.icon_path.clone();
+        self.tray_icon = profile.tray_icon.clone();
+        self.tray_icon_path = profile.tray_icon_path.clone();
+        self.icon_for_tray = false;
         self.tray.set(profile.show_in_tray);
         let summary = format!(
             "协议 {} · {:04X}:{:04X} · MI {}",
@@ -766,8 +860,7 @@ impl EditorState {
         self.set_label(&self.summary, &summary);
         self.pending = Some(profile);
         self.page = Page::Settings;
-        self.refresh_icons();
-        self.show_page();
+        self.set_icon_target(false);
     }
 
     // -- device list ------------------------------------------------------
@@ -1181,31 +1274,69 @@ impl EditorState {
 
     // -- settings ---------------------------------------------------------
 
+    fn set_icon_target(&mut self, tray: bool) {
+        self.icon_for_tray = tray;
+        let panel = if tray {
+            theme::ghost_text("界面图标")
+        } else {
+            theme::primary_text("界面图标")
+        };
+        let tray_label = if tray {
+            theme::primary_text("托盘图标")
+        } else {
+            theme::ghost_text("托盘图标")
+        };
+        self.icon_panel.set_text(&panel);
+        self.icon_tray.set_text(&tray_label);
+        theme::repaint(&self.icon_panel);
+        theme::repaint(&self.icon_tray);
+        self.refresh_icons();
+        self.show_page();
+    }
+
+    fn active_icon(&self) -> (&str, &str) {
+        if self.icon_for_tray {
+            (self.tray_icon.as_str(), self.tray_icon_path.as_str())
+        } else {
+            (self.icon_kind.as_str(), self.icon_path.as_str())
+        }
+    }
+
     fn select_icon(&mut self, kind: &str) {
-        self.icon_kind = kind.to_owned();
-        if kind != "custom" {
-            self.icon_path.clear();
+        if self.icon_for_tray {
+            self.tray_icon = kind.to_owned();
+            if kind != "custom" {
+                self.tray_icon_path.clear();
+            }
+        } else {
+            self.icon_kind = kind.to_owned();
+            if kind != "custom" {
+                self.icon_path.clear();
+            }
         }
         self.refresh_icons();
     }
 
     fn refresh_icons(&mut self) {
+        let (kind_now, path_now) = self.active_icon();
         for (index, (kind, label)) in ICON_CHOICES.iter().enumerate() {
             if let Some(button) = self.icons.get(index) {
-                button.set_text(&theme::icon_text(kind, self.icon_kind == *kind, label));
+                button.set_text(&theme::icon_text(kind, kind_now == *kind, label));
                 theme::repaint(button);
             }
         }
-        let hint = if self.icon_path.is_empty() {
-            if self.icon_kind == "custom" {
-                "尚未选择图片"
+        let hint = if self.icon_for_tray && self.tray_icon.is_empty() {
+            "与界面相同".to_owned()
+        } else if path_now.is_empty() {
+            if kind_now == "custom" {
+                "尚未选择图片".to_owned()
             } else {
-                "使用内置图标；也可以上传 PNG/ICO/BMP/SVG"
+                "使用内置图标；也可以上传 PNG/ICO/BMP/SVG".to_owned()
             }
         } else {
-            &self.icon_path
+            path_now.to_owned()
         };
-        self.set_label(&self.icon_path_label, hint);
+        self.set_label(&self.icon_path_label, &hint);
     }
 
     fn choose_icon(&mut self) {
@@ -1230,8 +1361,14 @@ impl EditorState {
         let path = std::path::PathBuf::from(path);
         match crate::icon::validate_image_file(&path) {
             Ok(()) => {
-                self.icon_path = path.to_string_lossy().to_string();
-                self.icon_kind = "custom".to_owned();
+                let stored = path.to_string_lossy().to_string();
+                if self.icon_for_tray {
+                    self.tray_icon_path = stored;
+                    self.tray_icon = "custom".to_owned();
+                } else {
+                    self.icon_path = stored;
+                    self.icon_kind = "custom".to_owned();
+                }
                 self.refresh_icons();
                 self.set_status("已选择自定义图标。");
             }
@@ -1256,6 +1393,8 @@ impl EditorState {
         profile.name = name.to_owned();
         profile.icon = self.icon_kind.clone();
         profile.icon_path = self.icon_path.clone();
+        profile.tray_icon = self.tray_icon.clone();
+        profile.tray_icon_path = self.tray_icon_path.clone();
         profile.show_in_tray = self.tray.get();
         profile.enabled = true;
 
@@ -1352,13 +1491,81 @@ impl EditorState {
         }
         self.closing = true;
         self.timer.stop();
-        nwg::stop_thread_dispatch();
+        if self.owns_window {
+            nwg::stop_thread_dispatch();
+            return;
+        }
+        // The panel owns the window. Hide the wizard and let it restore the cards.
+        self.concealed = true;
+        self.conceal();
+        self.finished = true;
+        if let Some(gate) = &self.hosted_gate {
+            gate.store(false, Ordering::Relaxed);
+        }
+        // Window::drop calls DestroyWindow. Blank the shared handle before the
+        // panel drops this state, or cancel tears the panel down with it.
+        self.window.handle = nwg::ControlHandle::NoHandle;
+        if let Some(sender) = self.host_notice.take() {
+            sender.notice();
+        }
+    }
+
+    fn conceal(&self) {
+        self.title.set_visible(false);
+        self.hint.set_visible(false);
+        self.status.set_visible(false);
+        self.ai.set_visible(false);
+        self.ai_hint.set_visible(false);
+        self.import.set_visible(false);
+        self.import_hint.set_visible(false);
+        self.devices.set_visible(false);
+        self.list_status.set_visible(false);
+        self.copy.set_visible(false);
+        self.paste.set_visible(false);
+        self.test.set_visible(false);
+        self.expected_label.set_visible(false);
+        self.expected.set_visible(false);
+        self.expected_unit.set_visible(false);
+        self.copy_failure.set_visible(false);
+        self.switch_if.set_visible(false);
+        self.json_box.set_visible(false);
+        self.name_label.set_visible(false);
+        self.name.set_visible(false);
+        self.icon_label.set_visible(false);
+        self.icon_panel.set_visible(false);
+        self.icon_tray.set_visible(false);
+        self.same_as_panel.set_visible(false);
+        self.upload.set_visible(false);
+        self.icon_path_label.set_visible(false);
+        self.tray.button.set_visible(false);
+        self.summary.set_visible(false);
+        self.back.set_visible(false);
+        self.next.set_visible(false);
+        self.save.set_visible(false);
+        self.delete.set_visible(false);
+        self.export.set_visible(false);
+        self.cancel.set_visible(false);
+        for icon in &self.icons {
+            icon.set_visible(false);
+        }
     }
 
     fn cleanup(&mut self) {
         self.timer.stop();
         for handler in self.handlers.drain(..) {
-            nwg::unbind_event_handler(&handler);
+            // Unbind panics if a child HWND is already gone. A panic here used
+            // to abort the process and take the panel with it.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                nwg::unbind_event_handler(&handler);
+            }))
+            .is_err()
+            {
+                crate::diag!("解除向导事件失败");
+            }
+        }
+        if !self.owns_window {
+            // Drop must not destroy the panel window this wizard was hosted in.
+            self.window.handle = nwg::ControlHandle::NoHandle;
         }
     }
 }
@@ -1367,6 +1574,9 @@ impl Drop for EditorState {
     fn drop(&mut self) {
         if !self.closing {
             self.cleanup();
+        }
+        if !self.owns_window {
+            self.window.handle = nwg::ControlHandle::NoHandle;
         }
     }
 }

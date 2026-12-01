@@ -606,12 +606,14 @@ struct ScaledIcon {
     offset_y: i64,
 }
 
-static SCALED_ICONS: OnceLock<Mutex<HashMap<(PathBuf, u32), ScaledIcon>>> = OnceLock::new();
+type ScaledIconCache = HashMap<(PathBuf, u32, bool), ScaledIcon>;
+
+static SCALED_ICONS: OnceLock<Mutex<ScaledIconCache>> = OnceLock::new();
 
 /// Upper bound on cached renders; 32 devices at two icon sizes stay well below.
 const SCALED_ICON_LIMIT: usize = 64;
 
-fn scaled_icons() -> &'static Mutex<HashMap<(PathBuf, u32), ScaledIcon>> {
+fn scaled_icons() -> &'static Mutex<ScaledIconCache> {
     SCALED_ICONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -621,8 +623,12 @@ fn scaled_icons() -> &'static Mutex<HashMap<(PathBuf, u32), ScaledIcon>> {
 /// changes, which for a custom image used to reread the file and rerun the SVG
 /// rasterizer every minute. Only the scaling depends on the file and the icon
 /// size; the battery bar on top is what actually changes.
-fn scaled_icon(path: &Path, size: u32) -> Result<(Arc<RgbaImage>, i64, i64)> {
-    let key = (path.to_path_buf(), size);
+fn scaled_icon(
+    path: &Path,
+    size: u32,
+    reserve_bar: bool,
+) -> Result<(Arc<RgbaImage>, i64, i64)> {
+    let key = (path.to_path_buf(), size, reserve_bar);
     let signature = crate::config::file_signature(path);
     if let Ok(cache) = scaled_icons().lock() {
         if let Some(entry) = cache.get(&key).filter(|entry| entry.signature == signature) {
@@ -630,8 +636,12 @@ fn scaled_icon(path: &Path, size: u32) -> Result<(Arc<RgbaImage>, i64, i64)> {
         }
     }
     let source = load_image(path)?;
-    let available_height = (size as f64 * 0.76).max(4.0) as u32;
-    let available_width = (size as f64 * 0.86).max(4.0) as u32;
+    // The tray icon keeps the bottom of the square for the battery bar. A panel
+    // card already prints the percentage, so the picture can use the whole slot.
+    let height_ratio = if reserve_bar { 0.76 } else { 0.92 };
+    let width_ratio = if reserve_bar { 0.86 } else { 0.92 };
+    let available_height = (size as f64 * height_ratio).max(4.0) as u32;
+    let available_width = (size as f64 * width_ratio).max(4.0) as u32;
     let ratio = (f64::from(available_width) / f64::from(source.width()))
         .min(f64::from(available_height) / f64::from(source.height()));
     let width = ((source.width() as f64 * ratio).round() as u32).max(1);
@@ -642,7 +652,11 @@ fn scaled_icon(path: &Path, size: u32) -> Result<(Arc<RgbaImage>, i64, i64)> {
             .to_rgba8(),
     );
     let offset_x = ((size - width) / 2) as i64;
-    let offset_y = ((available_height - height) / 2) as i64;
+    let offset_y = if reserve_bar {
+        ((available_height - height) / 2) as i64
+    } else {
+        ((size - height) / 2) as i64
+    };
     let mut cache = match scaled_icons().lock() {
         Ok(cache) => cache,
         Err(poisoned) => poisoned.into_inner(),
@@ -662,6 +676,18 @@ fn scaled_icon(path: &Path, size: u32) -> Result<(Arc<RgbaImage>, i64, i64)> {
     Ok((image, offset_x, offset_y))
 }
 
+/// Renders a custom image for a panel card, without the tray battery bar.
+///
+/// The card already shows the percentage as text. A missing or unreadable file
+/// is an error so the caller can fall back to the generic silhouette.
+pub fn custom_glyph_rgba(path: &Path, size: u32) -> Result<RgbaImage> {
+    let size = size.clamp(8, 256);
+    let (resized, offset_x, offset_y) = scaled_icon(path, size, false)?;
+    let mut canvas = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
+    image::imageops::overlay(&mut canvas, resized.as_ref(), offset_x, offset_y);
+    Ok(canvas)
+}
+
 /// Renders a custom image with the same battery bar; missing images use `device`.
 pub fn custom_icon_rgba(
     path: &Path,
@@ -671,7 +697,7 @@ pub fn custom_icon_rgba(
     light_taskbar: bool,
 ) -> Result<RgbaImage> {
     let size = size.clamp(8, 256);
-    let (resized, offset_x, offset_y) = scaled_icon(path, size)?;
+    let (resized, offset_x, offset_y) = scaled_icon(path, size, true)?;
     let mut canvas = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
     image::imageops::overlay(&mut canvas, resized.as_ref(), offset_x, offset_y);
     let (track, fill, bolt) = battery_layers(size as usize, percent, charging, light_taskbar);
@@ -727,6 +753,31 @@ mod tests {
         assert!(mouse.pixels().any(|pixel| pixel.0 == [34, 197, 94, 255]));
         let unknown = device_icon_rgba("mouse", None, 16, false, false);
         assert!(!unknown.pixels().any(|pixel| pixel.0 == [34, 197, 94, 255]));
+    }
+
+    #[test]
+    fn custom_glyph_keeps_the_picture_without_a_battery_bar() {
+        let Some(directory) = tempfile::tempdir().ok() else {
+            return;
+        };
+        let path = directory.path().join("icon.png");
+        let source = RgbaImage::from_pixel(8, 8, Rgba([220, 30, 40, 255]));
+        let mut encoded = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut encoded);
+        assert!(encoder
+            .write_image(source.as_raw(), 8, 8, image::ColorType::Rgba8.into())
+            .is_ok());
+        assert!(std::fs::write(&path, encoded).is_ok());
+        let rendered = custom_glyph_rgba(&path, 32);
+        assert!(rendered.is_ok(), "glyph render failed: {rendered:?}");
+        let rendered = rendered.unwrap_or_else(|_| RgbaImage::new(0, 0));
+        assert!(rendered.pixels().any(|pixel| pixel.0 == [220, 30, 40, 255]));
+        assert!(
+            !rendered
+                .pixels()
+                .any(|pixel| pixel.0 == [34, 197, 94, 255]),
+            "panel glyph should not draw the tray battery bar"
+        );
     }
 
     #[test]
