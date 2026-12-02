@@ -10,6 +10,10 @@ use std::sync::{Mutex, OnceLock};
 
 /// Current device-list schema version.
 pub const DEVICES_VERSION: u64 = 1;
+
+fn default_low_percent() -> u8 {
+    20
+}
 /// Maximum number of configured devices.
 pub const MAX_PROFILES: usize = 32;
 /// Supported protocol identifiers.
@@ -178,6 +182,9 @@ pub struct DeviceProfile {
     /// Tray image. Used only when [`Self::tray_icon`] is `custom`.
     #[serde(default)]
     pub tray_icon_path: String,
+    /// Notifies the first time a reading falls below this percent. Zero disables it.
+    #[serde(default = "default_low_percent")]
+    pub low_percent: u8,
     /// HID matching rules.
     #[serde(rename = "match")]
     pub match_: MatchConfig,
@@ -362,6 +369,7 @@ pub fn custom_profile(key: &str, name: &str, uid: u32) -> DeviceProfile {
         icon_path: String::new(),
         tray_icon: String::new(),
         tray_icon_path: String::new(),
+        low_percent: default_low_percent(),
         match_: MatchConfig::default(),
         request: RequestConfig::default(),
         response: ResponseConfig::default(),
@@ -476,6 +484,7 @@ pub fn normalize_profile(raw: &Value, key: Option<&str>, uid: Option<u32>) -> De
         "icon_path",
         "tray_icon",
         "tray_icon_path",
+        "low_percent",
         "match",
         "request",
         "response",
@@ -509,6 +518,7 @@ pub fn normalize_profile(raw: &Value, key: Option<&str>, uid: Option<u32>) -> De
             }
         },
         tray_icon_path: absolute_path(&text(&data, "tray_icon_path", "")),
+        low_percent: integer(&data, "low_percent", 20, 0, 100) as u8,
         match_: normalize_match(data.get("match").and_then(Value::as_object), &base.match_),
         request: normalize_request(
             data.get("request").and_then(Value::as_object),
@@ -875,7 +885,8 @@ const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议�
 - 配置由向导写入：%APPDATA%\BatteryTray\config.json
 - 能执行程序时，用下面的 --try-protocol 自己验证。不能执行时，请用户跑这一条命令，把结果文件贴回来。不要让用户自己编报文，不要打开第三方网页。
 - 只看描述符、不发报文时，可以打开 "{program_path}" --debug-ui。
-- 用户看到的电量大约：{expected_percent}
+- 用户看到的电量大约：{expected_percent}。没填也可以继续分析，填了能对照读数，成功率更高。
+- 官方驱动或配套软件：{driver_source}
 - {interface_lock}
 
 【硬性约束】
@@ -890,7 +901,7 @@ const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议�
 【取证】
 1. 上方已经给出用户选中的设备。如果型号、连接方式（2.4G 接收器 / 有线）仍不清楚，先问，不要凭名称猜测。
 2. 接口已经由向导选定，见上方锁定说明。不要另选 MI，除非上一轮失败说明这个接口没有电量报告。
-3. 优先请用户提供官方驱动或配套软件中的查询命令、Report ID、报文长度、电量偏移、充电标志。逆向结论必须标明依据：文件名、函数或字节序列。
+3. 如果上方给出了官方驱动地址（网址或本地路径），优先从那里逆向查询命令、Report ID、报文长度、电量偏移、充电标志。逆向结论必须标明依据：文件名、函数或字节序列。地址没填时，改用接口证据和实机试读，不要因此拒绝分析。
 4. 没有官方材料时，先给一个查询候选，立刻用【用程序验证】实机试读，再按结果文件改偏移。设备休眠时不回应，请用户先唤醒再读，不要据此断定协议不支持。
 5. 充电标志需要插线前后两组响应才能确认。确认不了就不要启用充电判断。
 6. 证据不足时先列出缺少项，不要输出 JSON。
@@ -947,7 +958,7 @@ const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议�
 /// picked (VID/PID, serial, interfaces); it is inserted right below the target
 /// device line so the AI never has to guess the hardware.
 pub fn make_ai_prompt_with(profile: &DeviceProfile, evidence: &str) -> String {
-    make_ai_prompt_for(profile, evidence, "")
+    make_ai_prompt_for(profile, evidence, "", "")
 }
 
 /// Builds the wizard prompt and fills in the percentage the user can see.
@@ -958,6 +969,7 @@ pub fn make_ai_prompt_for(
     profile: &DeviceProfile,
     evidence: &str,
     expected_percent: &str,
+    driver_source: &str,
 ) -> String {
     let vid_pid = if profile.match_.vid > 0 && profile.match_.pid > 0 {
         format!(
@@ -986,6 +998,14 @@ pub fn make_ai_prompt_for(
     } else {
         expected_percent.trim().to_owned()
     };
+    let driver = if driver_source.trim().is_empty() {
+        "用户还没填。可以继续分析，但有官方驱动时请优先逆向。".to_owned()
+    } else {
+        format!(
+            "{}。这是用户提供的网址或本地路径，优先从这里逆向协议。",
+            driver_source.trim()
+        )
+    };
     let program_path = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "电量托盘.exe".to_owned());
@@ -996,6 +1016,7 @@ pub fn make_ai_prompt_for(
         .replace("{device_block}", evidence.trim())
         .replace("{interface_lock}", &interface_lock)
         .replace("{expected_percent}", &expected)
+        .replace("{driver_source}", &driver)
 }
 
 /// Builds the prompt for a profile without extra device evidence.
@@ -1225,7 +1246,7 @@ mod tests {
     fn prompt_locks_the_selected_interface_and_expected_percent() {
         let mut profile = sample_profiles()[0].clone();
         profile.match_.interface_number = 1;
-        let prompt = make_ai_prompt_for(&profile, "", "60");
+        let prompt = make_ai_prompt_for(&profile, "", "60", "");
         assert!(prompt.contains("向导已选定接口 MI=1"));
         assert!(prompt.contains("用户看到的电量大约：60"));
         assert!(!prompt.contains("用户还没填"));

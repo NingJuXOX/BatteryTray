@@ -141,6 +141,12 @@ fn open(
         .parent(&window)
         .build(&mut expected)?;
     let expected_unit = label(&window, "%")?;
+    crate::platform::gui::theme::center_edit(&expected.handle);
+    let driver_label = label(&window, "官方驱动地址")?;
+    let mut driver = nwg::TextInput::default();
+    nwg::TextInput::builder()
+        .parent(&window)
+        .build(&mut driver)?;
     let mut copy_failure = nwg::Button::default();
     nwg::Button::builder()
         .text(&theme::ghost_text("复制失败给 AI"))
@@ -198,6 +204,16 @@ fn open(
         .build(&mut upload)?;
     let icon_path_label = label(&window, "")?;
     let tray = Toggle::build(&window, "在托盘显示", true)?;
+    let low_label = label(&window, "低电量提醒")?;
+    let mut low = nwg::TextInput::default();
+    nwg::TextInput::builder()
+        .text("20")
+        .limit(3)
+        .parent(&window)
+        .build(&mut low)?;
+    crate::platform::gui::theme::center_edit(&low.handle);
+    let low_unit = label(&window, "%")?;
+    let low_hint = label(&window, "填 0 则不开启")?;
     let summary = label(&window, "")?;
 
     let mut back = nwg::Button::default();
@@ -266,6 +282,8 @@ fn open(
         expected_label,
         expected,
         expected_unit,
+        driver_label,
+        driver,
         copy_failure,
         switch_if,
         json_box,
@@ -279,6 +297,10 @@ fn open(
         upload,
         icon_path_label,
         tray,
+        low_label,
+        low,
+        low_unit,
+        low_hint,
         summary,
         back,
         next,
@@ -452,6 +474,8 @@ struct EditorState {
     expected_label: nwg::Label,
     expected: nwg::TextInput,
     expected_unit: nwg::Label,
+    driver_label: nwg::Label,
+    driver: nwg::TextInput,
     copy_failure: nwg::Button,
     switch_if: nwg::Button,
     json_box: nwg::TextBox,
@@ -465,6 +489,10 @@ struct EditorState {
     upload: nwg::Button,
     icon_path_label: nwg::Label,
     tray: Toggle,
+    low_label: nwg::Label,
+    low: nwg::TextInput,
+    low_unit: nwg::Label,
+    low_hint: nwg::Label,
     summary: nwg::Label,
     back: nwg::Button,
     next: nwg::Button,
@@ -599,6 +627,8 @@ impl EditorState {
         self.expected_label.set_visible(json);
         self.expected.set_visible(json);
         self.expected_unit.set_visible(json);
+        self.driver_label.set_visible(json);
+        self.driver.set_visible(json);
         self.copy_failure.set_visible(
             json && self
                 .probe
@@ -628,6 +658,10 @@ impl EditorState {
         self.upload.set_visible(settings);
         self.icon_path_label.set_visible(settings);
         self.tray.button.set_visible(settings);
+        self.low_label.set_visible(settings);
+        self.low.set_visible(settings);
+        self.low_unit.set_visible(settings);
+        self.low_hint.set_visible(settings);
         self.summary.set_visible(settings);
 
         self.next.set_visible(pick);
@@ -667,7 +701,7 @@ impl EditorState {
             Page::Method => "先选择一种导入方式，两种方式都会验证设备是否真的能读出电量。",
             Page::Pick => "列表每 2 秒自动刷新：可通过拔插设备确认目标设备，刚接入的会标记出来。",
             Page::Json if self.ai_flow => {
-                "读取前先动一下设备。先填现在大致的电量，再复制提示词。读到数字后还要你确认和设备一致，才会进入设置。"
+                "电量和官方驱动地址都可以留空。填了能提高分析成功率。读取前先动一下设备。"
             }
             Page::Json => "粘贴协议 JSON。读到数字后还要你确认和设备一致，才会进入设置。",
             Page::Settings => "设置只影响显示方式，协议已在导入时验证通过。",
@@ -719,26 +753,34 @@ impl EditorState {
                 crate::place!(self.next, (pad + 96) as i32, action_y, 110, 34);
             }
             Page::Json => {
-                crate::place!(self.expected_label, pad as i32, 86, 128, 28);
-                crate::place!(self.expected, (pad + 132) as i32, 84, 64, 32);
-                crate::place!(self.expected_unit, (pad + 202) as i32, 86, 24, 28);
-                crate::place!(self.copy, pad as i32, 124, 118, 34);
-                crate::place!(self.paste, (pad + 126) as i32, 124, 110, 34);
-                crate::place!(self.test, (pad + 244) as i32, 124, 128, 34);
-                crate::place!(self.copy_failure, (pad + 380) as i32, 124, 140, 34);
+                crate::place!(self.expected_label, pad as i32, 82, 108, 28);
+                crate::place!(self.expected, (pad + 112) as i32, 80, 56, 32);
+                crate::place!(self.expected_unit, (pad + 172) as i32, 82, 20, 28);
+                crate::place!(self.driver_label, (pad + 204) as i32, 82, 108, 28);
+                crate::place!(
+                    self.driver,
+                    (pad + 316) as i32,
+                    80,
+                    content_w.saturating_sub(316),
+                    32
+                );
+                crate::place!(self.copy, pad as i32, 122, 118, 34);
+                crate::place!(self.paste, (pad + 126) as i32, 122, 110, 34);
+                crate::place!(self.test, (pad + 244) as i32, 122, 128, 34);
+                crate::place!(self.copy_failure, (pad + 380) as i32, 122, 140, 34);
                 crate::place!(
                     self.switch_if,
                     (pad + content_w).saturating_sub(132) as i32,
-                    124,
+                    122,
                     132,
                     34
                 );
                 crate::place!(
                     self.json_box,
                     pad as i32,
-                    168,
+                    166,
                     content_w,
-                    (action_y - 168 - 12) as u32
+                    (action_y - 166 - 12) as u32
                 );
                 crate::place!(self.back, pad as i32, action_y, 88, 34);
             }
@@ -773,7 +815,11 @@ impl EditorState {
                     24
                 );
                 crate::place!(self.tray.button, pad as i32, 310, 148, 28);
-                crate::place!(self.summary, pad as i32, 348, content_w, 24);
+                crate::place!(self.low_label, pad as i32, 350, 96, 28);
+                crate::place!(self.low, (pad + 100) as i32, 348, 72, 32);
+                crate::place!(self.low_unit, (pad + 178) as i32, 350, 20, 28);
+                crate::place!(self.low_hint, (pad + 204) as i32, 350, 160, 28);
+                crate::place!(self.summary, pad as i32, 388, content_w, 24);
                 // Keep clear of the cancel button, which owns the right edge.
                 crate::place!(
                     self.save,
@@ -788,6 +834,10 @@ impl EditorState {
             }
         }
         theme::polish(&self.window);
+        if self.page == Page::Settings {
+            theme::refresh_edit(&self.name.handle);
+            theme::refresh_edit(&self.low.handle);
+        }
     }
 
     // -- navigation -------------------------------------------------------
@@ -850,6 +900,7 @@ impl EditorState {
         self.tray_icon_path = profile.tray_icon_path.clone();
         self.icon_for_tray = false;
         self.tray.set(profile.show_in_tray);
+        self.low.set_text(&profile.low_percent.to_string());
         let summary = format!(
             "协议 {} · {:04X}:{:04X} · MI {}",
             profile.protocol,
@@ -963,20 +1014,19 @@ impl EditorState {
             self.set_status("请先选择目标设备。");
             return;
         };
-        let percent = match self.noted_percent() {
-            Ok(percent) => percent,
-            Err(error) => {
-                self.set_status(&error);
-                return;
-            }
-        };
+        let percent = self.expected.text();
+        let percent = percent.trim();
+        if !percent.is_empty() && percent.parse::<u8>().ok().filter(|value| *value <= 100).is_none()
+        {
+            self.set_status("大约电量要填 0 到 100 的整数，也可以留空。");
+            return;
+        }
         self.ensure_identity(&candidate.name);
         let seed = candidate.seed_profile(&self.key, self.uid);
-        let prompt = make_ai_prompt_for(&seed, &candidate.evidence(), &percent.to_string());
+        let driver = self.driver.text();
+        let prompt = make_ai_prompt_for(&seed, &candidate.evidence(), percent, driver.trim());
         nwg::Clipboard::set_data_text(&self.window, &prompt);
-        self.set_status(&format!(
-            "提示词已复制，已写明大约 {percent}%。只粘贴 AI 返回的 JSON，再点读取并导入。"
-        ));
+        self.set_status("提示词已复制。电量和驱动地址留空也能分析，填了成功率更高。");
     }
 
     /// Copies the shareable protocol of the device on the settings page.
@@ -1051,15 +1101,12 @@ impl EditorState {
         Ok(profile)
     }
 
-    fn noted_percent(&self) -> std::result::Result<u8, String> {
-        let text = self.expected.text();
+    fn noted_low_percent(&self) -> std::result::Result<u8, String> {
+        let text = self.low.text();
         let text = text.trim();
-        if text.is_empty() {
-            return Err("先填写现在大致的电量，再复制提示词。".to_owned());
-        }
         match text.parse::<u8>() {
             Ok(value) if value <= 100 => Ok(value),
-            _ => Err("大约电量要填 0 到 100 的整数。".to_owned()),
+            _ => Err("低电量提醒要填 0 到 100 的整数，填 0 则不开启。".to_owned()),
         }
     }
 
@@ -1396,6 +1443,13 @@ impl EditorState {
         profile.tray_icon = self.tray_icon.clone();
         profile.tray_icon_path = self.tray_icon_path.clone();
         profile.show_in_tray = self.tray.get();
+        profile.low_percent = match self.noted_low_percent() {
+            Ok(value) => value,
+            Err(error) => {
+                self.set_status(&error);
+                return;
+            }
+        };
         profile.enabled = true;
 
         let store = ConfigStore::from_env();
@@ -1526,6 +1580,8 @@ impl EditorState {
         self.expected_label.set_visible(false);
         self.expected.set_visible(false);
         self.expected_unit.set_visible(false);
+        self.driver_label.set_visible(false);
+        self.driver.set_visible(false);
         self.copy_failure.set_visible(false);
         self.switch_if.set_visible(false);
         self.json_box.set_visible(false);
@@ -1538,6 +1594,10 @@ impl EditorState {
         self.upload.set_visible(false);
         self.icon_path_label.set_visible(false);
         self.tray.button.set_visible(false);
+        self.low_label.set_visible(false);
+        self.low.set_visible(false);
+        self.low_unit.set_visible(false);
+        self.low_hint.set_visible(false);
         self.summary.set_visible(false);
         self.back.set_visible(false);
         self.next.set_visible(false);

@@ -13,14 +13,15 @@ use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateEllipticRgn, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn,
     CreateSolidBrush, DeleteObject,
     DrawTextW,
-    FillRect, FillRgn, GetWindowDC, InvalidateRect, LineTo, MoveToEx, RedrawWindow, ReleaseDC,
+    FillRect, FillRgn, GetDC, GetWindowDC, InvalidateRect, LineTo, MoveToEx, RedrawWindow, ReleaseDC,
     SelectObject, SetBkColor, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, HBRUSH, HDC, HFONT, HGDIOBJ, OPAQUE, PS_SOLID,
     RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RGN_DIFF, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, GetClassNameW, GetClientRect, GetWindowRect, GetWindowTextW, SendMessageW,
+    CallWindowProcW, GetClassNameW, GetClientRect, GetWindowRect, GetWindowTextW,
+    SendMessageW,
     SetWindowLongPtrW, SetWindowPos, GWLP_WNDPROC, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_GETFONT, WM_NCPAINT, WM_PAINT, WNDPROC,
@@ -147,6 +148,23 @@ pub(crate) fn icon_text(kind: &str, selected: bool, label: &str) -> String {
 
 /// Centers the text of a single-line edit. The number fields are only two
 /// digits wide, and the default left alignment leaves them looking unfinished.
+/// Forces a hidden-then-shown edit to paint its text and card fill immediately.
+pub(crate) fn refresh_edit(control: &nwg::ControlHandle) {
+    let Some(raw) = control.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    // SAFETY: the handle belongs to a live edit; a failed redraw is harmless.
+    unsafe {
+        _ = RedrawWindow(
+            hwnd,
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW,
+        );
+    }
+}
+
 pub(crate) fn center_edit(control: &nwg::ControlHandle) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_STYLE};
@@ -966,13 +984,84 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         flatten_edit_frame(hwnd);
         return LRESULT(0);
     }
+    if msg == WM_ERASEBKGND {
+        // A control that starts hidden often skips its first paint after it is
+        // shown, so the default black text sits on the dark window and looks
+        // missing until the user clicks. Fill the client now so the field is
+        // a visible card even before the caret appears.
+        let hdc = HDC(w.0 as *mut core::ffi::c_void);
+        let mut rect = RECT::default();
+        // SAFETY: hwnd and the erase DC belong to this edit.
+        unsafe {
+            if GetClientRect(hwnd, &mut rect).is_ok() {
+                let _ = FillRect(hdc, &rect, HBRUSH(card_brush() as *mut core::ffi::c_void));
+            }
+        }
+        return LRESULT(1);
+    }
     // SAFETY: forwarding the exact message to the previous procedure is what a
     // subclass does; the handle is the same window.
     let result = unsafe { CallWindowProcW(original_proc(hwnd), hwnd, msg, w, l) };
     if msg == WM_PAINT {
         flatten_edit_frame(hwnd);
+        // The stock edit paints black text until it is focused, which disappears
+        // on this dark card. Draw the caption ourselves while it is idle.
+        if edit_focus() != hwnd {
+            paint_idle_edit(hwnd);
+        }
     }
     result
+}
+
+// The enabled windows-crate features do not export GetFocus.
+#[link(name = "user32")]
+extern "system" {
+    fn GetFocus() -> HWND;
+}
+
+fn edit_focus() -> HWND {
+    // SAFETY: GetFocus has no arguments and only reads the calling thread.
+    unsafe { GetFocus() }
+}
+
+/// Paints a single-line edit's caption in the theme colour.
+fn paint_idle_edit(hwnd: HWND) {
+    // SAFETY: hwnd is the edit being painted; ReleaseDC pairs with this call.
+    let hdc = unsafe { GetDC(hwnd) };
+    if hdc.is_invalid() {
+        return;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: hwnd is the live edit; the DC is released before returning.
+    unsafe {
+        if GetClientRect(hwnd, &mut rect).is_ok() {
+            _ = FillRect(hdc, &rect, HBRUSH(card_brush() as *mut core::ffi::c_void));
+            let mut buffer = [0u16; 256];
+            let length = GetWindowTextW(hwnd, &mut buffer);
+            if length > 0 {
+                let length = (length as usize).min(buffer.len());
+                let font = SendMessageW(hwnd, WM_GETFONT, WPARAM(0), LPARAM(0));
+                let font = HFONT(font.0 as *mut core::ffi::c_void);
+                let previous = if font.0.is_null() {
+                    None
+                } else {
+                    Some(SelectObject(hdc, HGDIOBJ(font.0)))
+                };
+                _ = SetBkMode(hdc, TRANSPARENT);
+                _ = SetTextColor(hdc, colorref(TEXT));
+                _ = DrawTextW(
+                    hdc,
+                    &mut buffer[..length],
+                    &mut rect,
+                    DRAW_TEXT_FORMAT(1 | 4 | 32 | 0x800),
+                );
+                if let Some(previous) = previous {
+                    _ = SelectObject(hdc, previous);
+                }
+            }
+        }
+        _ = ReleaseDC(hwnd, hdc);
+    }
 }
 
 /// Covers the light frame of a single-line edit without squaring its corners.

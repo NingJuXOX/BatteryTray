@@ -167,7 +167,7 @@ pub struct PanelPainter {
     target: Option<ID2D1HwndRenderTarget>,
     button: IDWriteTextFormat,
     name: IDWriteTextFormat,
-    percent: IDWriteTextFormat,
+    column: IDWriteTextFormat,
     small: IDWriteTextFormat,
     glyphs: HashMap<String, ID2D1Bitmap>,
 }
@@ -188,15 +188,15 @@ impl PanelPainter {
         };
         let button = text_format(&write, 14.0, false, true)?;
         let name = text_format(&write, 14.0, false, false)?;
-        let percent = text_format(&write, 27.0, true, false)?;
-        let small = text_format(&write, 11.0, false, false)?;
+        let column = text_format(&write, 16.0, true, true)?;
+        let small = text_format(&write, 11.0, false, true)?;
         Ok(Self {
             factory,
             _write: write,
             target: None,
             button,
             name,
-            percent,
+            column,
             small,
             glyphs: HashMap::new(),
         })
@@ -425,48 +425,57 @@ impl PanelPainter {
                 lift(CARD_SURFACE, hot == Hover::Card(index)),
                 fade,
             );
-            let glyph = self.draw_glyph(target, dpi, card, rect, fade);
+            let gutter = 48.0;
+            let middle = Rect {
+                x: rect.x + gutter,
+                y: rect.y + 16.0,
+                w: (rect.w - gutter * 2.0).max(48.0),
+                h: rect.h - 32.0,
+            };
+            let glyph = self.draw_glyph(target, dpi, card, middle, fade);
             if glyph.is_err() {
                 reset_transform(target);
                 return glyph;
             }
-            draw_text(
+            draw_vertical(
                 target,
-                &self.name,
+                &self.column,
                 &card.name,
                 Rect {
-                    x: rect.x + 104.0,
-                    y: rect.y + 22.0,
-                    w: rect.w - 116.0,
-                    h: 22.0,
+                    x: rect.x + 6.0,
+                    y: rect.y + 12.0,
+                    w: 36.0,
+                    h: rect.h - 24.0,
                 },
                 TEXT,
                 fade,
             );
-            draw_text(
+            if !card.status.is_empty() {
+                draw_text(
+                    target,
+                    &self.small,
+                    &card.status,
+                    Rect {
+                        x: middle.x,
+                        y: middle.y + middle.h - 16.0,
+                        w: middle.w,
+                        h: 16.0,
+                    },
+                    MUTED,
+                    fade,
+                );
+            }
+            draw_vertical(
                 target,
-                &self.percent,
+                &self.column,
                 &card.percent,
                 Rect {
-                    x: rect.x + 104.0,
-                    y: rect.y + 46.0,
-                    w: rect.w - 116.0,
-                    h: 32.0,
+                    x: rect.x + rect.w - 42.0,
+                    y: rect.y + 12.0,
+                    w: 36.0,
+                    h: rect.h - 24.0,
                 },
                 card.color,
-                fade,
-            );
-            draw_text(
-                target,
-                &self.small,
-                &card.status,
-                Rect {
-                    x: rect.x + 104.0,
-                    y: rect.y + 82.0,
-                    w: rect.w - 116.0,
-                    h: 16.0,
-                },
-                MUTED,
                 fade,
             );
             reset_transform(target);
@@ -482,7 +491,7 @@ impl PanelPainter {
         rect: Rect,
         appear: f32,
     ) -> crate::error::Result<()> {
-        let size = 72_u32;
+        let size = rect.w.min(rect.h).clamp(72.0, 160.0) as u32;
         let key = format!("{}|{}|{size}", card.kind, card.custom);
         if !self.glyphs.contains_key(&key) {
             let image = if card.custom.is_empty() {
@@ -499,11 +508,12 @@ impl PanelPainter {
         let Some(bitmap) = self.glyphs.get(&key) else {
             return Ok(());
         };
+        let side = size as f32;
         let dest = rect_f(Rect {
-            x: rect.x + 16.0,
-            y: rect.y + 24.0,
-            w: size as f32,
-            h: size as f32,
+            x: rect.x + (rect.w - side) * 0.5,
+            y: rect.y + (rect.h - side) * 0.5,
+            w: side,
+            h: side,
         });
         // SAFETY: the bitmap was created on this render target.
         unsafe {
@@ -516,6 +526,40 @@ impl PanelPainter {
             );
         }
         Ok(())
+    }
+}
+
+fn draw_vertical(
+    target: &ID2D1HwndRenderTarget,
+    format: &IDWriteTextFormat,
+    text: &str,
+    column: Rect,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let chars: Vec<char> = text.chars().filter(|item| !item.is_whitespace()).collect();
+    if chars.is_empty() {
+        return;
+    }
+    let slot = (column.h / chars.len() as f32).clamp(18.0, 28.0);
+    let shown = ((column.h / slot).floor() as usize).max(1).min(chars.len());
+    let used = slot * shown as f32;
+    let mut y = column.y + (column.h - used).max(0.0) * 0.5;
+    for ch in chars.into_iter().take(shown) {
+        draw_text(
+            target,
+            format,
+            &ch.to_string(),
+            Rect {
+                x: column.x,
+                y,
+                w: column.w,
+                h: slot,
+            },
+            color,
+            alpha,
+        );
+        y += slot;
     }
 }
 

@@ -356,91 +356,80 @@ fn draw_shape(coverage: &mut Coverage, kind: &str, size: usize, glyph_top: f64, 
             }
         }
         "keyboard" => {
-            let body_w = 0.96 * glyph_height;
-            let body_h = 0.60 * glyph_height;
-            let body_y = glyph_top + 0.47 * glyph_height;
-            coverage.rounded_rect(
-                cx,
-                body_y,
-                body_w,
-                body_h,
-                (0.08 * glyph_height).max(0.7),
-                false,
-            );
-            for row in 0..3 {
-                for column in 0..5 {
-                    coverage.rounded_rect(
-                        cx - body_w * 0.34 + column as f64 * body_w * 0.17,
-                        body_y - body_h * 0.28 + row as f64 * body_h * 0.26,
-                        body_w * 0.10,
-                        body_h * 0.10,
-                        0.2,
-                        true,
-                    );
-                }
+            // A low slab with four keys and a space bar. The old 5×3 grid of
+            // pinholes disappeared at tray size and read as a waffle.
+            let h = glyph_height;
+            let body_w = 0.92 * h;
+            let body_h = 0.56 * h;
+            let body_y = glyph_top + 0.50 * h;
+            coverage.rounded_rect(cx, body_y, body_w, body_h, 0.10 * h, false);
+            let key = 0.105 * h;
+            let inset = 0.075 * h;
+            let left = cx - body_w / 2.0 + inset + key / 2.0;
+            let right = cx + body_w / 2.0 - inset - key / 2.0;
+            let step = (right - left) / 3.0;
+            let key_y = body_y - body_h / 2.0 + inset + key / 2.0;
+            for column in 0..4 {
+                coverage.rounded_rect(
+                    left + column as f64 * step,
+                    key_y,
+                    key,
+                    key,
+                    key * 0.28,
+                    true,
+                );
             }
+            let bar_h = key * 0.72;
+            let bar_y = body_y + body_h / 2.0 - inset - bar_h / 2.0;
+            let mid_y = (key_y + bar_y) / 2.0;
+            for column in 0..4 {
+                coverage.rounded_rect(
+                    left + column as f64 * step,
+                    mid_y,
+                    key * 0.92,
+                    key * 0.92,
+                    key * 0.26,
+                    true,
+                );
+            }
+            coverage.rounded_rect(cx, bar_y, body_w * 0.48, bar_h, bar_h * 0.4, true);
         }
         "gamepad" => {
-            // Silhouette: one wide rounded body with a shallow stadium notch cut
-            // up from the bottom centre, which leaves two stubby legs. The body
-            // is slightly wider than tall so the shape reads as a pad and not as
-            // a phone; the notch keeps the legs from merging into a slab.
-            let unit = glyph_height;
-            let body_top = glyph_top + 0.105 * unit;
-            let body_h = 0.805 * unit;
-            coverage.rounded_rect(
-                cx,
-                body_top + body_h / 2.0,
-                1.075 * unit,
-                body_h,
-                0.230 * unit,
-                false,
-            );
-            // Notch: erase a stadium whose top edge sits inside the body and
-            // whose sides run past the bottom edge, so the roof of the opening is
-            // a semicircle in the bottom centre of the pad rather than a squared
-            // slot.
-            let notch_depth = 0.168 * unit;
-            let notch_top = body_top + body_h - notch_depth;
-            let notch_h = body_h + notch_depth;
-            let notch_w = 0.390 * unit;
-            coverage.rounded_rect(
-                cx,
-                notch_top + notch_h / 2.0,
-                notch_w,
-                notch_h,
-                0.195 * unit,
-                true,
-            );
-            // Chunky plus-shaped d-pad on the left.
-            let dpad_x = cx - 0.215 * unit;
-            let dpad_y = glyph_top + 0.437 * unit;
-            coverage.rounded_rect(
-                dpad_x,
-                dpad_y,
-                0.250 * unit,
-                0.096 * unit,
-                0.048 * unit,
-                true,
-            );
-            coverage.rounded_rect(
-                dpad_x,
-                dpad_y,
-                0.096 * unit,
-                0.250 * unit,
-                0.048 * unit,
-                true,
-            );
-            // Four face buttons in a diamond on the right.
-            let face_x = cx + 0.245 * unit;
-            let face_y = glyph_top + 0.437 * unit;
-            for (dx, dy) in [(0.0, -0.106), (0.106, 0.0), (0.0, 0.106), (-0.106, 0.0)] {
+            // Body plus two grip lobes, drawn as solid shapes. Cutting a notch
+            // out of the bottom left a chewed slot that did not read as grips.
+            let h = glyph_height;
+            let body_y = glyph_top + 0.40 * h;
+            coverage.rounded_rect(cx, body_y, 0.84 * h, 0.40 * h, 0.15 * h, false);
+            let grip_y = glyph_top + 0.60 * h;
+            for sign in [-1.0, 1.0] {
                 coverage.rounded_rect(
-                    face_x + dx * unit,
-                    face_y + dy * unit,
-                    0.104 * unit,
-                    0.104 * unit,
-                    0.052 * unit,
+                    cx + sign * 0.28 * h,
+                    grip_y,
+                    0.30 * h,
+                    0.44 * h,
+                    0.13 * h,
+                    false,
+                );
+            }
+            let stick = 0.12 * h;
+            coverage.rounded_rect(
+                cx - 0.15 * h,
+                body_y,
+                stick,
+                stick,
+                stick / 2.0,
+                true,
+            );
+            let button = 0.068 * h;
+            let face_x = cx + 0.16 * h;
+            let spread = 0.085 * h;
+            for (dx, dy) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                coverage.rounded_rect(
+                    face_x + dx * spread,
+                    body_y + dy * spread,
+                    button,
+                    button,
+                    button / 2.0,
                     true,
                 );
             }

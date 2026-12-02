@@ -452,7 +452,7 @@ impl PanelState {
             page: self.page_blend,
             cover: false,
             about: if self.about {
-                "版本 0.5.0\n通过 USB HID 只读查询无线设备电量。\n再点一次「关于」或点空白处返回。"
+                "版本 0.5.5\n通过 USB HID 只读查询无线设备电量。\n再点一次「关于」或点空白处返回。"
             } else {
                 ""
             },
@@ -888,7 +888,8 @@ fn toolbar_at(width: f32) -> Toolbar {
         w: 36.0,
         h,
     };
-    let fits = alert_label.x >= 98.0 + 72.0 + 12.0;
+    // The reminder is per device now. The old global field stays off screen.
+    let fits = false;
     let hidden = Rect {
         x: 0.0,
         y: 0.0,
@@ -925,10 +926,10 @@ fn card_layout(
     count: usize,
     scroll: usize,
 ) -> (Vec<(usize, Rect)>, usize) {
-    let gap = 14.0;
-    let card_h = 120.0;
+    let gap = 16.0;
+    let card_h = 220.0;
     let content_w = (width - 36.0).max(220.0);
-    let columns = ((content_w + gap) / (220.0 + gap)).clamp(1.0, 4.0) as usize;
+    let columns: usize = if content_w < 520.0 { 1 } else { 2 };
     let card_w = (content_w - gap * (columns.saturating_sub(1) as f32)) / columns as f32;
     let top = 16.0 + 32.0 + 8.0 + 18.0 + 12.0;
     let available = (height - top - 16.0).max(card_h);

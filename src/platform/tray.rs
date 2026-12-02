@@ -944,12 +944,17 @@ impl TrayState {
     /// the configured threshold. A later reading at or above it arms the
     /// reminder again.
     fn note_low_battery(&mut self, readings: &[Reading]) {
-        let threshold = self.store.low_percent();
+        let profiles = crate::profiles::load_profiles(&self.store);
         for reading in readings {
             if reading.key.is_empty() || reading.key == EMPTY_SLOT_KEY {
                 continue;
             }
             let already = self.alerted.contains(&reading.key);
+            let threshold = profiles
+                .iter()
+                .find(|item| item.key == reading.key)
+                .map(|item| item.low_percent)
+                .unwrap_or(20);
             match low_battery_action(already, reading.percent, threshold) {
                 LowBattery::Notify => {
                     if self.show_low_alert(reading, threshold) {
