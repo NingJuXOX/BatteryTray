@@ -651,7 +651,8 @@ impl EditorState {
         self.icon_label.set_visible(false);
         self.icon_panel.set_visible(settings);
         self.icon_tray.set_visible(settings);
-        self.same_as_panel.set_visible(settings && self.icon_for_tray);
+        self.same_as_panel
+            .set_visible(settings && self.icon_for_tray);
         for icon in &self.icons {
             icon.set_visible(settings);
         }
@@ -1016,7 +1017,12 @@ impl EditorState {
         };
         let percent = self.expected.text();
         let percent = percent.trim();
-        if !percent.is_empty() && percent.parse::<u8>().ok().filter(|value| *value <= 100).is_none()
+        if !percent.is_empty()
+            && percent
+                .parse::<u8>()
+                .ok()
+                .filter(|value| *value <= 100)
+                .is_none()
         {
             self.set_status("大约电量要填 0 到 100 的整数，也可以留空。");
             return;

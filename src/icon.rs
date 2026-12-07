@@ -412,14 +412,7 @@ fn draw_shape(coverage: &mut Coverage, kind: &str, size: usize, glyph_top: f64, 
                 );
             }
             let stick = 0.12 * h;
-            coverage.rounded_rect(
-                cx - 0.15 * h,
-                body_y,
-                stick,
-                stick,
-                stick / 2.0,
-                true,
-            );
+            coverage.rounded_rect(cx - 0.15 * h, body_y, stick, stick, stick / 2.0, true);
             let button = 0.068 * h;
             let face_x = cx + 0.16 * h;
             let spread = 0.085 * h;
@@ -612,11 +605,7 @@ fn scaled_icons() -> &'static Mutex<ScaledIconCache> {
 /// changes, which for a custom image used to reread the file and rerun the SVG
 /// rasterizer every minute. Only the scaling depends on the file and the icon
 /// size; the battery bar on top is what actually changes.
-fn scaled_icon(
-    path: &Path,
-    size: u32,
-    reserve_bar: bool,
-) -> Result<(Arc<RgbaImage>, i64, i64)> {
+fn scaled_icon(path: &Path, size: u32, reserve_bar: bool) -> Result<(Arc<RgbaImage>, i64, i64)> {
     let key = (path.to_path_buf(), size, reserve_bar);
     let signature = crate::config::file_signature(path);
     if let Ok(cache) = scaled_icons().lock() {
@@ -762,9 +751,7 @@ mod tests {
         let rendered = rendered.unwrap_or_else(|_| RgbaImage::new(0, 0));
         assert!(rendered.pixels().any(|pixel| pixel.0 == [220, 30, 40, 255]));
         assert!(
-            !rendered
-                .pixels()
-                .any(|pixel| pixel.0 == [34, 197, 94, 255]),
+            !rendered.pixels().any(|pixel| pixel.0 == [34, 197, 94, 255]),
             "panel glyph should not draw the tray battery bar"
         );
     }

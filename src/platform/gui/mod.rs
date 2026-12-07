@@ -1,10 +1,13 @@
-//! Native Windows panels: compact battery list, add-device wizard and HID debugger.
+//! Windows UI. `--panel`, `--editor` and `--about` open one Direct2D studio.
+//! The previous native panels stay available behind `--legacy-*`.
 
 mod about;
 mod d2d;
 mod debug;
 mod editor;
 mod panel;
+mod shell_ui;
+mod studio;
 pub(crate) mod task;
 pub(crate) mod theme;
 
@@ -19,21 +22,26 @@ pub fn run() -> Result<()> {
     if let Some(code) = crate::device_api::run_command(&arguments) {
         std::process::exit(code);
     }
-    if arguments.iter().any(|item| item == "--about") {
-        about::run()?;
-        return Ok(());
-    }
-    if arguments.iter().any(|item| item == "--panel") {
+    let has = |name: &str| arguments.iter().any(|item| item == name);
+    let key = arguments
+        .iter()
+        .position(|item| item == "--key")
+        .and_then(|index| arguments.get(index + 1))
+        .cloned();
+    if has("--legacy-about") {
+        about::run()
+    } else if has("--legacy-panel") {
         panel::run()
-    } else if arguments.iter().any(|item| item == "--editor") {
-        let key = arguments
-            .iter()
-            .position(|item| item == "--key")
-            .and_then(|index| arguments.get(index + 1))
-            .cloned();
+    } else if has("--legacy-editor") {
         editor::run(key)
-    } else if arguments.iter().any(|item| item == "--debug-ui") {
+    } else if has("--debug-ui") {
         debug::run()
+    } else if has("--about") {
+        studio::run("settings", None)
+    } else if has("--editor") {
+        studio::run("connect", key)
+    } else if has("--panel") {
+        studio::run("devices", None)
     } else {
         crate::platform::tray::run()
     }
@@ -172,6 +180,15 @@ fn nearest_icon_size(wanted: i32) -> i32 {
 /// button when that slot and the class icon are both empty. NWG registers its
 /// class with a null icon, so both have to be filled here.
 pub(crate) fn apply_window_icon(window: &nwg::Window) {
+    let Some(raw) = window.handle.hwnd() else {
+        return;
+    };
+    apply_raw_icon(raw as isize);
+}
+
+/// Same icon install as [`apply_window_icon`], for a window this crate did not
+/// create with native-windows-gui. Call it before the window is shown.
+pub(crate) fn apply_raw_icon(raw: isize) {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -180,9 +197,6 @@ pub(crate) fn apply_window_icon(window: &nwg::Window) {
         ICON_SMALL2, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
 
-    let Some(raw) = window.handle.hwnd() else {
-        return;
-    };
     let hwnd = HWND(raw as *mut core::ffi::c_void);
     // SAFETY: `LR_SHARED` handles belong to the resource section and are never
     // destroyed here. `WM_SETICON` and `SetClassLongPtrW` only store them.

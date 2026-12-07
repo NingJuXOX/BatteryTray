@@ -11,17 +11,15 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateEllipticRgn, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteObject,
-    DrawTextW,
-    FillRect, FillRgn, GetDC, GetWindowDC, InvalidateRect, LineTo, MoveToEx, RedrawWindow, ReleaseDC,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, HBRUSH, HDC, HFONT, HGDIOBJ, OPAQUE, PS_SOLID,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RGN_DIFF, SRCCOPY, TRANSPARENT,
+    CreateSolidBrush, DeleteObject, DrawTextW, FillRect, FillRgn, GetDC, GetWindowDC,
+    InvalidateRect, LineTo, MoveToEx, RedrawWindow, ReleaseDC, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    DRAW_TEXT_FORMAT, HBRUSH, HDC, HFONT, HGDIOBJ, OPAQUE, PS_SOLID, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, RDW_UPDATENOW, RGN_DIFF, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, GetClassNameW, GetClientRect, GetWindowRect, GetWindowTextW,
-    SendMessageW,
+    CallWindowProcW, GetClassNameW, GetClientRect, GetWindowRect, GetWindowTextW, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, GWLP_WNDPROC, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_GETFONT, WM_NCPAINT, WM_PAINT, WNDPROC,
@@ -156,12 +154,7 @@ pub(crate) fn refresh_edit(control: &nwg::ControlHandle) {
     let hwnd = HWND(raw as *mut core::ffi::c_void);
     // SAFETY: the handle belongs to a live edit; a failed redraw is harmless.
     unsafe {
-        _ = RedrawWindow(
-            hwnd,
-            None,
-            None,
-            RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW,
-        );
+        _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
     }
 }
 
@@ -1688,7 +1681,10 @@ mod card_tests {
             !wants_rounded_region("Edit", 0),
             "single-line edit paints its own corners"
         );
-        assert!(wants_rounded_region("Edit", 0x0004), "multiline keeps a region");
+        assert!(
+            wants_rounded_region("Edit", 0x0004),
+            "multiline keeps a region"
+        );
         assert!(!wants_rounded_region("ComboBox", 0));
         assert!(converts_to_owner_draw(1));
         assert!(!converts_to_owner_draw(0x0B));

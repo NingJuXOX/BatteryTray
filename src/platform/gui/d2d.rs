@@ -3,6 +3,10 @@
 //! The tray and the other windows stay on the GDI theme. This painter owns the
 //! Direct2D factory and the window render target; dropping it releases both.
 
+use super::theme::{
+    BUTTON_DISABLED_BG, BUTTON_TEXT, CARD_SURFACE, CHECK_BOX_BG, GHOST_BG, MUTED, PRIMARY_BG, TEXT,
+    WINDOW_BG,
+};
 use crate::icon::{custom_glyph_rgba, device_glyph_rgba};
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,9 +17,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
-    ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -26,10 +30,6 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use super::theme::{
-    BUTTON_DISABLED_BG, BUTTON_TEXT, CARD_SURFACE, CHECK_BOX_BG, GHOST_BG, MUTED, PRIMARY_BG, TEXT,
-    WINDOW_BG,
-};
 
 /// A rectangle in logical pixels, the same space `place!` uses.
 #[derive(Clone, Copy)]
@@ -798,7 +798,11 @@ fn color_f(rgb: [u8; 3], alpha: f32) -> D2D1_COLOR_F {
 fn mix(from: [u8; 3], to: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
     let blend = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
-    [blend(from[0], to[0]), blend(from[1], to[1]), blend(from[2], to[2])]
+    [
+        blend(from[0], to[0]),
+        blend(from[1], to[1]),
+        blend(from[2], to[2]),
+    ]
 }
 
 fn wide(text: &str) -> Vec<u16> {

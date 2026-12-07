@@ -267,10 +267,12 @@ pub fn run() -> Result<()> {
     // The panel posts a small marker file when the user asks for a refresh.
     // Polling just one stat is far cheaper than opening HID from a second
     // process, and keeps the tray the single owner of device handles.
+    // A missing file now costs a single metadata call, so one second between
+    // checks is indistinguishable from half a second in practice.
     let mut request_timer = nwg::Timer::default();
     nwg::Timer::builder()
         .parent(&root)
-        .interval(500)
+        .interval(1000)
         .stopped(false)
         .build(&mut request_timer)
         .map_err(gui_error)?;
@@ -298,6 +300,7 @@ pub fn run() -> Result<()> {
         reading_cache: SharedReadingCache::default(),
         queued_manual: false,
         config_signature: Vec::new(),
+        menu_state: None,
         exit_requested: false,
         worker_count: 0,
         sequence: 0,
@@ -397,6 +400,7 @@ struct TraySlot {
     profile: Option<DeviceProfile>,
     shown: bool,
     last_visual: Option<(Option<u8>, bool, String, String, bool)>,
+    last_tip: Option<String>,
 }
 
 impl TraySlot {
@@ -499,6 +503,7 @@ impl TraySlot {
             profile: None,
             shown: false,
             last_visual: None,
+            last_tip: None,
         })
     }
 
@@ -510,6 +515,7 @@ impl TraySlot {
         self.assigned_key = None;
         self.profile = None;
         self.last_visual = None;
+        self.last_tip = None;
     }
 }
 
@@ -544,6 +550,8 @@ struct TrayState {
     reading_cache: SharedReadingCache,
     queued_manual: bool,
     config_signature: Vec<DeviceProfile>,
+    /// 上一次写进菜单的（开机自启, 刷新间隔）。勾选状态没变就不必再逐项调用。
+    menu_state: Option<(AutostartState, u32)>,
     exit_requested: bool,
     worker_count: usize,
     sequence: u64,
@@ -885,12 +893,19 @@ impl TrayState {
             // changed; the menu state is reused otherwise.
             self.autostart = shell::autostart_state();
         }
-        for slot in &self.slots {
-            slot.autostart
-                .set_checked(self.autostart == AutostartState::Enabled);
-            for (seconds, item) in &slot.intervals {
-                item.set_checked(*seconds == self.interval);
+        // Check marks are per-menu-item Win32 calls: with 32 slots and 8 interval
+        // choices that is 288 calls every three seconds for values that rarely
+        // move. Rewrite them only when the state behind them actually changed.
+        let menu_state = (self.autostart, self.interval);
+        if self.menu_state != Some(menu_state) {
+            for slot in &self.slots {
+                slot.autostart
+                    .set_checked(self.autostart == AutostartState::Enabled);
+                for (seconds, item) in &slot.intervals {
+                    item.set_checked(*seconds == self.interval);
+                }
             }
+            self.menu_state = Some(menu_state);
         }
         changed
     }
@@ -999,6 +1014,7 @@ impl TrayState {
         // The theme is one registry value for the whole taskbar; reading it per
         // slot reopened the same key up to 32 times on every refresh.
         let light = taskbar_is_light();
+        let icon_size = (32.0 * crate::platform::gui::ui_scale()).round() as u32;
         for slot in &mut self.slots {
             let Some(profile) = slot.profile.clone() else {
                 continue;
@@ -1015,7 +1031,6 @@ impl TrayState {
                 light,
             );
             if slot.last_visual.as_ref() != Some(&visual) {
-                let icon_size = (32.0 * crate::platform::gui::ui_scale()).round() as u32;
                 if let Some(icon) = make_icon(&profile, percent, charging, light, icon_size) {
                     slot.tray.set_icon(&icon);
                     slot.icon = icon;
@@ -1030,7 +1045,12 @@ impl TrayState {
                 });
                 compose_tooltip(&tooltip_reading, &self.policy)
             };
-            slot.tray.set_tip(&tip);
+            // set_tip re-creates a shell tooltip every call; text usually does
+            // not move, so compare first.
+            if slot.last_tip.as_deref() != Some(tip.as_str()) {
+                slot.tray.set_tip(&tip);
+                slot.last_tip = Some(tip);
+            }
         }
     }
 

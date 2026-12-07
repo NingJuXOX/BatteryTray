@@ -1246,7 +1246,7 @@ mod tests {
     fn prompt_locks_the_selected_interface_and_expected_percent() {
         let mut profile = sample_profiles()[0].clone();
         profile.match_.interface_number = 1;
-        let prompt = make_ai_prompt_for(&profile, "", "60", "");
+        let prompt = make_ai_prompt_for(&profile, "", "60", "https://example.com/driver");
         assert!(prompt.contains("向导已选定接口 MI=1"));
         assert!(prompt.contains("用户看到的电量大约：60"));
         assert!(!prompt.contains("用户还没填"));

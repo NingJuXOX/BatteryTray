@@ -128,16 +128,14 @@ pub fn run() -> Result<()> {
     }));
 
     let weak = Rc::downgrade(&state);
-    let handler = nwg::full_bind_event_handler(
-        &state.borrow().window.handle,
-        move |event, data, handle| {
+    let handler =
+        nwg::full_bind_event_handler(&state.borrow().window.handle, move |event, data, handle| {
             if let Some(state) = weak.upgrade() {
                 if let Ok(mut state) = state.try_borrow_mut() {
                     state.on_event(event, data, handle);
                 }
             }
-        },
-    );
+        });
     let paint_weak = Rc::downgrade(&state);
     let paint_hook = nwg::bind_raw_event_handler(
         &state.borrow().window.handle,
@@ -330,9 +328,8 @@ impl PanelState {
         }
         let hwnd = windows::Win32::Foundation::HWND(raw_hwnd);
         let mut track = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
-            cbSize: std::mem::size_of::<
-                windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT,
-            >() as u32,
+            cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>(
+            ) as u32,
             dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
             hwndTrack: hwnd,
             dwHoverTime: 0,
@@ -452,7 +449,7 @@ impl PanelState {
             page: self.page_blend,
             cover: false,
             about: if self.about {
-                "版本 0.5.5\n通过 USB HID 只读查询无线设备电量。\n再点一次「关于」或点空白处返回。"
+                "版本 0.6.0\n通过 USB HID 只读查询无线设备电量。\n再点一次「关于」或点空白处返回。"
             } else {
                 ""
             },
@@ -501,9 +498,8 @@ impl PanelState {
         };
         let hwnd = windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void);
         // SAFETY: hwnd is this panel. Erase is false so the class brush does not flash white.
-        let invalidated = unsafe {
-            windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false).as_bool()
-        };
+        let invalidated =
+            unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false).as_bool() };
         if !invalidated {
             crate::diag!("刷新面板失败");
         }
@@ -551,7 +547,10 @@ impl PanelState {
             self.set_status("无法定位程序自身路径。");
             return;
         };
-        if let Err(error) = std::process::Command::new(executable).arg("--about").spawn() {
+        if let Err(error) = std::process::Command::new(executable)
+            .arg("--about")
+            .spawn()
+        {
             self.set_status(&format!("打开关于窗口失败：{error}"));
         }
     }
@@ -824,7 +823,6 @@ impl PanelState {
             nwg::unbind_event_handler(&handler);
         }
     }
-
 }
 
 impl Drop for PanelState {
