@@ -23,4 +23,5 @@ fn main() {
         // application still runs, it only loses the embedded icon.
         println!("cargo:warning=无法嵌入应用图标：{error}");
     }
+
 }

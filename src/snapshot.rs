@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::protocol::Reading;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -66,10 +67,32 @@ fn cleanup_temp(path: &Path) -> Result<()> {
     }
 }
 
+thread_local! {
+    /// Last decoded snapshot, keyed on the file's stamp and length.
+    ///
+    /// The studio window asks for state every 1.5 seconds while the tray only
+    /// publishes on refresh, so the same bytes were decoded dozens of times.
+    /// Every publish either renames a fresh file or rewrites this one, which
+    /// moves the stamp, so a stale entry can never be served.
+    static SNAPSHOT_CACHE: RefCell<Option<((u128, u64), Option<Snapshot>)>> =
+        const { RefCell::new(None) };
+}
+
 /// Loads the published snapshot, ignoring missing or partially written files.
 pub fn load(directory: &Path) -> Option<Snapshot> {
-    let bytes = fs::read(path(directory)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let file = path(directory);
+    let signature = crate::config::file_signature(&file);
+    if let Some(hit) = SNAPSHOT_CACHE.with(|slot| match slot.borrow().as_ref() {
+        Some((stamp, value)) if *stamp == signature => Some(value.clone()),
+        _ => None,
+    }) {
+        return hit;
+    }
+    let value = fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    SNAPSHOT_CACHE.with(|slot| *slot.borrow_mut() = Some((signature, value.clone())));
+    value
 }
 
 /// Returns whether a snapshot is recent enough to display.
@@ -104,8 +127,16 @@ pub fn request(directory: &Path) -> Result<()> {
 }
 
 /// Reads the current refresh-request token, if one has been posted.
+///
+/// The tray polls this every half second. Most polls find no file at all, so
+/// the missing case now costs one metadata query instead of a failed open,
+/// read and close.
 pub fn take_request(directory: &Path) -> Option<u128> {
-    let text = fs::read_to_string(request_path(directory)).ok()?;
+    let file = request_path(directory);
+    if crate::config::file_signature(&file).1 == 0 {
+        return None;
+    }
+    let text = fs::read_to_string(&file).ok()?;
     text.trim().parse::<u128>().ok()
 }
 
