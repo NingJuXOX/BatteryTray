@@ -258,6 +258,10 @@ enum Hit {
     PickIcon,
     IconKind(String),
     ToggleForm(&'static str),
+    Method(bool),
+    Back,
+    Next,
+    Paste,
 }
 
 /// 弹窗类动作不能在 `APP` 被可变借用的时候做：对话框会自己跑消息循环，
@@ -404,7 +408,7 @@ struct App {
     glow: Vec<f32>,
     glow_rects: Vec<Rect>,
     /// 上一次给输入框定位时的布局摘要。布局没变就不必再问一遍系统。
-    layout_key: (String, Option<String>, u8, i32, i32, i32, usize, i32),
+    layout_key: (String, Option<String>, u8, bool, i32, i32, i32, usize, i32),
     /// 最近一次鼠标位置（客户区坐标），重绘后用它重新判定悬停，避免热区列表变化后指向别的控件。
     mouse: (f32, f32),
     press: Option<usize>,
@@ -416,6 +420,10 @@ struct App {
     auto_knob: f32,
     /// 是否正在「接入新设备」流程里，只有这时才扫可接入设备并提示。
     adding: bool,
+    /// 向导当前走的是「AI 分析」还是「JSON 导入」路径。
+    ai_flow: bool,
+    /// 试读是否已经证明能读到电量；协议页的「下一步」靠它解锁。
+    proved: bool,
     /// 药丸提示的起始时间和上一次的文字，用来做 2 秒自动消失。
     toast_at: Instant,
     toast_seen: String,
@@ -653,7 +661,7 @@ impl App {
             hover: None,
             glow: Vec::new(),
             glow_rects: Vec::new(),
-            layout_key: (String::new(), None, u8::MAX, 0, 0, 0, 0, -1),
+            layout_key: (String::new(), None, u8::MAX, false, 0, 0, 0, 0, -1),
             mouse: (0.0, 0.0),
             press: None,
             pressed_at: Instant::now(),
@@ -696,6 +704,8 @@ impl App {
             published_ms: 0,
             signature: (u64::MAX, 0, 0),
             step: 0,
+            ai_flow: true,
+            proved: false,
             icon: "device".to_owned(),
             enabled: true,
             tray: true,
@@ -1236,6 +1246,7 @@ impl App {
                 .get("proved")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            self.proved = proved;
             self.output = if proved {
                 format!("{line}\n已读到电量，可以保存。")
             } else {
@@ -1322,7 +1333,8 @@ impl App {
                 let state = self.session.state();
                 self.sync_form(true, &state);
                 self.step = 0;
-                // 只有从「接入」进来才扫描可接入设备，主界面不再自动扫描。
+                self.proved = false;
+                // 只有从「接入」进来才算在添加设备流程里；扫描在选设备那一步才开始。
                 self.adding = true;
                 self.last_pick = Instant::now() - Duration::from_secs(3);
             }
@@ -1414,7 +1426,76 @@ impl App {
                 }
             }
             Hit::AcceptPick => self.accept_pick(),
-            Hit::Step(step) => self.step = step,
+            Hit::Step(step) => {
+                // 从步骤 chip 直接跳到选设备/协议/显示时，如果还没选过方式，
+                // 默认按 AI 分析流走，免得跳进去却停在错误的路径形态上。
+                if step >= 1 && !self.ai_flow {
+                    self.ai_flow = true;
+                }
+                self.proved = false;
+                self.step = step;
+            }
+            Hit::Method(ai) => {
+                self.ai_flow = ai;
+                self.proved = false;
+                if ai {
+                    self.step = 1;
+                    // 进选设备页就把扫描排上，列表立刻开始刷。
+                    self.last_pick = Instant::now() - Duration::from_secs(3);
+                } else {
+                    self.step = 2;
+                }
+            }
+            Hit::Back => {
+                self.proved = false;
+                self.step = match self.step {
+                    1 => 0,
+                    2 => {
+                        if self.ai_flow {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    3 => 2,
+                    _ => 0,
+                };
+            }
+            Hit::Next => match self.step {
+                1 => self.accept_pick(),
+                2 => {
+                    if self.proved {
+                        self.step = 3;
+                    } else {
+                        self.toast = "先试读，读到电量再进入显示。".to_owned();
+                    }
+                }
+                _ => {}
+            },
+            Hit::Paste => match paste_text(self.hwnd) {
+                Some(text) => {
+                    let trimmed = text.trim();
+                    let slice = match (trimmed.find('{'), trimmed.rfind('}')) {
+                        (Some(start), Some(end)) if end > start => &trimmed[start..=end],
+                        _ => trimmed,
+                    };
+                    match serde_json::from_str::<Value>(slice) {
+                        Ok(parsed) => {
+                            let pretty = serde_json::to_string_pretty(&parsed)
+                                .unwrap_or_else(|_| slice.to_owned());
+                            set_edit(self.json_edit, &pretty);
+                            self.proved = false;
+                            self.toast = "已粘贴 JSON。点「读取并试读」开始验证。".to_owned();
+                        }
+                        Err(_) => {
+                            self.toast = "剪贴板里的内容不是合法的协议 JSON。".to_owned();
+                        }
+                    }
+                }
+                None => {
+                    self.toast = "剪贴板是空的。".to_owned();
+                }
+            },
             Hit::Job(kind) => self.start_job(kind),
             Hit::Check => {
                 let args = self.collect();
@@ -1669,6 +1750,7 @@ impl App {
             self.session.page().to_owned(),
             self.session.focus().map(str::to_owned),
             self.step,
+            self.ai_flow,
             width.round() as i32,
             height.round() as i32,
             self.scroll.round() as i32,
@@ -1689,10 +1771,22 @@ impl App {
         // 设备表单整栏会滚动，编辑框跟着栏位走；滚到页首底下就先藏起来。
         let column = 108.0 - self.scroll + rise;
         let name_y = if focused { column + 10.0 } else { 180.0 + rise };
-        let json_y = if focused { column + 76.0 } else { 206.0 + rise };
+        let json_y = if focused {
+            column + 76.0
+        } else if self.ai_flow && self.step == 2 {
+            316.0 + rise
+        } else {
+            208.0 + rise
+        };
+        // 向导里协议框一直撑到按钮行上方；聚焦表单维持固定 160 高。
+        let json_h = if focused {
+            160.0
+        } else {
+            (height - 132.0 - json_y).max(80.0)
+        };
         let in_view = |top: f32, tall: f32| top >= 104.0 && top + tall <= height;
         let show_name_row = show_name && (!focused || in_view(name_y, 30.0));
-        let show_json_row = show_json && (!focused || in_view(json_y, 160.0));
+        let show_json_row = show_json && (!focused || in_view(json_y, json_h));
         place(
             self.name_edit,
             self.dpi,
@@ -1708,10 +1802,10 @@ impl App {
             320.0,
             json_y,
             field_width(320.0, width),
-            160.0,
+            json_h,
             show_json_row,
         );
-        let show_output = connect && (focused || self.step >= 1);
+        let show_output = connect && focused;
         // 标签画在 530 这一行，编辑框要再让 26 像素，否则框会把标签盖住。
         let output_y = if focused {
             column + 556.0 + icon_row_extra(&self.icons, width - 28.0)
@@ -1753,12 +1847,12 @@ impl App {
             34.0,
             low_show,
         );
-        let show_meta = connect && !focused && self.step == 1;
+        let show_meta = connect && !focused && self.step == 2 && self.ai_flow;
         place(
             self.evidence_edit,
             self.dpi,
             372.0,
-            222.0 + rise,
+            178.0 + rise,
             field_width(372.0, width),
             52.0,
             show_meta,
@@ -1767,7 +1861,7 @@ impl App {
             self.expected_edit,
             self.dpi,
             372.0,
-            288.0 + rise,
+            244.0 + rise,
             100.0,
             28.0,
             show_meta,
@@ -1776,7 +1870,7 @@ impl App {
             self.driver_edit,
             self.dpi,
             548.0,
-            288.0 + rise,
+            244.0 + rise,
             field_width(548.0, width),
             28.0,
             show_meta,
@@ -1787,7 +1881,7 @@ impl App {
         if !self.adding
             || self.session.page() != "connect"
             || self.session.focus().is_some()
-            || self.step != 0
+            || self.step != 1
             || self.job.is_some()
         {
             return;
@@ -1818,8 +1912,9 @@ impl App {
         self.pick_vid = item.vid;
         self.pick_pid = item.pid;
         self.session.set_focus(None);
-        self.step = 1;
-        self.toast = "已带上这台设备的证据。可以复制提示词，或扫描。".to_owned();
+        self.proved = false;
+        self.step = 2;
+        self.toast = "已带上这台设备的证据。可以复制提示词，或直接粘贴 JSON。".to_owned();
     }
 
     fn recolor_edits(&mut self) {
@@ -2727,7 +2822,18 @@ fn paint_connect(
     let sub = if focused {
         "改名称、图标和协议。协议有改动时，要先试读到电量才能保存。"
     } else {
-        "先从列表里选定设备，再复制提示词或粘贴协议。"
+        match app.step {
+            0 => "先选择一种导入方式。两种方式都会验证设备是否真的能读出电量。",
+            1 => "列表每 2 秒自动刷新，可以插拔设备确认；选中后点「下一步」。",
+            2 => {
+                if app.ai_flow {
+                    "复制提示词交给 AI，或直接粘贴协议 JSON；试读到电量后才能进入下一步。"
+                } else {
+                    "粘贴协议 JSON 后点「读取并试读」；读到电量后才能进入下一步。"
+                }
+            }
+            _ => "改好名称和图标再保存。协议已经通过实机试读验证。",
+        }
     };
     draw(
         target,
@@ -2958,12 +3064,12 @@ fn paint_connect(
                 .filter(|(rect, _)| rect.y + rect.h > 106.0 && rect.y < height),
         );
     } else {
-        let steps = ["1 选择", "2 方式", "3 协议", "4 显示"];
+        let steps = ["1 方式", "2 选设备", "3 协议", "4 显示"];
         for (index, label) in steps.iter().enumerate() {
             let rect = Rect {
-                x: 320.0 + index as f32 * 96.0,
+                x: 320.0 + index as f32 * 110.0,
                 y: 118.0 + rise,
-                w: 88.0,
+                w: 100.0,
                 h: 34.0,
             };
             chip(
@@ -2978,146 +3084,9 @@ fn paint_connect(
         }
         divider(target, palette, 320.0, width - 348.0, 166.0 + rise);
         match app.step {
-            0 => paint_pick(target, app, palette, height, col_w),
-            1 => {
-                let chosen = if app.pick_vid == 0 {
-                    "还没有选定设备，可以回到上一步。".to_owned()
-                } else {
-                    format!("已选定 {:04X}:{:04X}。", app.pick_vid, app.pick_pid)
-                };
-                draw(
-                    target,
-                    &app.painter.body,
-                    &chosen,
-                    Rect {
-                        x: 320.0,
-                        y: 180.0 + rise,
-                        w: col_w,
-                        h: 28.0,
-                    },
-                    palette.text,
-                );
-                draw(
-                    target,
-                    &app.painter.small,
-                    "证据",
-                    Rect {
-                        x: 320.0,
-                        y: 222.0 + rise,
-                        w: 56.0,
-                        h: 52.0,
-                    },
-                    palette.muted,
-                );
-                draw(
-                    target,
-                    &app.painter.small,
-                    "电量",
-                    Rect {
-                        x: 320.0,
-                        y: 288.0 + rise,
-                        w: 56.0,
-                        h: 28.0,
-                    },
-                    palette.muted,
-                );
-                draw(
-                    target,
-                    &app.painter.small,
-                    "驱动",
-                    Rect {
-                        x: 496.0,
-                        y: 288.0 + rise,
-                        w: 56.0,
-                        h: 28.0,
-                    },
-                    palette.muted,
-                );
-                button(
-                    target,
-                    app,
-                    Rect {
-                        x: 320.0,
-                        y: 334.0 + rise,
-                        w: 104.0,
-                        h: 36.0,
-                    },
-                    "提示词",
-                    false,
-                    palette,
-                    Hit::Prompt,
-                );
-                button(
-                    target,
-                    app,
-                    Rect {
-                        x: 434.0,
-                        y: 334.0 + rise,
-                        w: 104.0,
-                        h: 36.0,
-                    },
-                    "目录",
-                    false,
-                    palette,
-                    Hit::Job("catalog"),
-                );
-                button(
-                    target,
-                    app,
-                    Rect {
-                        x: 548.0,
-                        y: 334.0 + rise,
-                        w: 104.0,
-                        h: 36.0,
-                    },
-                    "扫描",
-                    false,
-                    palette,
-                    Hit::Job("scan"),
-                );
-            }
-            2 => {
-                draw(
-                    target,
-                    &app.painter.small,
-                    "协议 JSON",
-                    Rect {
-                        x: 320.0,
-                        y: 178.0 + rise,
-                        w: 130.0,
-                        h: 26.0,
-                    },
-                    palette.muted,
-                );
-                button(
-                    target,
-                    app,
-                    Rect {
-                        x: 320.0,
-                        y: 330.0 + rise,
-                        w: 96.0,
-                        h: 36.0,
-                    },
-                    "检查",
-                    false,
-                    palette,
-                    Hit::Check,
-                );
-                button(
-                    target,
-                    app,
-                    Rect {
-                        x: 426.0,
-                        y: 330.0 + rise,
-                        w: 96.0,
-                        h: 36.0,
-                    },
-                    "试读",
-                    false,
-                    palette,
-                    Hit::Job("test"),
-                );
-            }
+            0 => paint_method(target, app, palette, col_w, rise),
+            1 => paint_pick(target, app, palette, height, col_w),
+            2 => paint_protocol(target, app, palette, width, height, rise),
             _ => {
                 draw(
                     target,
@@ -3138,6 +3107,20 @@ fn paint_connect(
                     Rect {
                         x: 320.0,
                         y: 282.0 + rise,
+                        w: 88.0,
+                        h: 36.0,
+                    },
+                    "返回",
+                    false,
+                    palette,
+                    Hit::Back,
+                );
+                button(
+                    target,
+                    app,
+                    Rect {
+                        x: 420.0,
+                        y: 282.0 + rise,
                         w: 96.0,
                         h: 36.0,
                     },
@@ -3152,6 +3135,242 @@ fn paint_connect(
     // 设备列表被取出来画过了，必须还回去：漏掉这一句的话第一帧还有两台设备，
     // 之后每次重绘（悬停、动画、轮询）列表都是空的，看起来就是设备时有时无。
     app.cards = cards;
+}
+
+fn paint_method(
+    target: &ID2D1RenderTarget,
+    app: &mut App,
+    palette: &Palette,
+    col_w: f32,
+    rise: f32,
+) {
+    draw(
+        target,
+        &app.painter.body,
+        "先选择一种导入方式",
+        Rect {
+            x: 320.0,
+            y: 178.0 + rise,
+            w: col_w,
+            h: 30.0,
+        },
+        palette.text,
+    );
+    draw(
+        target,
+        &app.painter.small,
+        "两种方式都会验证设备是否真的能读出电量，读到之前不能保存。",
+        Rect {
+            x: 320.0,
+            y: 214.0 + rise,
+            w: col_w,
+            h: 24.0,
+        },
+        palette.muted,
+    );
+    let half = (col_w - 24.0) / 2.0;
+    button(
+        target,
+        app,
+        Rect {
+            x: 320.0,
+            y: 252.0 + rise,
+            w: half,
+            h: 76.0,
+        },
+        "AI 分析",
+        true,
+        palette,
+        Hit::Method(true),
+    );
+    button(
+        target,
+        app,
+        Rect {
+            x: 320.0 + half + 24.0,
+            y: 252.0 + rise,
+            w: half,
+            h: 76.0,
+        },
+        "JSON 导入",
+        false,
+        palette,
+        Hit::Method(false),
+    );
+    draw(
+        target,
+        &app.painter.small,
+        "选设备 → 复制提示词 → AI 生成协议",
+        Rect {
+            x: 320.0,
+            y: 340.0 + rise,
+            w: half,
+            h: 40.0,
+        },
+        palette.muted,
+    );
+    draw(
+        target,
+        &app.painter.small,
+        "粘贴已有 JSON，直接验证",
+        Rect {
+            x: 320.0 + half + 24.0,
+            y: 340.0 + rise,
+            w: half,
+            h: 40.0,
+        },
+        palette.muted,
+    );
+}
+
+fn paint_protocol(
+    target: &ID2D1RenderTarget,
+    app: &mut App,
+    palette: &Palette,
+    width: f32,
+    height: f32,
+    rise: f32,
+) {
+    if app.ai_flow {
+        draw(
+            target,
+            &app.painter.small,
+            "证据",
+            Rect {
+                x: 320.0,
+                y: 178.0 + rise,
+                w: 56.0,
+                h: 52.0,
+            },
+            palette.muted,
+        );
+        draw(
+            target,
+            &app.painter.small,
+            "预期电量",
+            Rect {
+                x: 320.0,
+                y: 244.0 + rise,
+                w: 76.0,
+                h: 28.0,
+            },
+            palette.muted,
+        );
+        draw(
+            target,
+            &app.painter.small,
+            "驱动",
+            Rect {
+                x: 496.0,
+                y: 244.0 + rise,
+                w: 56.0,
+                h: 28.0,
+            },
+            palette.muted,
+        );
+        draw(
+            target,
+            &app.painter.small,
+            "协议 JSON",
+            Rect {
+                x: 320.0,
+                y: 286.0 + rise,
+                w: 130.0,
+                h: 26.0,
+            },
+            palette.muted,
+        );
+    } else {
+        draw(
+            target,
+            &app.painter.small,
+            "协议 JSON",
+            Rect {
+                x: 320.0,
+                y: 178.0 + rise,
+                w: 130.0,
+                h: 26.0,
+            },
+            palette.muted,
+        );
+    }
+    // 底部按钮行：左侧动作按钮，右侧「返回 / 下一步」贴右缘。
+    let btn_y = height - 116.0 + rise;
+    let mut bx = 320.0;
+    if app.ai_flow {
+        button(
+            target,
+            app,
+            Rect {
+                x: bx,
+                y: btn_y,
+                w: 104.0,
+                h: 36.0,
+            },
+            "复制提示词",
+            false,
+            palette,
+            Hit::Prompt,
+        );
+        bx += 104.0 + 12.0;
+    }
+    button(
+        target,
+        app,
+        Rect {
+            x: bx,
+            y: btn_y,
+            w: 76.0,
+            h: 36.0,
+        },
+        "粘贴",
+        false,
+        palette,
+        Hit::Paste,
+    );
+    bx += 76.0 + 12.0;
+    button(
+        target,
+        app,
+        Rect {
+            x: bx,
+            y: btn_y,
+            w: 116.0,
+            h: 36.0,
+        },
+        "读取并试读",
+        false,
+        palette,
+        Hit::Job("test"),
+    );
+    button(
+        target,
+        app,
+        Rect {
+            x: width - 28.0 - 88.0,
+            y: btn_y,
+            w: 88.0,
+            h: 36.0,
+        },
+        "下一步",
+        app.proved,
+        palette,
+        Hit::Next,
+    );
+    button(
+        target,
+        app,
+        Rect {
+            x: width - 28.0 - 88.0 - 12.0 - 76.0,
+            y: btn_y,
+            w: 76.0,
+            h: 36.0,
+        },
+        "返回",
+        false,
+        palette,
+        Hit::Back,
+    );
 }
 
 fn paint_pick(
@@ -3251,6 +3470,20 @@ fn paint_pick(
         app,
         Rect {
             x: 320.0,
+            y: height - 116.0,
+            w: 88.0,
+            h: 36.0,
+        },
+        "返回",
+        false,
+        palette,
+        Hit::Back,
+    );
+    button(
+        target,
+        app,
+        Rect {
+            x: 420.0,
             y: height - 116.0,
             w: 104.0,
             h: 36.0,
@@ -4260,6 +4493,42 @@ fn copy_text(owner: HWND, text: &str) -> bool {
         }
         let _ = CloseClipboard();
         placed
+    }
+}
+
+fn paste_text(owner: HWND) -> Option<String> {
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: HWND) -> i32;
+        fn GetClipboardData(format: u32) -> *mut core::ffi::c_void;
+        fn CloseClipboard() -> i32;
+        fn GlobalLock(mem: *mut core::ffi::c_void) -> *mut u16;
+        fn GlobalUnlock(mem: *mut core::ffi::c_void) -> i32;
+        fn GlobalSize(mem: *mut core::ffi::c_void) -> usize;
+    }
+    // SAFETY: the clipboard calls are paired on this thread; the locked pointer is only read.
+    unsafe {
+        if OpenClipboard(owner) == 0 {
+            return None;
+        }
+        let mem = GetClipboardData(13);
+        if mem.is_null() {
+            let _ = CloseClipboard();
+            return None;
+        }
+        let locked = GlobalLock(mem);
+        if locked.is_null() {
+            let _ = CloseClipboard();
+            return None;
+        }
+        let units = GlobalSize(mem) / 2;
+        let text = std::slice::from_raw_parts(locked, units)
+            .iter()
+            .take_while(|&&unit| unit != 0)
+            .copied()
+            .collect::<Vec<u16>>();
+        let _ = GlobalUnlock(mem);
+        let _ = CloseClipboard();
+        Some(String::from_utf16_lossy(&text))
     }
 }
 
