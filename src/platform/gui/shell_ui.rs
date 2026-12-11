@@ -249,7 +249,6 @@ enum Hit {
     Focus(String),
     Candidate(usize),
     AcceptPick,
-    Step(u8),
     Job(&'static str),
     Check,
     Save,
@@ -424,6 +423,9 @@ struct App {
     ai_flow: bool,
     /// 试读是否已经证明能读到电量；协议页的「下一步」靠它解锁。
     proved: bool,
+    /// 选定设备后带上的协议 seed（骨架 JSON）。协议框留空时，提示词/试读/保存仍用它，
+    /// 但不显示在框里，免得用户以为已经填好了协议。
+    seed: String,
     /// 药丸提示的起始时间和上一次的文字，用来做 2 秒自动消失。
     toast_at: Instant,
     toast_seen: String,
@@ -706,6 +708,7 @@ impl App {
             step: 0,
             ai_flow: true,
             proved: false,
+            seed: String::new(),
             icon: "device".to_owned(),
             enabled: true,
             tray: true,
@@ -1334,6 +1337,7 @@ impl App {
                 self.sync_form(true, &state);
                 self.step = 0;
                 self.proved = false;
+                self.seed.clear();
                 // 只有从「接入」进来才算在添加设备流程里；扫描在选设备那一步才开始。
                 self.adding = true;
                 self.last_pick = Instant::now() - Duration::from_secs(3);
@@ -1426,15 +1430,6 @@ impl App {
                 }
             }
             Hit::AcceptPick => self.accept_pick(),
-            Hit::Step(step) => {
-                // 从步骤 chip 直接跳到选设备/协议/显示时，如果还没选过方式，
-                // 默认按 AI 分析流走，免得跳进去却停在错误的路径形态上。
-                if step >= 1 && !self.ai_flow {
-                    self.ai_flow = true;
-                }
-                self.proved = false;
-                self.step = step;
-            }
             Hit::Method(ai) => {
                 self.ai_flow = ai;
                 self.proved = false;
@@ -1601,6 +1596,18 @@ impl App {
     }
 
     fn collect(&self) -> Map<String, Value> {
+        // 向导里协议框留空时，用选定设备带上的 seed 顶上，保证提示词/试读/保存仍有协议可用；
+        // 一旦用户粘贴了 JSON，框非空，就用框里的内容。聚焦编辑表单时 seed 不参与。
+        let json_text = edit_text(self.json_edit);
+        let json_text = if json_text.is_empty()
+            && self.adding
+            && self.session.focus().is_none()
+            && !self.seed.is_empty()
+        {
+            self.seed.clone()
+        } else {
+            json_text
+        };
         map_kv(&[
             ("key", json!(self.session.focus().unwrap_or(""))),
             ("name", json!(edit_text(self.name_edit))),
@@ -1609,7 +1616,7 @@ impl App {
             ("enabled", json!(self.enabled)),
             ("show_in_tray", json!(self.tray)),
             ("low_percent", json!(self.low_percent)),
-            ("json", json!(edit_text(self.json_edit))),
+            ("json", json!(json_text)),
             ("evidence", json!(edit_text(self.evidence_edit))),
             ("expected", json!(edit_text(self.expected_edit))),
             ("driver", json!(edit_text(self.driver_edit))),
@@ -1904,9 +1911,9 @@ impl App {
             return;
         };
         set_edit(self.name_edit, &item.name);
-        if !item.seed.is_empty() {
-            set_edit(self.json_edit, &item.seed);
-        }
+        // seed 存起来给提示词/试读/保存用，但协议框留空，让用户自己粘贴 AI 结果。
+        self.seed = item.seed.clone();
+        set_edit(self.json_edit, "");
         set_edit(self.evidence_edit, &item.evidence);
         self.evidence = item.evidence;
         self.pick_vid = item.vid;
@@ -3064,24 +3071,7 @@ fn paint_connect(
                 .filter(|(rect, _)| rect.y + rect.h > 106.0 && rect.y < height),
         );
     } else {
-        let steps = ["1 方式", "2 选设备", "3 协议", "4 显示"];
-        for (index, label) in steps.iter().enumerate() {
-            let rect = Rect {
-                x: 320.0 + index as f32 * 110.0,
-                y: 118.0 + rise,
-                w: 100.0,
-                h: 34.0,
-            };
-            chip(
-                target,
-                app,
-                rect,
-                label,
-                app.step == index as u8,
-                palette,
-                Hit::Step(index as u8),
-            );
-        }
+        paint_stepper(target, app, palette, rise);
         divider(target, palette, 320.0, width - 348.0, 166.0 + rise);
         match app.step {
             0 => paint_method(target, app, palette, col_w, rise),
@@ -3135,6 +3125,90 @@ fn paint_connect(
     // 设备列表被取出来画过了，必须还回去：漏掉这一句的话第一帧还有两台设备，
     // 之后每次重绘（悬停、动画、轮询）列表都是空的，看起来就是设备时有时无。
     app.cards = cards;
+}
+
+/// 向导顶部的进度步进器：四个节点连成一条进度轨，只表示「走到哪一步」，
+/// 不可点击；导航靠「方式」按钮和协议页底部的返回/下一步。
+fn paint_stepper(target: &ID2D1RenderTarget, app: &mut App, palette: &Palette, rise: f32) {
+    let labels = ["方式", "选择", "协议", "显示"];
+    let radius = 11.0;
+    let spacing = 130.0;
+    let cy = 130.0 + rise;
+    let step = app.step as usize;
+    // 先画节点之间的连接线，再画节点圆压在上面，最后画数字和标签。
+    for index in 0..labels.len() {
+        if index + 1 >= labels.len() {
+            continue;
+        }
+        let cx = 336.0 + index as f32 * spacing;
+        let color = if index < step {
+            palette.accent
+        } else {
+            palette.line
+        };
+        fill(
+            target,
+            Rect {
+                x: cx + radius,
+                y: cy - 1.0,
+                w: spacing - radius * 2.0,
+                h: 2.0,
+            },
+            0.0,
+            color,
+        );
+    }
+    for (index, label) in labels.iter().enumerate() {
+        let cx = 336.0 + index as f32 * spacing;
+        let done = index < step;
+        let current = index == step;
+        if current {
+            // 当前节点外圈一圈淡光环，和已完成的实心圆区分开。
+            ellipse_alpha(
+                target,
+                cx,
+                cy,
+                radius + 4.0,
+                radius + 4.0,
+                palette.accent,
+                0.25,
+            );
+        }
+        let disc = if done || current {
+            palette.accent
+        } else {
+            palette.control
+        };
+        ellipse_alpha(target, cx, cy, radius, radius, disc, 1.0);
+        draw(
+            target,
+            &app.painter.center,
+            &(index + 1).to_string(),
+            Rect {
+                x: cx - radius,
+                y: cy - radius,
+                w: radius * 2.0,
+                h: radius * 2.0,
+            },
+            if done || current {
+                palette.accent_ink
+            } else {
+                palette.muted
+            },
+        );
+        draw(
+            target,
+            &app.painter.small,
+            label,
+            Rect {
+                x: cx - 40.0,
+                y: cy + radius + 3.0,
+                w: 80.0,
+                h: 16.0,
+            },
+            if current { palette.text } else { palette.muted },
+        );
+    }
 }
 
 fn paint_method(
@@ -3200,7 +3274,7 @@ fn paint_method(
     draw(
         target,
         &app.painter.small,
-        "选设备 → 复制提示词 → AI 生成协议",
+        "选择设备 → 复制提示词 → AI 生成协议",
         Rect {
             x: 320.0,
             y: 340.0 + rise,
