@@ -393,6 +393,7 @@ struct Painter {
     percent: IDWriteTextFormat,
     button: IDWriteTextFormat,
     center: IDWriteTextFormat,
+    small_center: IDWriteTextFormat,
     glyphs: HashMap<String, ID2D1Bitmap>,
 }
 
@@ -1338,6 +1339,9 @@ impl App {
                 self.step = 0;
                 self.proved = false;
                 self.seed.clear();
+                // 候选列表留到点「AI 分析」后再扫，避免步骤 0 就残留上一轮设备。
+                self.candidates.clear();
+                self.pick = None;
                 // 只有从「接入」进来才算在添加设备流程里；扫描在选设备那一步才开始。
                 self.adding = true;
                 self.last_pick = Instant::now() - Duration::from_secs(3);
@@ -1435,8 +1439,9 @@ impl App {
                 self.proved = false;
                 if ai {
                     self.step = 1;
-                    // 进选设备页就把扫描排上，列表立刻开始刷。
+                    // 扫描时机=点击 AI 分析之后：立刻排一次候选扫描。
                     self.last_pick = Instant::now() - Duration::from_secs(3);
+                    self.start_job("candidates");
                 } else {
                     self.step = 2;
                 }
@@ -1777,13 +1782,13 @@ impl App {
         // 这些坐标必须和 paint_connect / paint_settings 里画标签的位置一致。
         // 设备表单整栏会滚动，编辑框跟着栏位走；滚到页首底下就先藏起来。
         let column = 108.0 - self.scroll + rise;
-        let name_y = if focused { column + 10.0 } else { 180.0 + rise };
+        let name_y = if focused { column + 10.0 } else { 192.0 + rise };
         let json_y = if focused {
             column + 76.0
         } else if self.ai_flow && self.step == 2 {
-            316.0 + rise
+            328.0 + rise
         } else {
-            208.0 + rise
+            220.0 + rise
         };
         // 向导里协议框一直撑到按钮行上方；聚焦表单维持固定 160 高。
         let json_h = if focused {
@@ -1859,7 +1864,7 @@ impl App {
             self.evidence_edit,
             self.dpi,
             372.0,
-            178.0 + rise,
+            190.0 + rise,
             field_width(372.0, width),
             52.0,
             show_meta,
@@ -1867,17 +1872,17 @@ impl App {
         place(
             self.expected_edit,
             self.dpi,
-            372.0,
-            244.0 + rise,
-            100.0,
+            404.0,
+            256.0 + rise,
+            92.0,
             28.0,
             show_meta,
         );
         place(
             self.driver_edit,
             self.dpi,
-            548.0,
-            244.0 + rise,
+            576.0,
+            256.0 + rise,
             field_width(548.0, width),
             28.0,
             show_meta,
@@ -1889,6 +1894,7 @@ impl App {
             || self.session.page() != "connect"
             || self.session.focus().is_some()
             || self.step != 1
+            || !self.ai_flow
             || self.job.is_some()
         {
             return;
@@ -1999,6 +2005,7 @@ impl Painter {
             percent: text_format(&write, 38.0, true, true)?,
             button: text_format(&write, 17.0, true, true)?,
             center: text_format(&write, 17.0, false, true)?,
+            small_center: text_format(&write, 15.0, false, true)?,
             factory,
             _write: write,
             target: None,
@@ -2866,17 +2873,10 @@ fn paint_connect(
         },
         palette.muted,
     );
-    divider(
-        target,
-        palette,
-        RAIL + 28.0,
-        width - RAIL - 56.0,
-        100.0 + rise,
-    );
     // 右侧表单的可用宽度：窄窗口按窗口收，宽窗口最多 640，免得一行字拉太长。
     let col_w = (width - 348.0).clamp(200.0, 640.0);
     // 左侧是设备列表，右侧是表单，中间一条竖线分开。
-    let mut y = 118.0 + rise;
+    let mut y = 130.0 + rise;
     button(
         target,
         app,
@@ -3071,8 +3071,7 @@ fn paint_connect(
                 .filter(|(rect, _)| rect.y + rect.h > 106.0 && rect.y < height),
         );
     } else {
-        paint_stepper(target, app, palette, rise);
-        divider(target, palette, 320.0, width - 348.0, 166.0 + rise);
+        paint_stepper(target, app, palette, col_w, rise);
         match app.step {
             0 => paint_method(target, app, palette, col_w, rise),
             1 => paint_pick(target, app, palette, height, col_w),
@@ -3129,22 +3128,30 @@ fn paint_connect(
 
 /// 向导顶部的进度步进器：四个节点连成一条进度轨，只表示「走到哪一步」，
 /// 不可点击；导航靠「方式」按钮和协议页底部的返回/下一步。
-fn paint_stepper(target: &ID2D1RenderTarget, app: &mut App, palette: &Palette, rise: f32) {
+fn paint_stepper(
+    target: &ID2D1RenderTarget,
+    app: &mut App,
+    palette: &Palette,
+    col_w: f32,
+    rise: f32,
+) {
     let labels = ["方式", "选择", "协议", "显示"];
     let radius = 11.0;
     let spacing = 130.0;
-    let cy = 130.0 + rise;
+    let cy = 142.0 + rise;
     let step = app.step as usize;
+    // 进度条在右侧主内容栏内水平居中。
+    let cx0 = 320.0 + col_w / 2.0 - spacing * 1.5;
     // 先画节点之间的连接线，再画节点圆压在上面，最后画数字和标签。
     for index in 0..labels.len() {
         if index + 1 >= labels.len() {
             continue;
         }
-        let cx = 336.0 + index as f32 * spacing;
+        let cx = cx0 + index as f32 * spacing;
         let color = if index < step {
-            palette.accent
+            mix(palette.accent, palette.bg, 0.45)
         } else {
-            palette.line
+            mix(palette.line, palette.bg, 0.55)
         };
         fill(
             target,
@@ -3159,7 +3166,7 @@ fn paint_stepper(target: &ID2D1RenderTarget, app: &mut App, palette: &Palette, r
         );
     }
     for (index, label) in labels.iter().enumerate() {
-        let cx = 336.0 + index as f32 * spacing;
+        let cx = cx0 + index as f32 * spacing;
         let done = index < step;
         let current = index == step;
         if current {
@@ -3168,10 +3175,10 @@ fn paint_stepper(target: &ID2D1RenderTarget, app: &mut App, palette: &Palette, r
                 target,
                 cx,
                 cy,
-                radius + 4.0,
-                radius + 4.0,
+                radius + 5.0,
+                radius + 5.0,
                 palette.accent,
-                0.25,
+                0.18,
             );
         }
         let disc = if done || current {
@@ -3182,7 +3189,7 @@ fn paint_stepper(target: &ID2D1RenderTarget, app: &mut App, palette: &Palette, r
         ellipse_alpha(target, cx, cy, radius, radius, disc, 1.0);
         draw(
             target,
-            &app.painter.center,
+            &app.painter.small_center,
             &(index + 1).to_string(),
             Rect {
                 x: cx - radius,
@@ -3198,7 +3205,7 @@ fn paint_stepper(target: &ID2D1RenderTarget, app: &mut App, palette: &Palette, r
         );
         draw(
             target,
-            &app.painter.small,
+            &app.painter.small_center,
             label,
             Rect {
                 x: cx - 40.0,
@@ -3218,13 +3225,25 @@ fn paint_method(
     col_w: f32,
     rise: f32,
 ) {
+    // 卡片式布局：比底色稍亮的圆角卡片承载方式页内容，无描边。
+    fill(
+        target,
+        Rect {
+            x: 296.0,
+            y: 164.0 + rise,
+            w: col_w + 48.0,
+            h: 240.0,
+        },
+        12.0,
+        palette.card,
+    );
     draw(
         target,
         &app.painter.body,
         "先选择一种导入方式",
         Rect {
             x: 320.0,
-            y: 178.0 + rise,
+            y: 190.0 + rise,
             w: col_w,
             h: 30.0,
         },
@@ -3236,37 +3255,41 @@ fn paint_method(
         "两种方式都会验证设备是否真的能读出电量，读到之前不能保存。",
         Rect {
             x: 320.0,
-            y: 214.0 + rise,
+            y: 226.0 + rise,
             w: col_w,
             h: 24.0,
         },
         palette.muted,
     );
     let half = (col_w - 24.0) / 2.0;
-    button(
+    button_fill(
         target,
         app,
         Rect {
             x: 320.0,
-            y: 252.0 + rise,
+            y: 264.0 + rise,
             w: half,
             h: 76.0,
         },
         "AI 分析",
+        palette.accent,
+        palette.accent_ink,
         true,
         palette,
         Hit::Method(true),
     );
-    button(
+    button_fill(
         target,
         app,
         Rect {
             x: 320.0 + half + 24.0,
-            y: 252.0 + rise,
+            y: 264.0 + rise,
             w: half,
             h: 76.0,
         },
         "JSON 导入",
+        mix(palette.card, palette.text, 0.06),
+        palette.text,
         false,
         palette,
         Hit::Method(false),
@@ -3277,7 +3300,7 @@ fn paint_method(
         "选择设备 → 复制提示词 → AI 生成协议",
         Rect {
             x: 320.0,
-            y: 340.0 + rise,
+            y: 352.0 + rise,
             w: half,
             h: 40.0,
         },
@@ -3289,7 +3312,7 @@ fn paint_method(
         "粘贴已有 JSON，直接验证",
         Rect {
             x: 320.0 + half + 24.0,
-            y: 340.0 + rise,
+            y: 352.0 + rise,
             w: half,
             h: 40.0,
         },
@@ -3312,7 +3335,7 @@ fn paint_protocol(
             "证据",
             Rect {
                 x: 320.0,
-                y: 178.0 + rise,
+                y: 190.0 + rise,
                 w: 56.0,
                 h: 52.0,
             },
@@ -3324,7 +3347,7 @@ fn paint_protocol(
             "预期电量",
             Rect {
                 x: 320.0,
-                y: 244.0 + rise,
+                y: 256.0 + rise,
                 w: 76.0,
                 h: 28.0,
             },
@@ -3335,8 +3358,8 @@ fn paint_protocol(
             &app.painter.small,
             "驱动",
             Rect {
-                x: 496.0,
-                y: 244.0 + rise,
+                x: 512.0,
+                y: 256.0 + rise,
                 w: 56.0,
                 h: 28.0,
             },
@@ -3348,7 +3371,7 @@ fn paint_protocol(
             "协议 JSON",
             Rect {
                 x: 320.0,
-                y: 286.0 + rise,
+                y: 298.0 + rise,
                 w: 130.0,
                 h: 26.0,
             },
@@ -3361,7 +3384,7 @@ fn paint_protocol(
             "协议 JSON",
             Rect {
                 x: 320.0,
-                y: 178.0 + rise,
+                y: 190.0 + rise,
                 w: 130.0,
                 h: 26.0,
             },
@@ -3460,7 +3483,7 @@ fn paint_pick(
         "选择要分析的设备",
         Rect {
             x: 320.0,
-            y: 178.0,
+            y: 190.0,
             w: col_w,
             h: 30.0,
         },
@@ -3480,13 +3503,13 @@ fn paint_pick(
         &status,
         Rect {
             x: 320.0,
-            y: 208.0,
+            y: 220.0,
             w: col_w,
             h: 24.0,
         },
         palette.muted,
     );
-    let mut y = 240.0;
+    let mut y = 252.0;
     let candidates = std::mem::take(&mut app.candidates);
     for (index, item) in candidates.iter().enumerate() {
         // 底部要给提示药丸留出位置，列表和「下一步」都往上让一档。
@@ -3794,8 +3817,6 @@ fn button(
     let danger = matches!(hit, Hit::Delete);
     let slot = app.hits.len();
     let glow = app.glow.get(slot).copied().unwrap_or(0.0);
-    let down = app.press == Some(slot);
-    // 主按钮悬停时变亮，次按钮悬停时换底色并加细边；按下时整体压暗一点。
     let fill_color = if danger {
         mix(
             mix(palette.control, palette.bad, 0.14),
@@ -3814,12 +3835,9 @@ fn button(
     } else {
         palette.text
     };
-    let fill_color = if down {
-        mix(fill_color, palette.bg, 0.25)
-    } else {
-        fill_color
-    };
-    fill(target, rect, CONTROL_RADIUS, fill_color);
+    button_fill(
+        target, app, rect, label, fill_color, ink, primary, palette, hit,
+    );
     if !primary {
         stroke(
             target,
@@ -3832,6 +3850,44 @@ fn button(
             },
         );
     }
+}
+
+/// 带自定义底色/字色/弥散阴影的按钮；阴影用多层低透明度绿色圆角矩形叠加，替代生硬边框。
+#[allow(clippy::too_many_arguments)]
+fn button_fill(
+    target: &ID2D1RenderTarget,
+    app: &mut App,
+    rect: Rect,
+    label: &str,
+    fill_color: [u8; 3],
+    ink: [u8; 3],
+    shadow: bool,
+    palette: &Palette,
+    hit: Hit,
+) {
+    let slot = app.hits.len();
+    let down = app.press == Some(slot);
+    let fill_color = if down {
+        mix(fill_color, palette.bg, 0.25)
+    } else {
+        fill_color
+    };
+    if shadow {
+        for (grow, tint) in [(6.0, 0.90), (12.0, 0.94), (18.0, 0.97)] {
+            fill(
+                target,
+                Rect {
+                    x: rect.x - grow,
+                    y: rect.y - grow + 4.0,
+                    w: rect.w + grow * 2.0,
+                    h: rect.h + grow * 2.0,
+                },
+                CONTROL_RADIUS + grow,
+                mix(palette.accent, palette.bg, tint),
+            );
+        }
+    }
+    fill(target, rect, CONTROL_RADIUS, fill_color);
     draw(target, &app.painter.button, label, rect, ink);
     app.hits.push((rect, hit));
 }
