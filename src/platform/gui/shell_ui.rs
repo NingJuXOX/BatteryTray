@@ -1779,6 +1779,9 @@ impl App {
         let show_json = connect && (focused || self.step == 2);
         let field_x = (width - 196.0).max(RAIL + 28.0);
         let (left, top, _bottom) = wizard_geom(width, height, rise);
+        // 向导内容列：编辑框右缘贴 col_right，和标签/按钮同列，不撑到卡片边缘。
+        let col_w = (width - 372.0).clamp(200.0, 640.0);
+        let col_right = left + col_w;
         // 这些坐标必须和 paint_connect / paint_settings 里画标签的位置一致。
         // 设备表单整栏会滚动，编辑框跟着栏位走；滚到页首底下就先藏起来。
         let column = 108.0 - self.scroll + rise;
@@ -1806,7 +1809,11 @@ impl App {
             self.dpi,
             name_x,
             name_y,
-            field_width(name_x, width),
+            if focused {
+                field_width(name_x, width)
+            } else {
+                (col_right - name_x).max(80.0)
+            },
             30.0,
             show_name_row,
         );
@@ -1817,7 +1824,11 @@ impl App {
             self.dpi,
             json_x,
             json_y,
-            field_width(json_x, width),
+            if focused {
+                field_width(json_x, width)
+            } else {
+                col_w
+            },
             json_h,
             show_json_row,
         );
@@ -1869,7 +1880,7 @@ impl App {
             self.dpi,
             left + 52.0,
             top,
-            field_width(left + 52.0, width),
+            (col_right - (left + 52.0)).max(80.0),
             52.0,
             show_meta,
         );
@@ -1887,7 +1898,7 @@ impl App {
             self.dpi,
             left + 256.0,
             top + 72.0,
-            field_width(left + 256.0, width),
+            (col_right - (left + 256.0)).max(80.0),
             28.0,
             show_meta,
         );
