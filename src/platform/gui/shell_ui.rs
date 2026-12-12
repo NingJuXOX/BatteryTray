@@ -1786,7 +1786,7 @@ impl App {
         let json_y = if focused {
             column + 76.0
         } else if self.ai_flow && self.step == 2 {
-            328.0 + rise
+            370.0 + rise
         } else {
             220.0 + rise
         };
@@ -1864,7 +1864,7 @@ impl App {
             self.evidence_edit,
             self.dpi,
             372.0,
-            190.0 + rise,
+            196.0 + rise,
             field_width(372.0, width),
             52.0,
             show_meta,
@@ -1873,7 +1873,7 @@ impl App {
             self.expected_edit,
             self.dpi,
             404.0,
-            256.0 + rise,
+            268.0 + rise,
             92.0,
             28.0,
             show_meta,
@@ -1882,7 +1882,7 @@ impl App {
             self.driver_edit,
             self.dpi,
             576.0,
-            256.0 + rise,
+            268.0 + rise,
             field_width(548.0, width),
             28.0,
             show_meta,
@@ -2891,7 +2891,7 @@ fn paint_connect(
         palette,
         Hit::Add,
     );
-    y += 46.0;
+    y += 56.0;
     let cards = std::mem::take(&mut app.cards);
     for card in cards.iter() {
         let rect = Rect {
@@ -2941,7 +2941,7 @@ fn paint_connect(
             },
         );
         app.hits.push((rect, Hit::Focus(card.key.clone())));
-        y += 44.0;
+        y += 52.0;
     }
     if focused {
         // 右栏整体按 scroll 上移：窗口矮的时候还能滚到底下的图标和试读输出，
@@ -3219,9 +3219,9 @@ fn paint_method(
         target,
         Rect {
             x: 304.0,
-            y: 190.0 + rise,
+            y: 200.0 + rise,
             w: col_w + 32.0,
-            h: 240.0,
+            h: 292.0,
         },
         12.0,
         palette.card,
@@ -3232,7 +3232,7 @@ fn paint_method(
         "先选择一种导入方式",
         Rect {
             x: 320.0,
-            y: 214.0 + rise,
+            y: 228.0 + rise,
             w: col_w,
             h: 30.0,
         },
@@ -3244,7 +3244,7 @@ fn paint_method(
         "两种方式都会验证设备是否真的能读出电量，读到之前不能保存。",
         Rect {
             x: 320.0,
-            y: 250.0 + rise,
+            y: 276.0 + rise,
             w: col_w,
             h: 24.0,
         },
@@ -3256,7 +3256,7 @@ fn paint_method(
         app,
         Rect {
             x: 320.0,
-            y: 288.0 + rise,
+            y: 324.0 + rise,
             w: half,
             h: 76.0,
         },
@@ -3271,7 +3271,7 @@ fn paint_method(
         app,
         Rect {
             x: 320.0 + half + 24.0,
-            y: 288.0 + rise,
+            y: 324.0 + rise,
             w: half,
             h: 76.0,
         },
@@ -3287,7 +3287,7 @@ fn paint_method(
         "选择设备 → 复制提示词 → AI 生成协议",
         Rect {
             x: 320.0,
-            y: 376.0 + rise,
+            y: 424.0 + rise,
             w: half,
             h: 40.0,
         },
@@ -3299,7 +3299,7 @@ fn paint_method(
         "粘贴已有 JSON，直接验证",
         Rect {
             x: 320.0 + half + 24.0,
-            y: 376.0 + rise,
+            y: 424.0 + rise,
             w: half,
             h: 40.0,
         },
@@ -3315,14 +3315,27 @@ fn paint_protocol(
     height: f32,
     rise: f32,
 ) {
+    let col_w = (width - 348.0).clamp(200.0, 640.0);
     if app.ai_flow {
+        // 分组面板：把 證據/預期电量/驅動 三个字段包成一块，靠面板边缘+留白与下方协议 JSON 分割，不画线。
+        fill(
+            target,
+            Rect {
+                x: 304.0,
+                y: 180.0 + rise,
+                w: col_w + 32.0,
+                h: 140.0,
+            },
+            12.0,
+            palette.card,
+        );
         draw(
             target,
             &app.painter.small,
             "证据",
             Rect {
                 x: 320.0,
-                y: 190.0 + rise,
+                y: 196.0 + rise,
                 w: 56.0,
                 h: 52.0,
             },
@@ -3334,7 +3347,7 @@ fn paint_protocol(
             "预期电量",
             Rect {
                 x: 320.0,
-                y: 256.0 + rise,
+                y: 268.0 + rise,
                 w: 76.0,
                 h: 28.0,
             },
@@ -3346,7 +3359,7 @@ fn paint_protocol(
             "驱动",
             Rect {
                 x: 512.0,
-                y: 256.0 + rise,
+                y: 268.0 + rise,
                 w: 56.0,
                 h: 28.0,
             },
@@ -3358,7 +3371,7 @@ fn paint_protocol(
             "协议 JSON",
             Rect {
                 x: 320.0,
-                y: 298.0 + rise,
+                y: 340.0 + rise,
                 w: 130.0,
                 h: 26.0,
             },
@@ -3490,13 +3503,13 @@ fn paint_pick(
         &status,
         Rect {
             x: 320.0,
-            y: 220.0,
+            y: 232.0,
             w: col_w,
             h: 24.0,
         },
         palette.muted,
     );
-    let mut y = 252.0;
+    let mut y = 268.0;
     let candidates = std::mem::take(&mut app.candidates);
     for (index, item) in candidates.iter().enumerate() {
         // 底部要给提示药丸留出位置，列表和「下一步」都往上让一档。
@@ -3546,7 +3559,7 @@ fn paint_pick(
         );
         draw(target, &app.painter.center, &label, rect, ink);
         app.hits.push((rect, Hit::Candidate(index)));
-        y += 42.0;
+        y += 50.0;
     }
     app.candidates = candidates;
     button(
