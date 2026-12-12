@@ -60,8 +60,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
-    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_VSCROLL,
+    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 /// 高精度帧节拍器。
@@ -1779,6 +1779,7 @@ impl App {
         let show_name = connect && (focused || self.step == 3);
         let show_json = connect && (focused || self.step == 2);
         let field_x = (width - 196.0).max(RAIL + 28.0);
+        let (left, top, _bottom) = wizard_geom(width, height, rise);
         // 这些坐标必须和 paint_connect / paint_settings 里画标签的位置一致。
         // 设备表单整栏会滚动，编辑框跟着栏位走；滚到页首底下就先藏起来。
         let column = 108.0 - self.scroll + rise;
@@ -1786,9 +1787,9 @@ impl App {
         let json_y = if focused {
             column + 76.0
         } else if self.ai_flow && self.step == 2 {
-            370.0 + rise
+            top + 176.0
         } else {
-            220.0 + rise
+            top + 32.0
         };
         // 向导里协议框一直撑到按钮行上方；聚焦表单维持固定 160 高。
         let json_h = if focused {
@@ -1811,9 +1812,9 @@ impl App {
         place(
             self.json_edit,
             self.dpi,
-            320.0,
+            left,
             json_y,
-            field_width(320.0, width),
+            field_width(left, width),
             json_h,
             show_json_row,
         );
@@ -1863,17 +1864,17 @@ impl App {
         place(
             self.evidence_edit,
             self.dpi,
-            372.0,
-            196.0 + rise,
-            field_width(372.0, width),
+            left + 52.0,
+            top,
+            field_width(left + 52.0, width),
             52.0,
             show_meta,
         );
         place(
             self.expected_edit,
             self.dpi,
-            404.0,
-            268.0 + rise,
+            left + 84.0,
+            top + 72.0,
             92.0,
             28.0,
             show_meta,
@@ -1881,9 +1882,9 @@ impl App {
         place(
             self.driver_edit,
             self.dpi,
-            576.0,
-            268.0 + rise,
-            field_width(548.0, width),
+            left + 256.0,
+            top + 72.0,
+            field_width(left + 256.0, width),
             28.0,
             show_meta,
         );
@@ -1932,7 +1933,7 @@ impl App {
 
     fn recolor_edits(&mut self) {
         let palette = self.palette();
-        let color = palette.card;
+        let color = palette.control;
         let same = self.edit_color == color && !self.edit_brush.is_invalid();
         let brush = if same {
             self.edit_brush
@@ -3075,8 +3076,8 @@ fn paint_connect(
         );
         paint_stepper(target, app, palette, col_w, rise);
         match app.step {
-            0 => paint_method(target, app, palette, col_w, rise),
-            1 => paint_pick(target, app, palette, height, col_w),
+            0 => paint_method(target, app, palette, width, height, rise),
+            1 => paint_pick(target, app, palette, width, height),
             2 => paint_protocol(target, app, palette, width, height, rise),
             _ => {
                 draw(
@@ -3140,7 +3141,7 @@ fn paint_stepper(
     let labels = ["方式", "选择", "协议", "显示"];
     let radius = 11.0;
     let spacing = 130.0;
-    let cy = 142.0 + rise;
+    let cy = 176.0 + rise;
     let step = app.step as usize;
     // 进度条在右侧主内容栏内水平居中。
     let cx0 = 320.0 + col_w / 2.0 - spacing * 1.5;
@@ -3220,20 +3221,34 @@ fn paint_stepper(
     }
 }
 
+/// 向导内容几何：内容列在面板内水平居中；top/bottom 为垂直可用区（进度条带下、按钮行上）。
+fn wizard_geom(width: f32, height: f32, rise: f32) -> (f32, f32, f32) {
+    let col_w = (width - 348.0).clamp(200.0, 640.0);
+    let left = 304.0 + ((width - 332.0) - col_w) / 2.0;
+    let top = 228.0 + rise;
+    let bottom = height - 116.0 + rise;
+    (left, top, bottom)
+}
+
 fn paint_method(
     target: &ID2D1RenderTarget,
     app: &mut App,
     palette: &Palette,
-    col_w: f32,
+    width: f32,
+    height: f32,
     rise: f32,
 ) {
+    let (left, top, bottom) = wizard_geom(width, height, rise);
+    let col_w = (width - 348.0).clamp(200.0, 640.0);
+    // 方式块（标题→说明，总高 236）在可用区内垂直居中。
+    let mt = top + (bottom - top - 236.0) / 2.0;
     draw(
         target,
         &app.painter.body,
         "先选择一种导入方式",
         Rect {
-            x: 320.0,
-            y: 228.0 + rise,
+            x: left,
+            y: mt,
             w: col_w,
             h: 30.0,
         },
@@ -3244,8 +3259,8 @@ fn paint_method(
         &app.painter.small,
         "两种方式都会验证设备是否真的能读出电量，读到之前不能保存。",
         Rect {
-            x: 320.0,
-            y: 276.0 + rise,
+            x: left,
+            y: mt + 48.0,
             w: col_w,
             h: 24.0,
         },
@@ -3256,8 +3271,8 @@ fn paint_method(
         target,
         app,
         Rect {
-            x: 320.0,
-            y: 324.0 + rise,
+            x: left,
+            y: mt + 96.0,
             w: half,
             h: 76.0,
         },
@@ -3271,8 +3286,8 @@ fn paint_method(
         target,
         app,
         Rect {
-            x: 320.0 + half + 24.0,
-            y: 324.0 + rise,
+            x: left + half + 24.0,
+            y: mt + 96.0,
             w: half,
             h: 76.0,
         },
@@ -3287,8 +3302,8 @@ fn paint_method(
         &app.painter.small,
         "选择设备 → 复制提示词 → AI 生成协议",
         Rect {
-            x: 320.0,
-            y: 424.0 + rise,
+            x: left,
+            y: mt + 196.0,
             w: half,
             h: 40.0,
         },
@@ -3299,8 +3314,8 @@ fn paint_method(
         &app.painter.small,
         "粘贴已有 JSON，直接验证",
         Rect {
-            x: 320.0 + half + 24.0,
-            y: 424.0 + rise,
+            x: left + half + 24.0,
+            y: mt + 196.0,
             w: half,
             h: 40.0,
         },
@@ -3316,14 +3331,15 @@ fn paint_protocol(
     height: f32,
     rise: f32,
 ) {
+    let (left, top, _bottom) = wizard_geom(width, height, rise);
     if app.ai_flow {
         draw(
             target,
             &app.painter.small,
             "证据",
             Rect {
-                x: 320.0,
-                y: 196.0 + rise,
+                x: left,
+                y: top,
                 w: 56.0,
                 h: 52.0,
             },
@@ -3334,8 +3350,8 @@ fn paint_protocol(
             &app.painter.small,
             "预期电量",
             Rect {
-                x: 320.0,
-                y: 268.0 + rise,
+                x: left,
+                y: top + 72.0,
                 w: 76.0,
                 h: 28.0,
             },
@@ -3346,8 +3362,8 @@ fn paint_protocol(
             &app.painter.small,
             "驱动",
             Rect {
-                x: 512.0,
-                y: 268.0 + rise,
+                x: left + 192.0,
+                y: top + 72.0,
                 w: 56.0,
                 h: 28.0,
             },
@@ -3358,8 +3374,8 @@ fn paint_protocol(
             &app.painter.small,
             "协议 JSON",
             Rect {
-                x: 320.0,
-                y: 340.0 + rise,
+                x: left,
+                y: top + 144.0,
                 w: 130.0,
                 h: 26.0,
             },
@@ -3371,8 +3387,8 @@ fn paint_protocol(
             &app.painter.small,
             "协议 JSON",
             Rect {
-                x: 320.0,
-                y: 190.0 + rise,
+                x: left,
+                y: top,
                 w: 130.0,
                 h: 26.0,
             },
@@ -3381,7 +3397,7 @@ fn paint_protocol(
     }
     // 底部按钮行：左侧动作按钮，右侧「返回 / 下一步」贴右缘。
     let btn_y = height - 116.0 + rise;
-    let mut bx = 320.0;
+    let mut bx = left;
     if app.ai_flow {
         button(
             target,
@@ -3462,15 +3478,17 @@ fn paint_pick(
     target: &ID2D1RenderTarget,
     app: &mut App,
     palette: &Palette,
+    width: f32,
     height: f32,
-    col_w: f32,
 ) {
+    let (left, _top, _bottom) = wizard_geom(width, height, 0.0);
+    let col_w = (width - 348.0).clamp(200.0, 640.0);
     draw(
         target,
         &app.painter.body,
         "选择要分析的设备",
         Rect {
-            x: 320.0,
+            x: left,
             y: 190.0,
             w: col_w,
             h: 30.0,
@@ -3490,14 +3508,18 @@ fn paint_pick(
         &app.painter.small,
         &status,
         Rect {
-            x: 320.0,
+            x: left,
             y: 232.0,
             w: col_w,
             h: 24.0,
         },
         palette.muted,
     );
-    let mut y = 268.0;
+    // 列表块在状态行与下一步按钮之间垂直居中。
+    let list_h = app.candidates.len() as f32 * 50.0;
+    let region_top = 256.0;
+    let region_bottom = height - 116.0;
+    let mut y = region_top + ((region_bottom - region_top - list_h) / 2.0).max(0.0);
     let candidates = std::mem::take(&mut app.candidates);
     for (index, item) in candidates.iter().enumerate() {
         // 底部要给提示药丸留出位置，列表和「下一步」都往上让一档。
@@ -3505,7 +3527,7 @@ fn paint_pick(
             break;
         }
         let rect = Rect {
-            x: 320.0,
+            x: left,
             y,
             w: col_w,
             h: 38.0,
@@ -3554,7 +3576,7 @@ fn paint_pick(
         target,
         app,
         Rect {
-            x: 320.0,
+            x: left,
             y: height - 116.0,
             w: 88.0,
             h: 36.0,
@@ -4442,6 +4464,8 @@ fn child_edit(parent: HWND, multiline: bool, readonly: bool) -> HWND {
     if readonly {
         style |= ES_READONLY;
     }
+    // 边框让编辑框在浅色面板上有明确轮廓，否则与面板同色看不见。
+    style |= WS_BORDER.0;
     // SAFETY: the class name outlives the call. A null result is an invisible missing field.
     unsafe {
         CreateWindowExW(
