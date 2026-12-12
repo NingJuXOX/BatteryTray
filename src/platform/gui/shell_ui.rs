@@ -53,15 +53,16 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, GetParent,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer, LoadCursorW,
-    MessageBoxW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, IDC_ARROW, IDC_HAND, MB_ICONQUESTION, MB_YESNO, MINMAXINFO, MSG,
-    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
-    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    KillTimer, LoadCursorW, MessageBoxW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_WNDPROC, IDC_ARROW, IDC_HAND,
+    MB_ICONQUESTION, MB_YESNO, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
     WS_OVERLAPPEDWINDOW,
 };
 
@@ -145,6 +146,8 @@ thread_local! {
     static PACER: RefCell<Option<FramePacer>> = const { RefCell::new(None) };
     /// 每个输入框最近一次放置的逻辑矩形与可见性，焦点圆环描边时复用。
     static EDIT_BOXES: RefCell<Vec<(isize, Rect, bool)>> = const { RefCell::new(Vec::new()) };
+    /// Subclassed EDIT child windows: (handle, original system wndproc value), used by the subclass proc to forward messages.
+    static EDIT_ORIG: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 记下输入框的逻辑矩形，paint 里按句柄比对焦点后描圆环。
@@ -197,6 +200,8 @@ const RAIL: f32 = 92.0;
 const CARD_RADIUS: f32 = 10.0;
 const CONTROL_RADIUS: f32 = 6.0;
 const TIMER_ID: usize = 1;
+/// Frame-pacing timer for the focus ring animation, separated from the main 400ms beat.
+const RING_TIMER_ID: usize = 2;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_SETFONT: u32 = 0x0030;
@@ -467,6 +472,10 @@ struct App {
     pending: Option<Pending>,
     scroll: f32,
     appear: f32,
+    /// Focus ring animation: current focused window handle, animation start moment, and the old box fading out (rect + start moment).
+    ring_focus: Option<isize>,
+    ring_at: Option<Instant>,
+    ring_lost: Option<(Rect, Instant)>,
     /// 深浅色切换的进度：0 是深色，1 是浅色。换主题时缓动过去，整窗颜色跟着渐变。
     theme_t: f32,
     theme_goal: f32,
@@ -708,6 +717,9 @@ impl App {
             pending: None,
             scroll: 0.0,
             appear: 0.0,
+            ring_focus: None,
+            ring_at: None,
+            ring_lost: None,
             theme_t: 0.0,
             theme_goal: 0.0,
             caption_dark: true,
@@ -1670,6 +1682,54 @@ impl App {
         self.refresh_state(false);
     }
 
+    /// Record focus changes and start the ring animation: a 16ms timer drives repaint frames until the transition ends.
+    fn track_focus_ring(&mut self) {
+        // SAFETY: GetFocus returns only this thread's focused window handle.
+        let focused = unsafe { GetFocus() };
+        let cur = if focused.is_invalid() { None } else { Some(focused.0 as isize) };
+        if cur == self.ring_focus {
+            // First paint with an already-focused box still needs one fade-in.
+            if cur.is_some() && self.ring_at.is_none() {
+                self.ring_at = Some(Instant::now());
+            }
+            return;
+        }
+        if let Some(old) = self.ring_focus {
+            // The fading-out old box needs its last rect, looked up from the placement record.
+            self.ring_lost = EDIT_BOXES.with(|slot| {
+                slot.borrow()
+                    .iter()
+                    .find(|(handle, _, _)| *handle == old)
+                    .map(|(_, rect, _)| (*rect, Instant::now()))
+            });
+        }
+        self.ring_focus = cur;
+        self.ring_at = Some(Instant::now());
+        // SAFETY: hwnd is this process's studio window; SetTimer with a fresh id is valid.
+        noted_bool(BOOL::from(unsafe { SetTimer(self.hwnd, RING_TIMER_ID, 16, None) } != 0), "Start ring animation timer");
+    }
+
+    /// Ring animation frame: repaint, and stop the frame timer once the transition settles.
+    fn ring_tick(&mut self, hwnd: HWND) {
+        self.invalidate();
+        let settled = self
+            .ring_at
+            .map(|start| start.elapsed().as_secs_f32() > 0.25)
+            .unwrap_or(true)
+            && self
+                .ring_lost
+                .as_ref()
+                .map(|(_, start)| start.elapsed().as_secs_f32() > 0.25)
+                .unwrap_or(true);
+        if !settled {
+            return;
+        }
+        self.ring_at = None;
+        self.ring_lost = None;
+        // SAFETY: the timer id belongs to this window; killing a missing timer only fails the result.
+        noted_result(unsafe { KillTimer(hwnd, RING_TIMER_ID) }, "Stop ring animation timer");
+    }
+
     fn paint(&mut self, hdc: HDC) {
         // Layout in the window's own client pixels. Dividing by a monitor DPI
         // that the window manager is not using clips the right edge at 125%.
@@ -1712,7 +1772,8 @@ impl App {
         paint_rail(&target, self, &palette, height);
         paint_page(&target, self, &palette, width, height, fade);
         // 输入框无边框：聚焦时用主题色圆环描在框外，和圆角角部对齐。
-        draw_focus_rings(&target, &palette);
+        self.track_focus_ring();
+        draw_focus_rings(&target, &palette, self);
         // 页面切换时把内容淡入：先按淡入系数把内容上移，再盖一层渐隐的背景色。
         // 只盖正文区、最多盖到 0.9：页首立刻可见，淡入也更快；
         // 即使哪一帧 appear 没推进，也不会把整页盖成只剩侧栏的空白。
@@ -1810,7 +1871,7 @@ impl App {
         let focused = self.session.focus().is_some();
         let show_name = connect && (focused || self.step == 3);
         let show_json = connect && (focused || self.step == 2);
-        let field_x = (width - 196.0).max(RAIL + 28.0);
+        let field_x = (width - 188.0).max(RAIL + 28.0);
         let (left, top, _bottom) = wizard_geom(width, height, rise);
         // 向导内容列：编辑框右缘贴 col_right，和标签/按钮同列，不撑到卡片边缘。
         let col_w = col_width(width);
@@ -1834,9 +1895,10 @@ impl App {
         } else {
             (height - 132.0 - json_y).max(80.0)
         };
-        let in_view = |top: f32, tall: f32| top >= 104.0 && top + tall <= height;
-        let show_name_row = show_name && (!focused || in_view(name_y, 30.0));
-        let show_json_row = show_json && (!focused || in_view(json_y, json_h));
+        // Only check the top edge: the bottom is clipped naturally by the window's client area; checking the bottom edge would make the whole box disappear early.
+        let in_view = |top: f32| top >= 104.0;
+        let show_name_row = show_name && in_view(name_y);
+        let show_json_row = show_json && in_view(json_y);
         place(
             self.name_edit,
             self.dpi,
@@ -1879,7 +1941,7 @@ impl App {
             output_y,
             field_width(320.0, width),
             92.0,
-            show_output && (!focused || in_view(output_y, 92.0)),
+            show_output && in_view(output_y),
         );
         // 设置页两行的「应用」按钮分别在 112 + 314 和 112 + 386 处，
         // 输入框和按钮同高同排，放在按钮左边留 12 像素间距。
@@ -1887,8 +1949,8 @@ impl App {
         // 否则会和标题叠在一起。
         let interval_y = 426.0 - self.scroll + rise;
         let low_y = 498.0 - self.scroll + rise;
-        let interval_show = settings && interval_y >= 104.0 && interval_y + 34.0 <= height;
-        let low_show = settings && low_y >= 104.0 && low_y + 34.0 <= height;
+        let interval_show = settings && in_view(interval_y);
+        let low_show = settings && in_view(low_y);
         place(
             self.interval_edit,
             self.dpi,
@@ -2734,7 +2796,7 @@ fn paint_settings(
         target,
         app,
         Rect {
-            x: width - 108.0,
+            x: width - 100.0,
             y: top + 314.0,
             w: 72.0,
             h: 34.0,
@@ -2756,7 +2818,7 @@ fn paint_settings(
         target,
         app,
         Rect {
-            x: width - 108.0,
+            x: width - 100.0,
             y: top + 386.0,
             w: 72.0,
             h: 34.0,
@@ -2779,7 +2841,7 @@ fn paint_settings(
         app,
         palette,
         Rect {
-            x: width - 96.0,
+            x: width - 84.0,
             y: top + 452.0,
             w: 56.0,
             h: 30.0,
@@ -2835,6 +2897,17 @@ fn paint_settings(
         },
         0.0,
         palette.bg,
+    );
+    // Diffuse shadow under the page header so the title area and scrolling content don't stick together.
+    diffuse_shadow(
+        target,
+        Rect {
+            x: RAIL + 1.0,
+            y: 100.0 + rise,
+            w: width - RAIL - 1.0,
+            h: 24.0,
+        },
+        palette,
     );
     draw(
         target,
@@ -4521,7 +4594,7 @@ fn child_edit(parent: HWND, multiline: bool, readonly: bool) -> HWND {
         style |= ES_READONLY;
     }
     // SAFETY: the class name outlives the call. A null result is an invisible missing field.
-    unsafe {
+    let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             PCWSTR(class.as_ptr()),
@@ -4537,7 +4610,45 @@ fn child_edit(parent: HWND, multiline: bool, readonly: bool) -> HWND {
             None,
         )
     }
-    .unwrap_or(HWND::default())
+    .unwrap_or(HWND::default());
+    if !hwnd.is_invalid() {
+        // Subclassing lets focus changes repaint the parent immediately, instead of waiting for the next beat.
+        // SAFETY: the system EDIT class's original wndproc value is valid while the window lives.
+        let orig = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        if orig != 0 {
+            let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = edit_subclass_proc;
+            // SAFETY: proc has the window-proc signature; the window accepts a new proc.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, std::mem::transmute::<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, isize>(proc))
+            };
+            EDIT_ORIG.with(|slot| slot.borrow_mut().push((hwnd.0 as isize, orig)));
+        }
+    }
+    hwnd
+}
+
+/// EDIT subclass proc: on focus gain/loss tell the parent window to repaint at once; everything else
+/// is forwarded to the system EDIT proc. Never borrows APP: paint may hold it at this moment.
+unsafe extern "system" fn edit_subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
+        if let Ok(parent) = unsafe { GetParent(hwnd) } {
+            // SAFETY: parent handle came from GetParent on a live child window.
+            noted_bool(unsafe { InvalidateRect(parent, None, false) }, "Notify parent window of focus change");
+        }
+    }
+    let key = hwnd.0 as isize;
+    let orig = EDIT_ORIG
+        .with(|slot| slot.borrow().iter().find(|(handle, _)| *handle == key).map(|(_, proc)| *proc));
+    if let Some(orig) = orig {
+        // SAFETY: orig is the value read from GetWindowLongPtrW for this window and is still its proc.
+        // SAFETY: orig is this window's original wndproc value with the window-proc signature.
+        let orig_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = unsafe {
+            std::mem::transmute::<isize, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>(orig)
+        };
+        unsafe { orig_proc(hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
 }
 
 fn field_width(x: f32, client: f32) -> f32 {
@@ -4860,6 +4971,30 @@ fn ellipse_alpha(
     unsafe { target.FillEllipse(&shape, &paint) };
 }
 
+/// Page-header diffuse shadow: Apple-style toolbar soft projection, horizontal bands fading downward layer by layer.
+fn diffuse_shadow(target: &ID2D1RenderTarget, rect: Rect, palette: &Palette) {
+    let ink = if palette.dark { [0u8; 3] } else { [0x24, 0x38, 0x55] };
+    for band in 0..8 {
+        let alpha = 0.075 * 0.8f32.powi(band);
+        if alpha < 0.004 {
+            break;
+        }
+        let inset = 2.0 + band as f32 * 1.5;
+        fill_alpha(
+            target,
+            Rect {
+                x: rect.x + inset,
+                y: rect.y + band as f32 * 3.0,
+                w: (rect.w - inset * 2.0).max(0.0),
+                h: 3.0,
+            },
+            0.0,
+            ink,
+            alpha,
+        );
+    }
+}
+
 fn fill_alpha(target: &ID2D1RenderTarget, rect: Rect, radius: f32, rgb: [u8; 3], alpha: f32) {
     let Ok(paint) = brush_alpha(target, rgb, alpha) else {
         return;
@@ -4879,21 +5014,42 @@ fn fill_alpha(target: &ID2D1RenderTarget, rect: Rect, radius: f32, rgb: [u8; 3],
     unsafe { target.FillRoundedRectangle(&rounded, &paint) };
 }
 
-/// 聚焦输入框的主题色圆环：描在框外 2.5px 处，原生 EDIT 盖不到。
-fn draw_focus_rings(target: &ID2D1RenderTarget, palette: &Palette) {
-    // SAFETY: GetFocus 只返回本线程焦点窗口句柄，用来和输入框比对。
+/// The input boxes are borderless: when focused, draw a theme-color ring just outside the box, fading in/out over ~160ms.
+fn draw_focus_rings(target: &ID2D1RenderTarget, palette: &Palette, app: &App) {
+    // SAFETY: GetFocus returns only this thread's focused window handle, used for comparing against input box handles.
     let focus = unsafe { GetFocus() };
-    if focus.is_invalid() {
-        return;
+    let key = if focus.is_invalid() { isize::MAX } else { focus.0 as isize };
+    let phase = |start: Instant| smoothstep((start.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0));
+    let gain = app.ring_at.map(phase).unwrap_or(0.0);
+    if gain > 0.01 {
+        // The ring contracts from 6px outward to 2.5px while fading in, hugging the rounded corners.
+        let off = 6.0 + (2.5 - 6.0) * gain;
+        let box_rect = EDIT_BOXES.with(|slot| {
+            slot.borrow()
+                .iter()
+                .find(|(handle, _, visible)| *handle == key && *visible)
+                .map(|(_, rect, _)| *rect)
+        });
+        if let Some(rect) = box_rect {
+            stroke_alpha(
+                target,
+                Rect {
+                    x: rect.x - off,
+                    y: rect.y - off,
+                    w: rect.w + off * 2.0,
+                    h: rect.h + off * 2.0,
+                },
+                CONTROL_RADIUS + off,
+                palette.accent,
+                gain,
+            );
+        }
     }
-    let key = focus.0 as isize;
-    EDIT_BOXES.with(|slot| {
-        let list = slot.borrow();
-        for &(hwnd, rect, visible) in list.iter() {
-            if !visible || hwnd != key {
-                continue;
-            }
-            stroke(
+    if let Some((rect, start)) = app.ring_lost {
+        let leave = 1.0 - phase(start);
+        if leave > 0.01 {
+            // The lost-focus ring fades out at its final geometry.
+            stroke_alpha(
                 target,
                 Rect {
                     x: rect.x - 2.5,
@@ -4903,13 +5059,28 @@ fn draw_focus_rings(target: &ID2D1RenderTarget, palette: &Palette) {
                 },
                 CONTROL_RADIUS + 2.5,
                 palette.accent,
+                leave,
             );
         }
-    });
+    }
 }
 
 fn stroke(target: &ID2D1RenderTarget, rect: Rect, radius: f32, rgb: [u8; 3]) {
     let Ok(brush) = brush(target, rgb) else {
+        return;
+    };
+    let rounded = D2D1_ROUNDED_RECT {
+        rect: rect_f(rect),
+        radiusX: radius,
+        radiusY: radius,
+    };
+    // SAFETY: the brush belongs to this target and outlives the call.
+    unsafe { target.DrawRoundedRectangle(&rounded, &brush, 1.5, None) };
+}
+
+/// Stroke with alpha: used by the focus ring fade-in/out.
+fn stroke_alpha(target: &ID2D1RenderTarget, rect: Rect, radius: f32, rgb: [u8; 3], alpha: f32) {
+    let Ok(brush) = brush_alpha(target, rgb, alpha) else {
         return;
     };
     let rounded = D2D1_ROUNDED_RECT {
@@ -5077,6 +5248,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // SAFETY: ps was filled by BeginPaint for this exact WM_PAINT.
         let ended = unsafe { EndPaint(hwnd, &ps) };
         noted_bool(ended, "结束绘制");
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == RING_TIMER_ID {
+        APP.with(|slot| {
+            if let Some(app) = slot.borrow_mut().as_mut() {
+                app.ring_tick(hwnd);
+            }
+        });
         return LRESULT(0);
     }
     if msg == WM_TIMER {
