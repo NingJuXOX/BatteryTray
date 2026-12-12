@@ -1871,7 +1871,7 @@ impl App {
         let focused = self.session.focus().is_some();
         let show_name = connect && (focused || self.step == 3);
         let show_json = connect && (focused || self.step == 2);
-        let field_x = (width - 132.0).max(RAIL + 28.0);
+        let field_x = (width - 216.0).max(RAIL + 28.0);
         let (left, top, _bottom) = wizard_geom(width, height, rise);
         // 向导内容列：编辑框右缘贴 col_right，和标签/按钮同列，不撑到卡片边缘。
         let col_w = col_width(width);
@@ -1947,10 +1947,10 @@ impl App {
         // 输入框和按钮同高同排，放在按钮左边留 12 像素间距。
         // 子编辑框是独立窗口，盖不过页首的底色，滚到标题底下时要自己藏起来，
         // 否则会和标题叠在一起。
-        let interval_y = 426.0 - self.scroll + rise;
-        let low_y = 498.0 - self.scroll + rise;
-        let interval_show = settings && in_view(interval_y);
-        let low_show = settings && in_view(low_y);
+        let interval_y = 450.0 - self.scroll + rise;
+        let low_y = 522.0 - self.scroll + rise;
+        let interval_show = settings && in_view(interval_y) && interval_y + 34.0 <= height - 28.0;
+        let low_show = settings && in_view(low_y) && low_y + 34.0 <= height - 28.0;
         place(
             self.interval_edit,
             self.dpi,
@@ -2730,12 +2730,13 @@ fn paint_settings(
     // Wrap the body in a white rounded card, same language as the connect page card; it scrolls with the content and gets covered by the header band when scrolled up.
     let card = Rect {
         x: 108.0,
-        y: 108.0 + rise - app.scroll,
+        y: 108.0 + rise,
         w: width - 136.0,
-        h: 648.0,
+        h: (height - 136.0 - rise).max(120.0),
     };
     fill(target, card, CARD_RADIUS, palette.card);
-    stroke(target, card, CARD_RADIUS, palette.line);
+    // Body scrolls inside the card: text is clipped by D2D, native edits are hidden by place_edits' bottom check.
+    clip_push(target, card);
     row(
         target,
         app,
@@ -2895,6 +2896,7 @@ fn paint_settings(
     );
     // 可滚范围：最后一行落在 112 + 592，下面留 24 像素。
     app.max_scroll = (784.0 - height).max(0.0);
+    clip_pop(target);
     // 页首最后盖回来再画标题，滚上去的内容不会和标题叠在一起。
     fill(
         target,
