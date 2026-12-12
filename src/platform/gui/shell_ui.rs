@@ -1780,7 +1780,7 @@ impl App {
         let field_x = (width - 196.0).max(RAIL + 28.0);
         let (left, top, _bottom) = wizard_geom(width, height, rise);
         // 向导内容列：编辑框右缘贴 col_right，和标签/按钮同列，不撑到卡片边缘。
-        let col_w = (width - 372.0).clamp(200.0, 640.0);
+        let col_w = col_width(width);
         let col_right = left + col_w;
         // 这些坐标必须和 paint_connect / paint_settings 里画标签的位置一致。
         // 设备表单整栏会滚动，编辑框跟着栏位走；滚到页首底下就先藏起来。
@@ -2894,8 +2894,8 @@ fn paint_connect(
         },
         palette.muted,
     );
-    // 内容列可用宽度：与 wizard_geom 同一套算法，窄窗口按窗口收，宽窗口最多 640。
-    let col_w = (width - 372.0).clamp(200.0, 640.0);
+    // 内容列可用宽度：与 wizard_geom 同一套算法（见 col_width）。
+    let col_w = col_width(width);
     // 左侧设备列表与右侧表单之间靠间距分区，不再画竖线。
     let mut y = 130.0 + rise;
     button(
@@ -3249,8 +3249,15 @@ fn paint_stepper(
 
 /// 向导内容几何：内容列在面板内水平居中；top/bottom 为垂直可用区（进度条带下、按钮行上）。
 /// 面板左缘 328、宽 width-356（右缘贴 width-28），列宽两侧各留 8 像素。
+/// 向导内容列宽。卡片两侧留白随窗口宽度增长但封顶 24px，宽窗口下内容不再
+/// 浮在卡片中间；最小窗口 880 时留白 8px，保证左下动作按钮与右下导航按钮不相撞。
+fn col_width(width: f32) -> f32 {
+    let dead = (((width - 356.0) - 508.0) / 2.0).clamp(8.0, 24.0);
+    (width - 356.0) - 2.0 * dead
+}
+
 fn wizard_geom(width: f32, height: f32, rise: f32) -> (f32, f32, f32) {
-    let col_w = (width - 372.0).clamp(200.0, 640.0);
+    let col_w = col_width(width);
     let left = 328.0 + ((width - 356.0) - col_w) / 2.0;
     let top = 228.0 + rise;
     let bottom = height - 116.0 + rise;
@@ -3266,7 +3273,7 @@ fn paint_method(
     rise: f32,
 ) {
     let (left, top, bottom) = wizard_geom(width, height, rise);
-    let col_w = (width - 372.0).clamp(200.0, 640.0);
+    let col_w = col_width(width);
     // 方式块（标题→说明，总高 236）在可用区内垂直居中。
     let mt = top + (bottom - top - 236.0) / 2.0;
     draw(
@@ -3359,7 +3366,7 @@ fn paint_protocol(
     rise: f32,
 ) {
     let (left, top, _bottom) = wizard_geom(width, height, rise);
-    let col_w = (width - 372.0).clamp(200.0, 640.0);
+    let col_w = col_width(width);
     if app.ai_flow {
         draw(
             target,
@@ -3511,7 +3518,7 @@ fn paint_pick(
     rise: f32,
 ) {
     let (left, _top, _bottom) = wizard_geom(width, height, rise);
-    let col_w = (width - 372.0).clamp(200.0, 640.0);
+    let col_w = col_width(width);
     // 标题放在步进器标签（190..206）下方，避免与「方式」节点标签叠在一起。
     draw(
         target,
