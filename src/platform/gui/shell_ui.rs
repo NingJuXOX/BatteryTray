@@ -3060,6 +3060,19 @@ fn paint_connect(
                 .filter(|(rect, _)| rect.y + rect.h > 106.0 && rect.y < height),
         );
     } else {
+        // 大容器面板：把进度条与右侧全部内容（方式/选择/协议/显示）包进一块圆角卡片，
+        // 顶边在进度条之上、左缘贴内容列、右缘贴窗口、底边贴窗口下，代替分割线分区。
+        fill(
+            target,
+            Rect {
+                x: 304.0,
+                y: 124.0 + rise,
+                w: width - 332.0,
+                h: height - 148.0 - rise,
+            },
+            16.0,
+            palette.card,
+        );
         paint_stepper(target, app, palette, col_w, rise);
         match app.step {
             0 => paint_method(target, app, palette, col_w, rise),
@@ -3214,18 +3227,6 @@ fn paint_method(
     col_w: f32,
     rise: f32,
 ) {
-    // 卡片式布局：比底色稍亮的圆角卡片承载方式页内容，无描边；顶边让开进度条标签。
-    fill(
-        target,
-        Rect {
-            x: 304.0,
-            y: 200.0 + rise,
-            w: col_w + 32.0,
-            h: 292.0,
-        },
-        12.0,
-        palette.card,
-    );
     draw(
         target,
         &app.painter.body,
@@ -3315,20 +3316,7 @@ fn paint_protocol(
     height: f32,
     rise: f32,
 ) {
-    let col_w = (width - 348.0).clamp(200.0, 640.0);
     if app.ai_flow {
-        // 分组面板：把 證據/預期电量/驅動 三个字段包成一块，靠面板边缘+留白与下方协议 JSON 分割，不画线。
-        fill(
-            target,
-            Rect {
-                x: 304.0,
-                y: 180.0 + rise,
-                w: col_w + 32.0,
-                h: 140.0,
-            },
-            12.0,
-            palette.card,
-        );
         draw(
             target,
             &app.painter.small,
