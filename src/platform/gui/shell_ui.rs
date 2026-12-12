@@ -1724,7 +1724,7 @@ impl App {
         if !settled {
             return;
         }
-        self.ring_at = None;
+        // Keep ring_at: the focus ring stays resident once faded in; only the fade-out record is cleared.
         self.ring_lost = None;
         // SAFETY: the timer id belongs to this window; killing a missing timer only fails the result.
         noted_result(unsafe { KillTimer(hwnd, RING_TIMER_ID) }, "Stop ring animation timer");
@@ -1871,7 +1871,7 @@ impl App {
         let focused = self.session.focus().is_some();
         let show_name = connect && (focused || self.step == 3);
         let show_json = connect && (focused || self.step == 2);
-        let field_x = (width - 188.0).max(RAIL + 28.0);
+        let field_x = (width - 132.0).max(RAIL + 28.0);
         let (left, top, _bottom) = wizard_geom(width, height, rise);
         // 向导内容列：编辑框右缘贴 col_right，和标签/按钮同列，不撑到卡片边缘。
         let col_w = col_width(width);
@@ -2725,8 +2725,17 @@ fn paint_settings(
     rise: f32,
 ) {
     // 正文先画，最后用一条底色把页首盖回去再画标题：滚上去的内容不会和标题叠在一起。
-    let top = 112.0 - app.scroll + rise;
+    let top = 136.0 - app.scroll + rise;
     let left = RAIL + 28.0;
+    // Wrap the body in a white rounded card, same language as the connect page card; it scrolls with the content and gets covered by the header band when scrolled up.
+    let card = Rect {
+        x: 108.0,
+        y: 108.0 + rise - app.scroll,
+        w: width - 136.0,
+        h: 648.0,
+    };
+    fill(target, card, CARD_RADIUS, palette.card);
+    stroke(target, card, CARD_RADIUS, palette.line);
     row(
         target,
         app,
@@ -2796,7 +2805,7 @@ fn paint_settings(
         target,
         app,
         Rect {
-            x: width - 100.0,
+            x: width - 128.0,
             y: top + 314.0,
             w: 72.0,
             h: 34.0,
@@ -2818,7 +2827,7 @@ fn paint_settings(
         target,
         app,
         Rect {
-            x: width - 100.0,
+            x: width - 128.0,
             y: top + 386.0,
             w: 72.0,
             h: 34.0,
@@ -2841,7 +2850,7 @@ fn paint_settings(
         app,
         palette,
         Rect {
-            x: width - 84.0,
+            x: width - 112.0,
             y: top + 452.0,
             w: 56.0,
             h: 30.0,
@@ -2885,7 +2894,7 @@ fn paint_settings(
         Hit::OpenTarget("log"),
     );
     // 可滚范围：最后一行落在 112 + 592，下面留 24 像素。
-    app.max_scroll = (112.0 + 592.0 + 24.0 - height).max(0.0);
+    app.max_scroll = (784.0 - height).max(0.0);
     // 页首最后盖回来再画标题，滚上去的内容不会和标题叠在一起。
     fill(
         target,
@@ -2897,17 +2906,6 @@ fn paint_settings(
         },
         0.0,
         palette.bg,
-    );
-    // Diffuse shadow under the page header so the title area and scrolling content don't stick together.
-    diffuse_shadow(
-        target,
-        Rect {
-            x: RAIL + 1.0,
-            y: 100.0 + rise,
-            w: width - RAIL - 1.0,
-            h: 24.0,
-        },
-        palette,
     );
     draw(
         target,
@@ -4969,30 +4967,6 @@ fn ellipse_alpha(
     };
     // SAFETY: the brush belongs to this target and outlives the call.
     unsafe { target.FillEllipse(&shape, &paint) };
-}
-
-/// Page-header diffuse shadow: Apple-style toolbar soft projection, horizontal bands fading downward layer by layer.
-fn diffuse_shadow(target: &ID2D1RenderTarget, rect: Rect, palette: &Palette) {
-    let ink = if palette.dark { [0u8; 3] } else { [0x24, 0x38, 0x55] };
-    for band in 0..8 {
-        let alpha = 0.075 * 0.8f32.powi(band);
-        if alpha < 0.004 {
-            break;
-        }
-        let inset = 2.0 + band as f32 * 1.5;
-        fill_alpha(
-            target,
-            Rect {
-                x: rect.x + inset,
-                y: rect.y + band as f32 * 3.0,
-                w: (rect.w - inset * 2.0).max(0.0),
-                h: 3.0,
-            },
-            0.0,
-            ink,
-            alpha,
-        );
-    }
 }
 
 fn fill_alpha(target: &ID2D1RenderTarget, rect: Rect, radius: f32, rgb: [u8; 3], alpha: f32) {
