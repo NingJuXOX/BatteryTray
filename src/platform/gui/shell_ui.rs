@@ -72,6 +72,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// 0.5 毫秒，动画期间改由它排帧，帧间隔就不再被系统量子绑死。
 struct FramePacer {
     timer: HANDLE,
+    /// 是否排过拍。空闲 tick 每 400 毫秒都会调 disarm，
+    /// 没排过拍就直接返回，避免重复取消把日志刷满。
+    armed: std::cell::Cell<bool>,
 }
 
 impl FramePacer {
@@ -86,34 +89,45 @@ impl FramePacer {
             )
         }
         .ok()?;
-        Some(Self { timer })
+        Some(Self {
+            timer,
+            armed: std::cell::Cell::new(false),
+        })
     }
 
     fn arm(&self, micros: u32) {
         // 负的到期时间是相对时间，单位 100 纳秒。
         let due = -i64::from(micros.max(1000)) * 10;
         // SAFETY: timer is a live waitable timer owned by this struct.
-        noted_result(
-            unsafe { SetWaitableTimer(self.timer, &due, 0, None, None, BOOL::from(false)) },
-            "设置帧节拍",
-        );
+        let res = unsafe { SetWaitableTimer(self.timer, &due, 0, None, None, BOOL::from(false)) };
+        let ok = res.is_ok();
+        noted_result(res, "设置帧节拍");
+        if ok {
+            self.armed.set(true);
+        }
     }
 
     fn disarm(&self) {
+        // 空闲 tick 每 400 毫秒都会走到这里：没排过拍就不必取消，
+        // 重复取消既无意义又会把日志刷满。
+        if !self.armed.get() {
+            return;
+        }
+        self.armed.set(false);
         // SAFETY: a null due time only cancels the timer; nothing else is touched.
-        noted_result(
-            unsafe {
-                SetWaitableTimer(
-                    self.timer,
-                    std::ptr::null(),
-                    0,
-                    None,
-                    None,
-                    BOOL::from(false),
-                )
-            },
-            "停止帧节拍",
-        );
+        let res = unsafe {
+            SetWaitableTimer(self.timer, std::ptr::null(), 0, None, None, BOOL::from(false))
+        };
+        if let Err(error) = res {
+            // 取消失败时定时器可能停在已触发状态，消息循环会对着已信号的句柄空转；
+            // 改排一个 600 秒后的远拍兜底，并只记一次失败，避免刷屏。
+            self.arm(600_000_000);
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::diag!("停止帧节拍 失败：{error}，已改排 600 秒远拍兜底");
+            }
+        }
     }
 }
 
@@ -4483,8 +4497,8 @@ fn noted_bool(value: BOOL, what: &str) {
 }
 
 fn noted_result<T>(value: windows::core::Result<T>, what: &str) {
-    if value.is_err() {
-        crate::diag!("{what} 失败");
+    if let Err(error) = value {
+        crate::diag!("{what} 失败：{error}");
     }
 }
 
