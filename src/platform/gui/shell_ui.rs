@@ -61,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
     WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    WS_OVERLAPPEDWINDOW,
 };
 
 /// 高精度帧节拍器。
@@ -170,7 +170,6 @@ const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_SETFONT: u32 = 0x0030;
 const ES_MULTILINE: u32 = 0x0004;
-const ES_AUTOVSCROLL: u32 = 0x0040;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const ES_READONLY: u32 = 0x0800;
 const SWP_SHOWWINDOW: u32 = 0x0040;
@@ -1937,7 +1936,13 @@ impl App {
 
     fn recolor_edits(&mut self) {
         let palette = self.palette();
-        let color = palette.control;
+        // 编辑框底色要和面板拉开才看得清：浅色把 control 往 line 压深三成，
+        // 深色往 text 提亮一点；两个主题的输入区都明显区别于卡片。
+        let color = if palette.dark {
+            mix(palette.control, palette.text, 0.08)
+        } else {
+            mix(palette.control, palette.line, 0.3)
+        };
         let same = self.edit_color == color && !self.edit_brush.is_invalid();
         let brush = if same {
             self.edit_brush
@@ -3087,7 +3092,7 @@ fn paint_connect(
             2 => paint_protocol(target, app, palette, width, height, rise),
             _ => {
                 // 显示页：名称行放到步进器标签下方，避开进度条；返回/保存统一
-                // 放右下角，与协议页同一套位置（右缘贴 width-28，底边 height-116）。
+                // 放右下角，与协议页同一套位置（贴内容列右缘，底边 height-116）。
                 let (left, _t3, _b3) = wizard_geom(width, height, rise);
                 draw(
                     target,
@@ -3107,7 +3112,7 @@ fn paint_connect(
                     target,
                     app,
                     Rect {
-                        x: width - 28.0 - 88.0 - 12.0 - 76.0,
+                        x: left + col_w - 88.0 - 12.0 - 76.0,
                         y: btn_y,
                         w: 76.0,
                         h: 36.0,
@@ -3121,7 +3126,7 @@ fn paint_connect(
                     target,
                     app,
                     Rect {
-                        x: width - 28.0 - 88.0,
+                        x: left + col_w - 88.0,
                         y: btn_y,
                         w: 88.0,
                         h: 36.0,
@@ -3343,6 +3348,7 @@ fn paint_protocol(
     rise: f32,
 ) {
     let (left, top, _bottom) = wizard_geom(width, height, rise);
+    let col_w = (width - 372.0).clamp(200.0, 640.0);
     if app.ai_flow {
         draw(
             target,
@@ -3406,7 +3412,7 @@ fn paint_protocol(
             palette.muted,
         );
     }
-    // 底部按钮行：左侧动作按钮，右侧「返回 / 下一步」贴右缘。
+    // 底部按钮行：左侧动作按钮，右侧「返回 / 下一步」贴内容列右缘，离窗口右缘留足间距。
     let btn_y = height - 116.0 + rise;
     let mut bx = left;
     if app.ai_flow {
@@ -3459,7 +3465,7 @@ fn paint_protocol(
         target,
         app,
         Rect {
-            x: width - 28.0 - 88.0,
+            x: left + col_w - 88.0,
             y: btn_y,
             w: 88.0,
             h: 36.0,
@@ -3473,7 +3479,7 @@ fn paint_protocol(
         target,
         app,
         Rect {
-            x: width - 28.0 - 88.0 - 12.0 - 76.0,
+            x: left + col_w - 88.0 - 12.0 - 76.0,
             y: btn_y,
             w: 76.0,
             h: 36.0,
@@ -3585,13 +3591,13 @@ fn paint_pick(
         y += 50.0;
     }
     app.candidates = candidates;
-    // 返回/下一步与协议页统一：贴右下角（右缘 width-28，底边 height-116），主按钮在右。
+    // 返回/下一步与协议页统一：贴右下角（贴内容列右缘，底边 height-116），主按钮在右。
     let btn_y = height - 116.0 + rise;
     button(
         target,
         app,
         Rect {
-            x: width - 28.0 - 88.0 - 12.0 - 76.0,
+            x: left + col_w - 88.0 - 12.0 - 76.0,
             y: btn_y,
             w: 76.0,
             h: 36.0,
@@ -3605,7 +3611,7 @@ fn paint_pick(
         target,
         app,
         Rect {
-            x: width - 28.0 - 88.0,
+            x: left + col_w - 88.0,
             y: btn_y,
             w: 88.0,
             h: 36.0,
@@ -4473,7 +4479,9 @@ fn child_edit(parent: HWND, multiline: bool, readonly: bool) -> HWND {
     let mut style = WS_CHILD.0;
     if multiline {
         // No ES_AUTOHSCROLL: a multiline edit then wraps, matching the WebView textarea.
-        style |= ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL.0;
+        // No ES_AUTOVSCROLL/WS_VSCROLL: 原生滚动条在深色模式下渲染成白色，直接去掉；
+        // 内容超出时裁剪显示，整页仍可用滚轮滚动。
+        style |= ES_MULTILINE;
     } else {
         style |= ES_AUTOHSCROLL;
     }
