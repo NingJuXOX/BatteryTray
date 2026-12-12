@@ -2875,7 +2875,7 @@ fn paint_connect(
     );
     // 右侧表单的可用宽度：窄窗口按窗口收，宽窗口最多 640，免得一行字拉太长。
     let col_w = (width - 348.0).clamp(200.0, 640.0);
-    // 左侧是设备列表，右侧是表单，中间一条竖线分开。
+    // 左侧设备列表与右侧表单之间靠间距分区，不再画竖线。
     let mut y = 130.0 + rise;
     button(
         target,
@@ -2943,17 +2943,6 @@ fn paint_connect(
         app.hits.push((rect, Hit::Focus(card.key.clone())));
         y += 44.0;
     }
-    fill(
-        target,
-        Rect {
-            x: RAIL + 224.0,
-            y: 108.0 + rise,
-            w: 1.0,
-            h: height - 160.0,
-        },
-        0.0,
-        palette.line,
-    );
     if focused {
         // 右栏整体按 scroll 上移：窗口矮的时候还能滚到底下的图标和试读输出，
         // 不会像以前那样把图标行压在输出框底下。裁到页首底下，滚上去的部分直接不见。
@@ -3225,13 +3214,13 @@ fn paint_method(
     col_w: f32,
     rise: f32,
 ) {
-    // 卡片式布局：比底色稍亮的圆角卡片承载方式页内容，无描边。
+    // 卡片式布局：比底色稍亮的圆角卡片承载方式页内容，无描边；顶边让开进度条标签。
     fill(
         target,
         Rect {
-            x: 296.0,
-            y: 164.0 + rise,
-            w: col_w + 48.0,
+            x: 304.0,
+            y: 190.0 + rise,
+            w: col_w + 32.0,
             h: 240.0,
         },
         12.0,
@@ -3243,7 +3232,7 @@ fn paint_method(
         "先选择一种导入方式",
         Rect {
             x: 320.0,
-            y: 190.0 + rise,
+            y: 214.0 + rise,
             w: col_w,
             h: 30.0,
         },
@@ -3255,7 +3244,7 @@ fn paint_method(
         "两种方式都会验证设备是否真的能读出电量，读到之前不能保存。",
         Rect {
             x: 320.0,
-            y: 226.0 + rise,
+            y: 250.0 + rise,
             w: col_w,
             h: 24.0,
         },
@@ -3267,14 +3256,13 @@ fn paint_method(
         app,
         Rect {
             x: 320.0,
-            y: 264.0 + rise,
+            y: 288.0 + rise,
             w: half,
             h: 76.0,
         },
         "AI 分析",
         palette.accent,
         palette.accent_ink,
-        true,
         palette,
         Hit::Method(true),
     );
@@ -3283,14 +3271,13 @@ fn paint_method(
         app,
         Rect {
             x: 320.0 + half + 24.0,
-            y: 264.0 + rise,
+            y: 288.0 + rise,
             w: half,
             h: 76.0,
         },
         "JSON 导入",
         mix(palette.card, palette.text, 0.06),
         palette.text,
-        false,
         palette,
         Hit::Method(false),
     );
@@ -3300,7 +3287,7 @@ fn paint_method(
         "选择设备 → 复制提示词 → AI 生成协议",
         Rect {
             x: 320.0,
-            y: 352.0 + rise,
+            y: 376.0 + rise,
             w: half,
             h: 40.0,
         },
@@ -3312,7 +3299,7 @@ fn paint_method(
         "粘贴已有 JSON，直接验证",
         Rect {
             x: 320.0 + half + 24.0,
-            y: 352.0 + rise,
+            y: 376.0 + rise,
             w: half,
             h: 40.0,
         },
@@ -3835,9 +3822,7 @@ fn button(
     } else {
         palette.text
     };
-    button_fill(
-        target, app, rect, label, fill_color, ink, primary, palette, hit,
-    );
+    button_fill(target, app, rect, label, fill_color, ink, palette, hit);
     if !primary {
         stroke(
             target,
@@ -3852,7 +3837,7 @@ fn button(
     }
 }
 
-/// 带自定义底色/字色/弥散阴影的按钮；阴影用多层低透明度绿色圆角矩形叠加，替代生硬边框。
+/// 带自定义底色/字色的按钮；无描边、无背景 patch，按下时整体压暗。
 #[allow(clippy::too_many_arguments)]
 fn button_fill(
     target: &ID2D1RenderTarget,
@@ -3861,7 +3846,6 @@ fn button_fill(
     label: &str,
     fill_color: [u8; 3],
     ink: [u8; 3],
-    shadow: bool,
     palette: &Palette,
     hit: Hit,
 ) {
@@ -3872,21 +3856,6 @@ fn button_fill(
     } else {
         fill_color
     };
-    if shadow {
-        for (grow, tint) in [(6.0, 0.90), (12.0, 0.94), (18.0, 0.97)] {
-            fill(
-                target,
-                Rect {
-                    x: rect.x - grow,
-                    y: rect.y - grow + 4.0,
-                    w: rect.w + grow * 2.0,
-                    h: rect.h + grow * 2.0,
-                },
-                CONTROL_RADIUS + grow,
-                mix(palette.accent, palette.bg, tint),
-            );
-        }
-    }
     fill(target, rect, CONTROL_RADIUS, fill_color);
     draw(target, &app.painter.button, label, rect, ink);
     app.hits.push((rect, hit));
