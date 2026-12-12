@@ -41,9 +41,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
     DeleteDC, DeleteObject, EndPaint, EnumDisplaySettingsW, InvalidateRect, SelectObject,
-    SetBkColor, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS,
+    SetBkColor, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS,
     ENUM_CURRENT_SETTINGS, FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -51,6 +51,7 @@ use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
     TIMER_ALL_ACCESS,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, GetParent,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer, LoadCursorW,
@@ -60,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
-    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
     WS_OVERLAPPEDWINDOW,
 };
 
@@ -142,6 +143,22 @@ thread_local! {
     /// 节拍器的句柄值，0 表示没有。消息循环每轮读一次，避免为等待去借用整个 App。
     static BEAT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static PACER: RefCell<Option<FramePacer>> = const { RefCell::new(None) };
+    /// 每个输入框最近一次放置的逻辑矩形与可见性，焦点圆环描边时复用。
+    static EDIT_BOXES: RefCell<Vec<(isize, Rect, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 记下输入框的逻辑矩形，paint 里按句柄比对焦点后描圆环。
+fn record_box(hwnd: HWND, rect: Rect, visible: bool) {
+    let key = hwnd.0 as isize;
+    EDIT_BOXES.with(|slot| {
+        let mut list = slot.borrow_mut();
+        if let Some(entry) = list.iter_mut().find(|(h, _, _)| *h == key) {
+            entry.1 = rect;
+            entry.2 = visible;
+        } else {
+            list.push((key, rect, visible));
+        }
+    });
 }
 
 /// 当前主显示器的刷新率，取不到就按 60 算。
@@ -1694,6 +1711,8 @@ impl App {
         let fade = if stuck { 1.0 } else { smoothstep(self.appear) };
         paint_rail(&target, self, &palette, height);
         paint_page(&target, self, &palette, width, height, fade);
+        // 输入框无边框：聚焦时用主题色圆环描在框外，和圆角角部对齐。
+        draw_focus_rings(&target, &palette);
         // 页面切换时把内容淡入：先按淡入系数把内容上移，再盖一层渐隐的背景色。
         // 只盖正文区、最多盖到 0.9：页首立刻可见，淡入也更快；
         // 即使哪一帧 appear 没推进，也不会把整页盖成只剩侧栏的空白。
@@ -2618,13 +2637,6 @@ fn paint_devices(
         },
         palette.muted,
     );
-    divider(
-        target,
-        palette,
-        RAIL + 28.0,
-        width - RAIL - 56.0,
-        100.0 + rise,
-    );
     // 页首两个按钮放大一档，和标题同高，点起来更稳。
     let refresh = Rect {
         x: width - 236.0,
@@ -2653,7 +2665,6 @@ fn paint_settings(
     // 正文先画，最后用一条底色把页首盖回去再画标题：滚上去的内容不会和标题叠在一起。
     let top = 112.0 - app.scroll + rise;
     let left = RAIL + 28.0;
-    let right = width - RAIL - 28.0;
     row(
         target,
         app,
@@ -2680,7 +2691,6 @@ fn paint_settings(
             Hit::Theme(id),
         );
     }
-    divider(target, palette, left, right - left, top + 112.0);
     row(
         target,
         app,
@@ -2711,7 +2721,6 @@ fn paint_settings(
             Hit::Accent(*color),
         );
     }
-    divider(target, palette, left, right - left, top + 238.0);
     // 刷新间隔改成自己填秒数：输入框和「应用」按钮同一排。
     row(
         target,
@@ -2735,7 +2744,6 @@ fn paint_settings(
         palette,
         Hit::IntervalApply,
     );
-    divider(target, palette, left, right - left, top + 364.0);
     row(
         target,
         app,
@@ -2758,7 +2766,6 @@ fn paint_settings(
         palette,
         Hit::LowApply,
     );
-    divider(target, palette, left, right - left, top + 436.0);
     row(
         target,
         app,
@@ -2778,7 +2785,6 @@ fn paint_settings(
             h: 30.0,
         },
     );
-    divider(target, palette, left, right - left, top + 508.0);
     // 关于只留版本号和两个按钮，说明文字不再占版面。
     row(
         target,
@@ -2854,7 +2860,6 @@ fn paint_settings(
         },
         palette.muted,
     );
-    divider(target, palette, left, right - left, 100.0 + rise);
 }
 
 fn paint_connect(
@@ -3033,7 +3038,6 @@ fn paint_connect(
             };
             button(target, app, rect, label, primary, palette, hit);
         }
-        divider(target, palette, 320.0, width - 348.0, top + 324.0);
         let extra = paint_icon_row(target, app, palette, 320.0, top + 340.0, width - 28.0);
         let after = top + 392.0 + extra;
         if app.icon == "custom" && !app.icon_path.is_empty() {
@@ -3865,10 +3869,6 @@ fn clip_pop(target: &ID2D1RenderTarget) {
     unsafe { target.PopAxisAlignedClip() };
 }
 
-fn divider(target: &ID2D1RenderTarget, palette: &Palette, x: f32, w: f32, y: f32) {
-    fill(target, Rect { x, y, w, h: 1.0 }, 0.0, palette.line);
-}
-
 fn button(
     target: &ID2D1RenderTarget,
     app: &mut App,
@@ -4520,8 +4520,6 @@ fn child_edit(parent: HWND, multiline: bool, readonly: bool) -> HWND {
     if readonly {
         style |= ES_READONLY;
     }
-    // 边框让编辑框在浅色面板上有明确轮廓，否则与面板同色看不见。
-    style |= WS_BORDER.0;
     // SAFETY: the class name outlives the call. A null result is an invisible missing field.
     unsafe {
         CreateWindowExW(
@@ -4550,6 +4548,7 @@ fn place(hwnd: HWND, dpi: u32, x: f32, y: f32, w: f32, h: f32, visible: bool) {
     if hwnd.is_invalid() {
         return;
     }
+    record_box(hwnd, Rect { x, y, w, h }, visible);
     let x = physical(x, dpi);
     let y = physical(y, dpi);
     let w = physical(w, dpi).max(1);
@@ -4576,7 +4575,23 @@ fn place(hwnd: HWND, dpi: u32, x: f32, y: f32, w: f32, h: f32, visible: bool) {
     // SAFETY: hwnd is a child edit of the studio window. Unchanged boxes are skipped above,
     // so a hover repaint does not hide and show the edit.
     let moved = unsafe { SetWindowPos(hwnd, None, x, y, w, h, flags) };
+    let moved_ok = moved.is_ok();
     noted_result(moved, "移动输入框");
+    // 原生 EDIT 是方角：尺寸变了就重裁圆角区域，和按钮圆角一致；
+    // 去掉 WS_BORDER 后靠底色和焦点圆环给轮廓。
+    if !same_box && moved_ok {
+        let radius = physical(CONTROL_RADIUS, dpi);
+        let region = unsafe { CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2) };
+        if region.is_invalid() {
+            crate::diag!("创建输入框圆角区域失败");
+        } else {
+            // SAFETY: SetWindowRgn 成功时区域归系统，失败时归调用方，需删除。
+            let set = unsafe { SetWindowRgn(hwnd, region, BOOL::from(true)) };
+            if set == 0 {
+                let _deleted = unsafe { DeleteObject(HGDIOBJ(region.0)) };
+            }
+        }
+    }
 }
 
 fn child_box(hwnd: HWND) -> Option<(i32, i32, i32, i32, bool)> {
@@ -4862,6 +4877,35 @@ fn fill_alpha(target: &ID2D1RenderTarget, rect: Rect, radius: f32, rgb: [u8; 3],
     };
     // SAFETY: the brush belongs to this target and outlives the call.
     unsafe { target.FillRoundedRectangle(&rounded, &paint) };
+}
+
+/// 聚焦输入框的主题色圆环：描在框外 2.5px 处，原生 EDIT 盖不到。
+fn draw_focus_rings(target: &ID2D1RenderTarget, palette: &Palette) {
+    // SAFETY: GetFocus 只返回本线程焦点窗口句柄，用来和输入框比对。
+    let focus = unsafe { GetFocus() };
+    if focus.is_invalid() {
+        return;
+    }
+    let key = focus.0 as isize;
+    EDIT_BOXES.with(|slot| {
+        let list = slot.borrow();
+        for &(hwnd, rect, visible) in list.iter() {
+            if !visible || hwnd != key {
+                continue;
+            }
+            stroke(
+                target,
+                Rect {
+                    x: rect.x - 2.5,
+                    y: rect.y - 2.5,
+                    w: rect.w + 5.0,
+                    h: rect.h + 5.0,
+                },
+                CONTROL_RADIUS + 2.5,
+                palette.accent,
+            );
+        }
+    });
 }
 
 fn stroke(target: &ID2D1RenderTarget, rect: Rect, radius: f32, rgb: [u8; 3]) {
