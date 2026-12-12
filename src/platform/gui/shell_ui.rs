@@ -1783,7 +1783,9 @@ impl App {
         // 这些坐标必须和 paint_connect / paint_settings 里画标签的位置一致。
         // 设备表单整栏会滚动，编辑框跟着栏位走；滚到页首底下就先藏起来。
         let column = 108.0 - self.scroll + rise;
-        let name_y = if focused { column + 10.0 } else { 192.0 + rise };
+        // 向导显示页的名称行在步进器下方（与 paint_connect 的标签同排）；聚焦表单仍在栏内。
+        let name_y = if focused { column + 10.0 } else { 232.0 + rise };
+        let name_x = if focused { 372.0 } else { left + 64.0 };
         let json_y = if focused {
             column + 76.0
         } else if self.ai_flow && self.step == 2 {
@@ -1803,25 +1805,27 @@ impl App {
         place(
             self.name_edit,
             self.dpi,
-            372.0,
+            name_x,
             name_y,
-            field_width(372.0, width),
+            field_width(name_x, width),
             30.0,
             show_name_row,
         );
+        // 聚焦表单的编辑框统一对齐 372（与名称框同列），不随向导列左缘漂移。
+        let json_x = if focused { 372.0 } else { left };
         place(
             self.json_edit,
             self.dpi,
-            left,
+            json_x,
             json_y,
-            field_width(left, width),
+            field_width(json_x, width),
             json_h,
             show_json_row,
         );
         let show_output = connect && focused;
         // 标签画在 530 这一行，编辑框要再让 26 像素，否则框会把标签盖住。
         let output_y = if focused {
-            column + 556.0 + icon_row_extra(&self.icons, width - 28.0)
+            column + 556.0 + icon_row_extra(&self.icons, 320.0, width - 28.0)
         } else {
             height - 152.0 + rise
         };
@@ -2874,8 +2878,8 @@ fn paint_connect(
         },
         palette.muted,
     );
-    // 右侧表单的可用宽度：窄窗口按窗口收，宽窗口最多 640，免得一行字拉太长。
-    let col_w = (width - 348.0).clamp(200.0, 640.0);
+    // 内容列可用宽度：与 wizard_geom 同一套算法，窄窗口按窗口收，宽窗口最多 640。
+    let col_w = (width - 372.0).clamp(200.0, 640.0);
     // 左侧设备列表与右侧表单之间靠间距分区，不再画竖线。
     let mut y = 130.0 + rise;
     button(
@@ -3000,7 +3004,7 @@ fn paint_connect(
             button(target, app, rect, label, primary, palette, hit);
         }
         divider(target, palette, 320.0, width - 348.0, top + 324.0);
-        let extra = paint_icon_row(target, app, palette, top + 340.0, width - 28.0);
+        let extra = paint_icon_row(target, app, palette, 320.0, top + 340.0, width - 28.0);
         let after = top + 392.0 + extra;
         if app.icon == "custom" && !app.icon_path.is_empty() {
             // 自定义图标在这里给一张预览，选完之后能马上确认是哪张图。
@@ -3062,44 +3066,50 @@ fn paint_connect(
         );
     } else {
         // 大容器面板：把进度条与右侧全部内容（方式/选择/协议/显示）包进一块圆角卡片，
-        // 顶边在进度条之上、左缘贴内容列、右缘贴窗口、底边贴窗口下，代替分割线分区。
+        // 顶边在进度条之上、右缘贴窗口、底边贴窗口下；左缘与左侧按钮列留出 28 像素间距，
+        // 代替分割线分区。
         fill(
             target,
             Rect {
-                x: 304.0,
+                x: 328.0,
                 y: 124.0 + rise,
-                w: width - 332.0,
+                w: width - 356.0,
                 h: height - 148.0 - rise,
             },
             16.0,
             palette.card,
         );
-        paint_stepper(target, app, palette, col_w, rise);
+        // 步进器相对卡片面板水平居中，不再借用旧内容列的坐标系。
+        paint_stepper(target, app, palette, 328.0 + (width - 356.0) / 2.0, rise);
         match app.step {
             0 => paint_method(target, app, palette, width, height, rise),
-            1 => paint_pick(target, app, palette, width, height),
+            1 => paint_pick(target, app, palette, width, height, rise),
             2 => paint_protocol(target, app, palette, width, height, rise),
             _ => {
+                // 显示页：名称行放到步进器标签下方，避开进度条；返回/保存统一
+                // 放右下角，与协议页同一套位置（右缘贴 width-28，底边 height-116）。
+                let (left, _t3, _b3) = wizard_geom(width, height, rise);
                 draw(
                     target,
                     &app.painter.small,
                     "名称",
                     Rect {
-                        x: 320.0,
-                        y: 180.0 + rise,
+                        x: left,
+                        y: 232.0 + rise,
                         w: 56.0,
                         h: 30.0,
                     },
                     palette.muted,
                 );
-                let _extra = paint_icon_row(target, app, palette, 228.0 + rise, width - 28.0);
+                let _extra = paint_icon_row(target, app, palette, left, 282.0 + rise, left + col_w);
+                let btn_y = height - 116.0 + rise;
                 button(
                     target,
                     app,
                     Rect {
-                        x: 320.0,
-                        y: 282.0 + rise,
-                        w: 88.0,
+                        x: width - 28.0 - 88.0 - 12.0 - 76.0,
+                        y: btn_y,
+                        w: 76.0,
                         h: 36.0,
                     },
                     "返回",
@@ -3111,9 +3121,9 @@ fn paint_connect(
                     target,
                     app,
                     Rect {
-                        x: 420.0,
-                        y: 282.0 + rise,
-                        w: 96.0,
+                        x: width - 28.0 - 88.0,
+                        y: btn_y,
+                        w: 88.0,
                         h: 36.0,
                     },
                     "保存",
@@ -3135,7 +3145,7 @@ fn paint_stepper(
     target: &ID2D1RenderTarget,
     app: &mut App,
     palette: &Palette,
-    col_w: f32,
+    card_cx: f32,
     rise: f32,
 ) {
     let labels = ["方式", "选择", "协议", "显示"];
@@ -3143,8 +3153,8 @@ fn paint_stepper(
     let spacing = 130.0;
     let cy = 176.0 + rise;
     let step = app.step as usize;
-    // 进度条在右侧主内容栏内水平居中。
-    let cx0 = 320.0 + col_w / 2.0 - spacing * 1.5;
+    // 进度条相对卡片面板水平居中。
+    let cx0 = card_cx - spacing * 1.5;
     // 先画节点之间的连接线，再画节点圆压在上面，最后画数字和标签。
     for index in 0..labels.len() {
         if index + 1 >= labels.len() {
@@ -3222,9 +3232,10 @@ fn paint_stepper(
 }
 
 /// 向导内容几何：内容列在面板内水平居中；top/bottom 为垂直可用区（进度条带下、按钮行上）。
+/// 面板左缘 328、宽 width-356（右缘贴 width-28），列宽两侧各留 8 像素。
 fn wizard_geom(width: f32, height: f32, rise: f32) -> (f32, f32, f32) {
-    let col_w = (width - 348.0).clamp(200.0, 640.0);
-    let left = 304.0 + ((width - 332.0) - col_w) / 2.0;
+    let col_w = (width - 372.0).clamp(200.0, 640.0);
+    let left = 328.0 + ((width - 356.0) - col_w) / 2.0;
     let top = 228.0 + rise;
     let bottom = height - 116.0 + rise;
     (left, top, bottom)
@@ -3239,7 +3250,7 @@ fn paint_method(
     rise: f32,
 ) {
     let (left, top, bottom) = wizard_geom(width, height, rise);
-    let col_w = (width - 348.0).clamp(200.0, 640.0);
+    let col_w = (width - 372.0).clamp(200.0, 640.0);
     // 方式块（标题→说明，总高 236）在可用区内垂直居中。
     let mt = top + (bottom - top - 236.0) / 2.0;
     draw(
@@ -3480,16 +3491,18 @@ fn paint_pick(
     palette: &Palette,
     width: f32,
     height: f32,
+    rise: f32,
 ) {
-    let (left, _top, _bottom) = wizard_geom(width, height, 0.0);
-    let col_w = (width - 348.0).clamp(200.0, 640.0);
+    let (left, _top, _bottom) = wizard_geom(width, height, rise);
+    let col_w = (width - 372.0).clamp(200.0, 640.0);
+    // 标题放在步进器标签（190..206）下方，避免与「方式」节点标签叠在一起。
     draw(
         target,
         &app.painter.body,
         "选择要分析的设备",
         Rect {
             x: left,
-            y: 190.0,
+            y: 224.0 + rise,
             w: col_w,
             h: 30.0,
         },
@@ -3509,7 +3522,7 @@ fn paint_pick(
         &status,
         Rect {
             x: left,
-            y: 232.0,
+            y: 266.0 + rise,
             w: col_w,
             h: 24.0,
         },
@@ -3517,13 +3530,13 @@ fn paint_pick(
     );
     // 列表块在状态行与下一步按钮之间垂直居中。
     let list_h = app.candidates.len() as f32 * 50.0;
-    let region_top = 256.0;
-    let region_bottom = height - 116.0;
+    let region_top = 296.0 + rise;
+    let region_bottom = height - 116.0 + rise;
     let mut y = region_top + ((region_bottom - region_top - list_h) / 2.0).max(0.0);
     let candidates = std::mem::take(&mut app.candidates);
     for (index, item) in candidates.iter().enumerate() {
         // 底部要给提示药丸留出位置，列表和「下一步」都往上让一档。
-        if y > height - 148.0 {
+        if y > height - 148.0 + rise {
             break;
         }
         let rect = Rect {
@@ -3572,13 +3585,15 @@ fn paint_pick(
         y += 50.0;
     }
     app.candidates = candidates;
+    // 返回/下一步与协议页统一：贴右下角（右缘 width-28，底边 height-116），主按钮在右。
+    let btn_y = height - 116.0 + rise;
     button(
         target,
         app,
         Rect {
-            x: left,
-            y: height - 116.0,
-            w: 88.0,
+            x: width - 28.0 - 88.0 - 12.0 - 76.0,
+            y: btn_y,
+            w: 76.0,
             h: 36.0,
         },
         "返回",
@@ -3590,9 +3605,9 @@ fn paint_pick(
         target,
         app,
         Rect {
-            x: 420.0,
-            y: height - 116.0,
-            w: 104.0,
+            x: width - 28.0 - 88.0,
+            y: btn_y,
+            w: 88.0,
             h: 36.0,
         },
         "下一步",
@@ -3606,6 +3621,7 @@ fn paint_icon_row(
     target: &ID2D1RenderTarget,
     app: &mut App,
     palette: &Palette,
+    x0: f32,
     y: f32,
     right: f32,
 ) -> f32 {
@@ -3613,7 +3629,7 @@ fn paint_icon_row(
         target,
         app,
         Rect {
-            x: 320.0,
+            x: x0,
             y,
             w: 72.0,
             h: 34.0,
@@ -3627,7 +3643,7 @@ fn paint_icon_row(
         target,
         app,
         Rect {
-            x: 400.0,
+            x: x0 + 80.0,
             y,
             w: 72.0,
             h: 34.0,
@@ -3637,14 +3653,14 @@ fn paint_icon_row(
         palette,
         Hit::ToggleForm("tray"),
     );
-    let mut x = 486.0;
+    let mut x = x0 + 166.0;
     let mut row = y;
     let icons = std::mem::take(&mut app.icons);
     for kind in icons.iter().take(8) {
         let label = icon_label(kind);
         let width = (label.chars().count() as f32 * 17.0 + 58.0).clamp(92.0, 160.0);
-        if x + width > right && x > 320.0 {
-            x = 320.0;
+        if x + width > right && x > x0 + 166.0 {
+            x = x0;
             row += 44.0;
         }
         icon_chip(
@@ -3669,13 +3685,13 @@ fn paint_icon_row(
 }
 
 /// 和设备表单同一套换行算法，只算高度不画，用来给编辑框和预览卡定位。
-fn icon_row_extra(icons: &[String], right: f32) -> f32 {
-    let mut x = 486.0;
+fn icon_row_extra(icons: &[String], x0: f32, right: f32) -> f32 {
+    let mut x = x0 + 166.0;
     let mut row = 0.0;
     for kind in icons.iter().take(8) {
         let width = (icon_label(kind).chars().count() as f32 * 17.0 + 58.0).clamp(92.0, 160.0);
-        if x + width > right && x > 320.0 {
-            x = 320.0;
+        if x + width > right && x > x0 + 166.0 {
+            x = x0;
             row += 44.0;
         }
         x += width + 8.0;
