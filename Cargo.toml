@@ -15,22 +15,18 @@ name = "battery-tray"
 path = "src/main.rs"
 
 [dependencies]
+battery_tray_ui = { path = "ui-kit" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "bmp"] }
+# Only the features the tray still uses. Deleting the legacy windows dropped
+# file-dialog, list-view, listbox, combobox, textbox, clipboard and message-window.
 native-windows-gui = { version = "1.0.12", default-features = false, features = [
-    "file-dialog",
     "timer",
     "notice",
-    "list-view",
     "cursor",
     "image-decoder",
-    "listbox",
-    "combobox",
     "tray-notification",
-    "message-window",
-    "clipboard",
     "menu",
-    "textbox"
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -51,6 +47,9 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
@@ -69,6 +68,11 @@ winresource = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
+
+# The UI kit is a separate crate but ships with this repository and its tests
+# must run in the same CI job, so both are members of one workspace.
+[workspace]
+members = ["ui-kit"]
 
 [profile.release]
 opt-level = "z"

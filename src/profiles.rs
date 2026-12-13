@@ -884,7 +884,6 @@ const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议�
 - 主程序：{program_path}
 - 配置由向导写入：%APPDATA%\BatteryTray\config.json
 - 能执行程序时，用下面的 --try-protocol 自己验证。不能执行时，请用户跑这一条命令，把结果文件贴回来。不要让用户自己编报文，不要打开第三方网页。
-- 只看描述符、不发报文时，可以打开 "{program_path}" --debug-ui。
 - 用户看到的电量大约：{expected_percent}。没填也可以继续分析，填了能对照读数，成功率更高。
 - 官方驱动或配套软件：{driver_source}
 - {interface_lock}
@@ -1054,7 +1053,7 @@ mod tests {
 
     #[test]
     fn save_preserves_unrelated_configuration() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
         let Some(store) = temporary
             .ok()
@@ -1071,7 +1070,7 @@ mod tests {
 
     #[test]
     fn save_refuses_a_newer_devices_version() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
         let Some(store) = temporary
             .ok()
@@ -1122,7 +1121,7 @@ mod tests {
 
     #[test]
     fn cached_devices_notice_external_edits() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
         let Some(store) = temporary
             .ok()
@@ -1146,7 +1145,7 @@ mod tests {
 
     #[test]
     fn empty_configuration_stays_empty() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
         let Some(store) = temporary
             .ok()
@@ -1195,7 +1194,6 @@ mod tests {
             "(byte & charging_mask) == charging_equals",
             "不要执行 --apply-profile",
             "官方驱动",
-            "--debug-ui",
             "--try-protocol",
             ".result.json",
             ".exe",

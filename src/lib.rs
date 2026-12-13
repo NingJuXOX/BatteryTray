@@ -14,6 +14,9 @@ pub mod protocol;
 pub mod refresh;
 pub mod snapshot;
 
+#[cfg(test)]
+mod test_support;
+
 #[cfg(windows)]
 pub mod candidates;
 #[cfg(windows)]

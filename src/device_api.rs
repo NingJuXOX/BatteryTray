@@ -694,14 +694,7 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
         return Some(0);
     }
     // GUI modes are handled by platform::gui::run.
-    if has("--panel")
-        || has("--editor")
-        || has("--about")
-        || has("--debug-ui")
-        || has("--legacy-panel")
-        || has("--legacy-editor")
-        || has("--legacy-about")
-    {
+    if has("--panel") || has("--editor") || has("--about") || has("--anim-probe") {
         return None;
     }
 
@@ -886,7 +879,6 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
 
 fn print_help() {
     println!("电量托盘 —— 用法：不带参数启动托盘；--panel / --editor / --about 打开界面");
-    println!("  --legacy-panel / --legacy-editor / --legacy-about / --debug-ui 打开原来的原生窗口");
     println!();
     println!("设备接入（输出 JSON，agent 可直接调用）：");
     println!("  --catalog                          列出配置、设备与全部 HID 接口");

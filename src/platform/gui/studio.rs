@@ -57,6 +57,25 @@ struct Host {
     /// 开机自启的真实状态和读到它的时刻。COM 建 ShellLink、开注册表、
     /// 读 .lnk 一次要几毫秒，而结果几乎不动；设置之后会显式清掉。
     autostart: Option<(AutostartState, Instant)>,
+    /// Bumped by every mutation that can change the reported state.
+    revision: u64,
+    /// Last payload handed to the window, plus the inputs it was built from.
+    state_cache: Option<StateCache>,
+}
+
+/// What `state_value` is allowed to reuse its previous answer for: the three
+/// files it reads and the mutation counter. Everything else it reports (page,
+/// focus, config values) follows from those.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StateKey {
+    config: (u128, u64),
+    snapshot: (u128, u64),
+    revision: u64,
+}
+
+struct StateCache {
+    key: StateKey,
+    value: Value,
 }
 
 #[derive(Deserialize)]
@@ -87,8 +106,17 @@ impl Session {
                 focus,
                 hwnd: 0,
                 autostart: None,
+                revision: 0,
+                state_cache: None,
             },
         }
+    }
+
+    /// Records that something the window is told about changed, so the next
+    /// `state` call rebuilds instead of replaying the cached payload.
+    fn touch(host: &mut Host) {
+        host.revision = host.revision.wrapping_add(1);
+        host.state_cache = None;
     }
 
     pub(crate) fn set_hwnd(&mut self, hwnd: isize) {
@@ -96,13 +124,17 @@ impl Session {
     }
 
     pub(crate) fn call(&mut self, op: &str, args: Map<String, Value>) -> Value {
-        dispatch(
+        let value = dispatch(
             &mut self.host,
             Call {
                 op: op.to_owned(),
                 args,
             },
-        )
+        );
+        if mutates_state(op) {
+            Self::touch(&mut self.host);
+        }
+        value
     }
 
     pub(crate) fn state(&mut self) -> Value {
@@ -115,6 +147,7 @@ impl Session {
 
     pub(crate) fn set_page(&mut self, page: &str) {
         self.host.page = normalize_page(page).to_owned();
+        Self::touch(&mut self.host);
     }
 
     pub(crate) fn focus(&self) -> Option<&str> {
@@ -122,7 +155,11 @@ impl Session {
     }
 
     pub(crate) fn set_focus(&mut self, focus: Option<String>) {
+        if self.host.focus == focus {
+            return;
+        }
         self.host.focus = focus;
+        Self::touch(&mut self.host);
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -152,7 +189,29 @@ pub fn run(page: &str, focus: Option<String>) -> Result<()> {
         }
     }
     let session = Session::open(page, focus, store);
-    super::shell_ui::run(session)
+    super::shell::run(session)
+}
+
+/// Opens the studio for `--anim-probe`. A second instance cannot measure frames.
+pub fn run_probe() -> Result<i32> {
+    super::enable_dpi_awareness();
+    let store = ConfigStore::from_env();
+    let _instance = match NamedMutex::create(PANEL_MUTEX_NAME)? {
+        Some(mutex) => mutex,
+        None => {
+            return Err(crate::error::BatteryTrayError::Gui(
+                "已有界面在运行，动画探测无法开始".to_owned(),
+            ));
+        }
+    };
+    if let Err(error) = fs::remove_file(store.directory().join(NAV_FILE)) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            crate::diag!("清理界面跳转文件失败：{error}");
+        }
+    }
+    let session = Session::open("devices", None, store);
+    super::shell::run(session)?;
+    Ok(super::shell::probe_exit_code())
 }
 
 fn write_nav(directory: &Path, page: &str, focus: Option<&str>) -> Result<()> {
@@ -201,8 +260,46 @@ fn dispatch(host: &mut Host, call: Call) -> Value {
     }
 }
 
+/// Operations that can change what `state` reports. Pure reads are excluded so
+/// a polling window does not invalidate its own cache.
+fn mutates_state(op: &str) -> bool {
+    !matches!(
+        op,
+        "boot" | "state" | "job" | "caption" | "prompt" | "pick_icon"
+    )
+}
+
 fn state_value(host: &mut Host) -> Value {
     let nav = take_nav(host);
+    let key = StateKey {
+        config: crate::config::file_signature(&host.store.path()),
+        snapshot: crate::config::file_signature(&snapshot::path(host.store.directory())),
+        revision: host.revision,
+    };
+    if let Some(cache) = host.state_cache.as_ref() {
+        if cache.key == key {
+            // Nothing the window can see changed since the last poll: hand back
+            // the same payload instead of rebuilding a few dozen JSON objects.
+            let mut value = cache.value.clone();
+            attach_nav(&mut value, nav);
+            return value;
+        }
+    }
+    let value = build_state(host, nav);
+    host.state_cache = Some(StateCache {
+        key,
+        value: value.clone(),
+    });
+    value
+}
+
+fn attach_nav(value: &mut Value, nav: Option<Value>) {
+    if let (Some(nav), Some(object)) = (nav, value.as_object_mut()) {
+        object.insert("nav".to_owned(), nav);
+    }
+}
+
+fn build_state(host: &mut Host, nav: Option<Value>) -> Value {
     let profiles = load_profiles(&host.store);
     // One read serves both settings: the store clones its whole map on every
     // load, and this runs on each 1.5 second poll from the window.
@@ -241,9 +338,7 @@ fn state_value(host: &mut Host) -> Value {
             .collect::<Vec<_>>(),
         "readings": snapshot.map(|item| item.readings).unwrap_or_default(),
     });
-    if let (Some(nav), Some(object)) = (nav, body.as_object_mut()) {
-        object.insert("nav".to_owned(), nav);
-    }
+    attach_nav(&mut body, nav);
     body
 }
 
@@ -538,6 +633,20 @@ fn compose(host: &Host, args: &Map<String, Value>) -> std::result::Result<Device
         }
     } else {
         profile.icon_path.clear();
+    }
+    let tray_requested = arg_str(args, "tray_icon");
+    if !tray_requested.is_empty() {
+        profile.tray_icon = accept_icon(&tray_requested, &profile)?;
+    }
+    if profile.tray_icon == "custom" {
+        let picked = arg_str(args, "tray_icon_path");
+        if !picked.is_empty() {
+            crate::icon::validate_image_file(Path::new(&picked))
+                .map_err(|error| error.to_string())?;
+            profile.tray_icon_path = picked;
+        }
+    } else if !profile.tray_icon.is_empty() {
+        profile.tray_icon_path.clear();
     }
     if let Some(enabled) = arg_bool(args, "enabled") {
         profile.enabled = enabled;
@@ -888,8 +997,20 @@ fn lock_jobs(jobs: &Mutex<Jobs>) -> std::sync::MutexGuard<'_, Jobs> {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_protocol, slug};
+    use super::{merge_protocol, mutates_state, slug};
     use crate::profiles::custom_profile;
+
+    #[test]
+    fn read_only_operations_do_not_invalidate_the_state_cache() {
+        // A listing or caption refresh reuses the cached payload; marking it
+        // dirty would rebuild the same JSON every 2 seconds for nothing.
+        for op in ["boot", "state", "job", "caption", "prompt", "pick_icon"] {
+            assert!(!mutates_state(op), "{op} must not invalidate the cache");
+        }
+        for op in ["save", "accent", "dpi", "forget", "apply", "paste"] {
+            assert!(mutates_state(op), "{op} must invalidate the cache");
+        }
+    }
 
     #[test]
     fn slug_matches_the_existing_editor() {

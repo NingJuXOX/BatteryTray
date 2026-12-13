@@ -15,8 +15,6 @@
 - **架构**：托盘是唯一 HID 数据源，面板只订阅 `readings.json` 快照，避免两个进程抢同一接收器。面板空闲时低频轮询、动画用高精度定时器按刷新率分帧、隐藏时释放离屏缓冲。
 - **命令行**：枚举、扫描、协议试跑与写入均输出 JSON，方便脚本或 AI 助手调用。
 
-旧界面仍可用 `--legacy-panel` / `--legacy-editor` / `--legacy-about` 打开；`--debug-ui` 是 HID 调试窗口。
-
 ---
 
 ## 快速开始
@@ -33,7 +31,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-产物在 `target\release\battery-tray.exe`。安装入口：`--install`（桌面入口 + 开机自启）、`--install --no-startup`（只建入口）、`--install-desktop`（只建快捷方式）。开机自启用「启动」文件夹的快捷方式，托盘右键可随时开关。
+产物在 `target\release\battery-tray.exe`。组件库展示页在 `ui-kit\target\debug\ui-gallery.exe`（`cargo run -p battery_tray_ui`）。安装入口：`--install`（桌面入口 + 开机自启）、`--install --no-startup`（只建入口）、`--install-desktop`（只建快捷方式）。开机自启用「启动」文件夹的快捷方式，托盘右键可随时开关。
 
 > exe 是 GUI 子系统，命令行输出要重定向，例如 `battery-tray.exe --catalog > catalog.json`。
 
@@ -47,8 +45,6 @@ cargo clippy --all-targets -- -D warnings
 | --- | --- |
 | `--help` / `-h` | 用法 |
 | `--panel` / `--editor` / `--about` | 打开新界面的设备 / 接入 / 设置页；`--editor --key KEY` 直接编辑设备 |
-| `--legacy-panel` / `--legacy-editor` / `--legacy-about` | 旧界面 |
-| `--debug-ui` | HID 调试窗口 |
 | `--catalog` | JSON：配置、设备与全部 HID 接口 |
 | `--export-protocol <key>` | 打印该设备可粘贴的协议 JSON |
 | `--scan --vid 0x1234 --pid 0x5678 [--mi N] [--passive-ms N]` | 只读收集原始响应 |
@@ -102,13 +98,13 @@ cargo clippy --all-targets -- -D warnings
 | --- | --- |
 | `src/main.rs` `src/lib.rs` | 入口与模块声明（可测试部分与 Windows 实现分离） |
 | `src/platform/tray.rs` | 托盘循环、菜单、图标、请求轮询 |
-| `src/platform/gui/shell_ui.rs` `studio.rs` | Win32 + Direct2D + DirectWrite 新界面与设备操作 |
-| `src/platform/gui/panel.rs` `editor.rs` `theme.rs` | 旧面板、新增向导、GDI 主题 |
-| `src/platform/gui/debug.rs` `about.rs` `task.rs` `mod.rs` | 调试窗口、关于、任务与窗口分发 |
+| `src/platform/gui/shell/` `studio.rs` | Win32 + Direct2D + DirectWrite 界面：`mod.rs` 场景与分发，`devices.rs` / `settings.rs` / `connect.rs` 分页 |
+| `src/platform/gui/task.rs` `mod.rs` | 后台任务、DPI 与图标、窗口分发 |
 | `src/platform/hid.rs` `sync.rs` `shell.rs` | HID 读写与锁、进程单例、快捷方式与自启 |
 | `src/battery.rs` `candidates.rs` `profiles.rs` `config.rs` | 读数调度、候选聚合、配置与提示词、原子读写 |
 | `src/protocol.rs` `refresh.rs` `policy.rs` `snapshot.rs` | 协议结构、刷新策略、状态判定、跨进程快照 |
 | `src/icon.rs` `error.rs` `device_api.rs` `log.rs` | 图标、错误类型、命令行接口、诊断日志 |
+| `ui-kit/src/` | 组件库（workspace 成员 `battery_tray_ui`）：`paint.rs` 绘制与缓存、`widgets.rs` 控件、`anim.rs` 动画轨道、`host.rs` 窗口与帧节拍；`main.rs` 是展示页 `ui-gallery.exe` |
 | `assets/app.ico` `build.rs` | 图标资源与 exe 资源段 |
 | `tests/integration.rs` | 集成测试 |
 
@@ -126,7 +122,7 @@ cargo clippy --all-targets -- -D warnings
 
 **显示「--」或「休眠」？** 2.4G 鼠标静置会停射频，接收器仍返回最后电量，程序保留数字并标注读数时间；真正拔掉才显示「离线」。
 
-**显示「未找到」？** 核对 VID/PID 与 Usage、接收器是否插好、接口是否被占用；`--debug-ui` 可枚举接口。
+**显示「未找到」？** 核对 VID/PID 与 Usage、接收器是否插好、接口是否被占用；`--catalog` 可枚举接口。
 
 **命令行没输出？** GUI 子系统需重定向，如 `battery-tray.exe --once > once.txt`。
 

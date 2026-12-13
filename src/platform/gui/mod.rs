@@ -1,18 +1,15 @@
-//! Windows UI. `--panel`, `--editor` and `--about` open one Direct2D studio.
-//! The previous native panels stay available behind `--legacy-*`.
+//! Windows UI. `--panel`, `--editor` and `--about` open the Direct2D studio.
+//!
+//! The studio (`studio`, `shell`) is the only interface. It used to sit next to
+//! three native-windows-gui windows reachable through `--legacy-*`; those are
+//! gone, and with them the GDI theme module and the old Direct2D panel. What is
+//! left here is the process-wide setup (DPI, app icon) and the dispatcher.
 
-mod about;
-mod d2d;
-mod debug;
-mod editor;
-mod panel;
-mod shell_ui;
+mod shell;
 mod studio;
 pub(crate) mod task;
-pub(crate) mod theme;
 
 use crate::error::Result;
-use native_windows_gui as nwg;
 use windows::core::PCWSTR;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
@@ -28,22 +25,34 @@ pub fn run() -> Result<()> {
         .position(|item| item == "--key")
         .and_then(|index| arguments.get(index + 1))
         .cloned();
-    if has("--legacy-about") {
-        about::run()
-    } else if has("--legacy-panel") {
-        panel::run()
-    } else if has("--legacy-editor") {
-        editor::run(key)
-    } else if has("--debug-ui") {
-        debug::run()
-    } else if has("--about") {
+    if has("--about") {
         studio::run("settings", None)
     } else if has("--editor") {
         studio::run("connect", key)
     } else if has("--panel") {
         studio::run("devices", None)
+    } else if has("--anim-probe") {
+        run_anim_probe()
     } else {
         crate::platform::tray::run()
+    }
+}
+
+fn run_anim_probe() -> Result<()> {
+    // SAFETY: this binary is a Windows subsystem process. A console is only
+    // attached for the probe so the summary is visible; the report file is the record.
+    unsafe {
+        let _console = windows::Win32::System::Console::AllocConsole();
+    }
+    match studio::run_probe() {
+        Ok(code) => {
+            println!("anim-probe exit={code}");
+            std::process::exit(code);
+        }
+        Err(error) => {
+            eprintln!("anim-probe failed: {error}");
+            std::process::exit(2);
+        }
     }
 }
 
@@ -60,91 +69,6 @@ pub fn show_error(title: &str, message: &str) {
             PCWSTR(title.as_ptr()),
             MB_OK | MB_ICONERROR,
         );
-    }
-}
-
-/// Asks a yes/no question owned by `window`. A missing window handle is not a yes.
-pub(crate) fn confirm_yes(window: &nwg::Window, title: &str, message: &str) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
-
-    let Some(raw) = window.handle.hwnd() else {
-        return false;
-    };
-    let hwnd = HWND(raw as *mut core::ffi::c_void);
-    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let message: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: both UTF-16 buffers are NUL terminated and live for the modal call.
-    let answer = unsafe {
-        MessageBoxW(
-            hwnd,
-            PCWSTR(message.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION,
-        )
-    };
-    answer == IDYES
-}
-
-/// A flat on/off control for the native panels.
-///
-/// A native check box always paints its box white, and the colour cannot be
-/// overridden, so a plain push button carries the state instead: the label is
-/// encoded into the button text and `theme` draws a small switch plus the label.
-pub(crate) struct Toggle {
-    pub(crate) button: nwg::Button,
-    label: String,
-    on: bool,
-}
-
-impl Toggle {
-    pub(crate) fn build(parent: &nwg::Window, label: &str, on: bool) -> Result<Self> {
-        let mut button = nwg::Button::default();
-        nwg::Button::builder().parent(parent).build(&mut button)?;
-        let mut toggle = Self {
-            button,
-            label: label.to_owned(),
-            on,
-        };
-        toggle.refresh();
-        Ok(toggle)
-    }
-
-    pub(crate) fn get(&self) -> bool {
-        self.on
-    }
-
-    pub(crate) fn set(&mut self, on: bool) {
-        self.on = on;
-        self.refresh();
-    }
-
-    /// Flips the state, repaints, and returns the new value.
-    pub(crate) fn flip(&mut self) -> bool {
-        self.on = !self.on;
-        self.refresh();
-        self.on
-    }
-
-    fn refresh(&mut self) {
-        self.button
-            .set_text(&theme::toggle_text(self.on, &self.label));
-    }
-}
-
-pub(crate) fn status_text(status: crate::protocol::ReadingStatus) -> &'static str {
-    use crate::protocol::ReadingStatus as S;
-    match status {
-        S::Ok => "正常",
-        S::Charging => "充电中",
-        S::Offline => "离线",
-        S::NotFound => "未找到",
-        S::Sleeping => "休眠，请唤醒",
-        S::Unsupported => "不支持",
-        S::Busy => "占用中",
-        S::Error => "错误",
-        S::Disabled => "已关闭",
-        S::Unknown => "等待读取",
     }
 }
 
@@ -171,23 +95,13 @@ fn nearest_icon_size(wanted: i32) -> i32 {
     best
 }
 
-/// Installs the embedded application icon on a window's title bar and its
-/// taskbar button.
+/// Installs the embedded application icon on a window this crate created
+/// without native-windows-gui. Call it before the window is shown.
 ///
-/// Call this before the window is shown. The Windows 11 taskbar snapshots the
-/// icon at first show and does not re-read a later `WM_SETICON`. It also asks
-/// for `ICON_SMALL2`, a third slot the title bar never uses, and draws a blank
-/// button when that slot and the class icon are both empty. NWG registers its
-/// class with a null icon, so both have to be filled here.
-pub(crate) fn apply_window_icon(window: &nwg::Window) {
-    let Some(raw) = window.handle.hwnd() else {
-        return;
-    };
-    apply_raw_icon(raw as isize);
-}
-
-/// Same icon install as [`apply_window_icon`], for a window this crate did not
-/// create with native-windows-gui. Call it before the window is shown.
+/// The Windows 11 taskbar snapshots the icon at first show and does not re-read
+/// a later `WM_SETICON`. It also asks for `ICON_SMALL2`, a third slot the title
+/// bar never uses, and draws a blank button when that slot and the class icon
+/// are both empty, so both have to be filled here.
 pub(crate) fn apply_raw_icon(raw: isize) {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -241,142 +155,6 @@ pub(crate) fn apply_raw_icon(raw: isize) {
     }
 }
 
-/// Shows a window whose icon was installed by [`apply_window_icon`].
-///
-/// The window is shown at alpha 0, painted, then revealed. Otherwise Windows
-/// presents one frame of the class brush before the theme runs, which is white.
-/// The Windows 11 taskbar does not notice an icon that arrives after the
-/// button exists, so the button is recreated after the window is opaque.
-pub(crate) fn show_window(window: &nwg::Window) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::{
-        RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
-    };
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
-
-    let Some(raw) = window.handle.hwnd() else {
-        window.set_visible(true);
-        return;
-    };
-    let hwnd = HWND(raw as *mut core::ffi::c_void);
-    let cloaked = cloak(hwnd);
-    window.set_visible(true);
-    // SAFETY: hwnd is a live window of this process. The paint runs while the
-    // window is still fully transparent, so a white erase is not presented.
-    unsafe {
-        _ = RedrawWindow(
-            hwnd,
-            None,
-            None,
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-        );
-    }
-    if cloaked {
-        reveal(hwnd);
-    }
-    // SAFETY: the taskbar list is a process-local COM object created on the
-    // GUI thread, which NWG has already initialized. `DeleteTab` on a window
-    // that has no button is a no-op; `AddTab` creates one from the icon stored
-    // on the window. The COM pointer is released when it drops.
-    unsafe {
-        let Ok(taskbar) =
-            CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
-        else {
-            return;
-        };
-        if taskbar.HrInit().is_err() {
-            return;
-        }
-        match taskbar.DeleteTab(hwnd) {
-            Ok(()) => {}
-            Err(_) => return,
-        }
-        let _added = taskbar.AddTab(hwnd);
-    }
-}
-
-/// Fades a window in over 0.2 seconds. The panel paints its own open motion, so
-/// this is for the editor, about, and debug windows, which are still native
-/// controls and have no card animation of their own.
-pub(crate) fn show_fading(window: &nwg::Window) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
-    use windows::Win32::UI::WindowsAndMessaging::{AnimateWindow, AW_ACTIVATE, AW_BLEND};
-
-    let Some(raw) = window.handle.hwnd() else {
-        window.set_visible(true);
-        return;
-    };
-    let hwnd = HWND(raw as *mut core::ffi::c_void);
-    // SAFETY: hwnd is a hidden window of this process. The call fades it in and
-    // pumps messages for the duration.
-    if unsafe { AnimateWindow(hwnd, 200, AW_ACTIVATE | AW_BLEND) }.is_err() {
-        window.set_visible(true);
-    }
-    // SAFETY: same taskbar refresh as show_window. The button is created after
-    // the fade so it picks up the window icon.
-    unsafe {
-        let Ok(taskbar) =
-            CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
-        else {
-            return;
-        };
-        if taskbar.HrInit().is_err() {
-            return;
-        }
-        if taskbar.DeleteTab(hwnd).is_err() {
-            return;
-        }
-        let _added = taskbar.AddTab(hwnd);
-    }
-}
-
-/// Makes `hwnd` layered and fully transparent. Returns whether that succeeded.
-fn cloak(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    use windows::Win32::Foundation::COLORREF;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
-        WS_EX_LAYERED,
-    };
-
-    // SAFETY: hwnd belongs to this process and has not been shown yet.
-    unsafe {
-        let previous = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        SetWindowLongW(hwnd, GWL_EXSTYLE, previous | WS_EX_LAYERED.0 as i32);
-        if SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_ok() {
-            true
-        } else {
-            SetWindowLongW(hwnd, GWL_EXSTYLE, previous);
-            false
-        }
-    }
-}
-
-/// Shows a window that [`cloak`] hid, and drops the layered style.
-///
-/// Keeping `WS_EX_LAYERED` would hide the drop shadow. The buffer is already
-/// painted, and the class brush is dark, so this reveal is not a white frame.
-fn reveal(hwnd: windows::Win32::Foundation::HWND) {
-    use windows::Win32::Foundation::COLORREF;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
-        WS_EX_LAYERED,
-    };
-
-    // SAFETY: hwnd is the window cloak() just marked layered.
-    unsafe {
-        if SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).is_err() {
-            let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as i32));
-            return;
-        }
-        let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as i32));
-    }
-}
-
 /// Loads one shared icon frame. The handle is owned by the resource section.
 ///
 /// # Safety
@@ -408,38 +186,6 @@ unsafe fn load_shared_icon(
         None
     } else {
         Some(handle.0 as isize)
-    }
-}
-
-/// Loads the embedded application icon at the given pixel size.
-///
-/// The handle is owned by the resource section (`LR_SHARED`), so callers must
-/// not destroy it. Returns `None` when the build has no icon resource or the
-/// requested rung is missing.
-pub(crate) fn app_icon(size: u32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
-    use windows::Win32::Foundation::HINSTANCE;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
-    };
-
-    // SAFETY: the module handle names this executable, and `LR_SHARED` returns
-    // a borrowed handle that stays valid for the lifetime of the process.
-    unsafe {
-        let module = GetModuleHandleW(None).ok()?;
-        let handle = LoadImageW(
-            HINSTANCE(module.0),
-            PCWSTR(APP_ICON_RESOURCE_ID as usize as *const u16),
-            IMAGE_ICON,
-            size as i32,
-            size as i32,
-            LR_DEFAULTCOLOR | LR_SHARED,
-        )
-        .ok()?;
-        if handle.0.is_null() {
-            return None;
-        }
-        Some(HICON(handle.0))
     }
 }
 
@@ -489,56 +235,6 @@ pub fn ui_scale() -> f64 {
             }
         }
     })
-}
-
-/// Scales a logical window size into physical pixels for `Window::builder`.
-pub fn window_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = ui_scale();
-    (
-        (f64::from(width) * scale).round() as i32,
-        (f64::from(height) * scale).round() as i32,
-    )
-}
-
-/// Scales a logical size for list-view columns and similar measurements.
-pub fn column_width(width: i32) -> i32 {
-    (f64::from(width) * ui_scale()).round() as i32
-}
-
-/// Places a control using logical coordinates; the macro multiplies every
-/// value by the current monitor scale before calling NWG.
-#[macro_export]
-macro_rules! place {
-    ($control:expr, $x:expr, $y:expr, $w:expr, $h:expr) => {{
-        let scale = $crate::platform::gui::ui_scale();
-        $control.set_position(
-            ($x as f64 * scale).round() as i32,
-            ($y as f64 * scale).round() as i32,
-        );
-        $control.set_size(
-            ($w as f64 * scale).round() as u32,
-            ($h as f64 * scale).round() as u32,
-        );
-    }};
-}
-
-pub(crate) fn init_gui() -> Result<()> {
-    enable_dpi_awareness();
-    native_windows_gui::init()
-        .map_err(|error| crate::error::BatteryTrayError::Gui(error.to_string()))?;
-    let mut font = native_windows_gui::Font::default();
-    let point_size = (16.0 * ui_scale()).round() as u32;
-    match native_windows_gui::Font::builder()
-        .family("Microsoft YaHei UI")
-        .size_absolute(point_size)
-        .build(&mut font)
-    {
-        Ok(()) => {
-            native_windows_gui::Font::set_global_default(Some(font));
-        }
-        Err(error) => crate::diag!("设置默认字体失败：{error}"),
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -29,17 +29,20 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+            ui-kit/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
+      # --all covers both workspace members (the app and the UI kit) so the
+      # gallery's own formatting is gated too.
       - name: Format
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test
+        run: cargo test --workspace
 
       - name: Release build
-        run: cargo build --release
+        run: cargo build --release --workspace

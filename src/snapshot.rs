@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn snapshot_round_trips_and_can_be_cleared() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok(), "temporary directory must be created");
         let Some(root) = temporary.ok().map(|dir| dir.path().to_path_buf()) else {
             return;
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn request_token_is_unique_and_absent_by_default() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok(), "temporary directory must be created");
         let Some(root) = temporary.ok().map(|dir| dir.path().to_path_buf()) else {
             return;

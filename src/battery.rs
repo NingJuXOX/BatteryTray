@@ -999,7 +999,7 @@ mod tests {
         let Some(profile) = sample_profiles().into_iter().next() else {
             return;
         };
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
         let Some(store) = temporary
             .ok()
@@ -1028,7 +1028,7 @@ mod tests {
 
     #[test]
     fn parallel_reads_keep_the_configured_order() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
         let Some(store) = temporary
             .ok()
@@ -1081,7 +1081,7 @@ mod tests {
 
     #[test]
     fn mouse_sleep_cache_persists_across_reader_workers() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
         let Some(directory) = temporary.ok() else {
             return;
@@ -1137,7 +1137,7 @@ mod tests {
 
     #[test]
     fn shared_enumeration_and_key_filtering() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
         let Some(store) = temporary
             .ok()

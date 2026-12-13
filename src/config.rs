@@ -387,7 +387,7 @@ mod tests {
 
     #[test]
     fn missing_file_is_read_only_and_update_preserves_fields() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok(), "temporary directory must be created");
         let Some(root) = temporary.ok().map(|dir| dir.path().join("BatteryTray")) else {
             return;
@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn cache_reflects_external_writes_and_store_writes() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok(), "temporary directory must be created");
         let Some(root) = temporary.ok().map(|dir| dir.path().join("BatteryTray")) else {
             return;
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn corrupt_config_is_backed_up_instead_of_overwritten() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok(), "temporary directory must be created");
         let Some(root) = temporary.ok().map(|dir| dir.path().join("BatteryTray")) else {
             return;
@@ -475,7 +475,7 @@ mod tests {
 
     #[test]
     fn corrupt_backups_do_not_collide() {
-        let temporary = tempfile::tempdir();
+        let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok(), "temporary directory must be created");
         let Some(root) = temporary.ok().map(|dir| dir.path().join("BatteryTray")) else {
             return;

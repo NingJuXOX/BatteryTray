@@ -1,5 +1,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
 use battery_tray::battery::{
     BatteryReader, HidBackend, HidDevice, HidInterface, HidLock, OpenOptions,
 };
@@ -83,7 +85,7 @@ impl HidBackend for FakeBackend {
 }
 
 fn store() -> (tempfile::TempDir, ConfigStore) {
-    let directory = tempfile::tempdir().expect("temp directory");
+    let directory = common::temp_dir().expect("temp directory");
     let store = ConfigStore::new(directory.path().join("BatteryTray"));
     (directory, store)
 }
@@ -225,7 +227,7 @@ fn output_input_reader_skips_unrelated_report_ids() {
 fn shortcut_creation_round_trips_in_writable_directory() {
     use battery_tray::platform::shell::{create_shortcut, read_shortcut};
 
-    let directory = tempfile::tempdir().expect("temp directory");
+    let directory = common::temp_dir().expect("temp directory");
     let target = std::env::current_exe().expect("current executable");
     let link = directory.path().join("BatteryTray Test.lnk");
     let result = create_shortcut(
