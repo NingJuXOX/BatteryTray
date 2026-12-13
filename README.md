@@ -31,7 +31,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-产物在 `target\release\battery-tray.exe`。组件库展示页在 `ui-kit\target\debug\ui-gallery.exe`（`cargo run -p battery_tray_ui`）。安装入口：`--install`（桌面入口 + 开机自启）、`--install --no-startup`（只建入口）、`--install-desktop`（只建快捷方式）。开机自启用「启动」文件夹的快捷方式，托盘右键可随时开关。
+产物在 `target\release\battery-tray.exe`。组件库展示页在 `target\debug\ui-gallery.exe`（`cargo run -p battery_tray_ui`）。安装入口：`--install`（桌面入口 + 开机自启）、`--install --no-startup`（只建入口）、`--install-desktop`（只建快捷方式）。开机自启用「启动」文件夹的快捷方式，托盘右键可随时开关。
 
 > exe 是 GUI 子系统，命令行输出要重定向，例如 `battery-tray.exe --catalog > catalog.json`。
 
