@@ -31,7 +31,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-产物在 `target\release\battery-tray.exe`。组件库展示页在 `target\debug\ui-gallery.exe`（`cargo run -p battery_tray_ui`）。安装入口：`--install`（桌面入口 + 开机自启）、`--install --no-startup`（只建入口）、`--install-desktop`（只建快捷方式）。开机自启用「启动」文件夹的快捷方式，托盘右键可随时开关。
+产物在 `target\release\battery-tray.exe`。UI 库已拆为独立仓库 [NingJuXOX/ningora](https://github.com/NingJuXOX/ningora)（crate 名 `ningora`），以 git tag 依赖接入。安装入口：`--install`（桌面入口 + 开机自启）、`--install --no-startup`（只建入口）、`--install-desktop`（只建快捷方式）。开机自启用「启动」文件夹的快捷方式，托盘右键可随时开关。
 
 > exe 是 GUI 子系统，命令行输出要重定向，例如 `battery-tray.exe --catalog > catalog.json`。
 
@@ -104,7 +104,7 @@ cargo clippy --all-targets -- -D warnings
 | `src/battery.rs` `candidates.rs` `profiles.rs` `config.rs` | 读数调度、候选聚合、配置与提示词、原子读写 |
 | `src/protocol.rs` `refresh.rs` `policy.rs` `snapshot.rs` | 协议结构、刷新策略、状态判定、跨进程快照 |
 | `src/icon.rs` `error.rs` `device_api.rs` `log.rs` | 图标、错误类型、命令行接口、诊断日志 |
-| `ui-kit/src/` | 组件库（workspace 成员 `battery_tray_ui`）：`paint.rs` 绘制与缓存、`widgets.rs` 控件、`anim.rs` 动画轨道、`host.rs` 窗口与帧节拍；`main.rs` 是展示页 `ui-gallery.exe` |
+| UI 库 | 独立仓库 `NingJuXOX/ningora`：`paint.rs` 绘制与缓存、`widgets.rs` 控件、`anim.rs` 动画轨道、`host.rs` 窗口与帧节拍；展示页在 ningora 仓库 `cargo run --bin ningora-gallery` |
 | `assets/app.ico` `build.rs` | 图标资源与 exe 资源段 |
 | `tests/integration.rs` | 集成测试 |
 

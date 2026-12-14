@@ -1,8 +1,8 @@
 use crate::error::{BatteryTrayError, Result};
-use battery_tray_ui::glyph::{draw_shape, Coverage};
 use image::codecs::ico::IcoEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageEncoder, ImageReader, Rgba, RgbaImage};
+use ningora::glyph::{draw_shape, Coverage};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};

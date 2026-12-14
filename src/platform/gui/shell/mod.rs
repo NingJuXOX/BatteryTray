@@ -1,4 +1,4 @@
-//! Studio window drawn with battery_tray_ui.
+//! Studio window drawn with ningora.
 //!
 //! Devices, settings and connect all go through Session::call. Long protocol
 //! text is a kit text area. Theme is local; there is no theme operation.
@@ -6,16 +6,16 @@
 use super::studio::Session;
 use crate::error::{BatteryTrayError, Result};
 use crate::platform::shell::PANEL_TITLE;
-use battery_tray_ui::anim::{
+use ningora::anim::{
     Indicator, TrackId, CH_FOCUS, CH_HOVER, CH_LIGHT, CH_PRESS, CH_REVEAL, FOCUS, HOVER, PRESS,
     REVEAL, THEME_ID,
 };
-use battery_tray_ui::frame::{self, Scene};
-use battery_tray_ui::geom::{mix, Rect};
-use battery_tray_ui::interact::{Glyph, Hot, HotKind, Role, Visual};
-use battery_tray_ui::paint::{self, Fonts};
-use battery_tray_ui::theme::{level_color, Theme, ThemeMode, ACCENTS};
-use battery_tray_ui::widgets;
+use ningora::frame::{self, Scene};
+use ningora::geom::{mix, Rect};
+use ningora::interact::{Glyph, Hot, HotKind, Role, Visual};
+use ningora::paint::{self, Fonts};
+use ningora::theme::{level_color, Theme, ThemeMode, ACCENTS};
+use ningora::widgets;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -117,7 +117,7 @@ pub(crate) struct Shell {
     hwnd: isize,
     theme: Theme,
     accent_text: String,
-    anim: battery_tray_ui::anim::AnimationManager,
+    anim: ningora::anim::AnimationManager,
     indicator: Indicator,
     marker_ready: bool,
     cards: Vec<Card>,
@@ -188,7 +188,7 @@ impl Shell {
         let mut theme = Theme::new(true);
         theme.mode = mode;
         theme.accent = accent;
-        let mut anim = battery_tray_ui::anim::AnimationManager::new();
+        let mut anim = ningora::anim::AnimationManager::new();
         theme.snap(&mut anim);
         let page = session.page().to_owned();
         let mut shell = Self {
@@ -1710,7 +1710,7 @@ struct Probe {
     arm: Option<u8>,
     seg_index: u16,
     settle_frames: u8,
-    samples: Vec<battery_tray_ui::hitch::Presented>,
+    samples: Vec<ningora::hitch::Presented>,
     done: bool,
     timed_out: bool,
 }
@@ -1763,7 +1763,7 @@ impl Shell {
         }
         if probe.warmup_left > 0 {
             probe.warmup_left -= 1;
-            probe.samples.push(battery_tray_ui::hitch::Presented {
+            probe.samples.push(ningora::hitch::Presented {
                 t_us,
                 top,
                 bottom,
@@ -1783,7 +1783,7 @@ impl Shell {
         }
         let segment = probe.segment;
         let round = probe.round;
-        probe.samples.push(battery_tray_ui::hitch::Presented {
+        probe.samples.push(ningora::hitch::Presented {
             t_us,
             top,
             bottom,
@@ -1863,16 +1863,16 @@ impl Shell {
             return;
         };
         probe.done = true;
-        let mut text = battery_tray_ui::hitch::report(&probe.samples);
+        let mut text = ningora::hitch::report(&probe.samples);
         if probe.timed_out {
             let line = format!(
                 "FAIL timeout round={} segment={} frame=0 dt_ms=20000.0 median_ms=0.0\n",
                 probe.round,
-                battery_tray_ui::hitch::segment_name(probe.segment),
+                ningora::hitch::segment_name(probe.segment),
             );
             text.insert_str(0, &line);
         }
-        let failed = probe.timed_out || battery_tray_ui::hitch::failed(&probe.samples);
+        let failed = probe.timed_out || ningora::hitch::failed(&probe.samples);
         let _dir = std::fs::create_dir_all(r"E:\free\BatteryTray\target");
         if std::fs::write(PROBE_REPORT, &text).is_err() {
             PROBE_EXIT.store(1, Ordering::SeqCst);
@@ -1892,7 +1892,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{centered_column, fitted_rect, image_key, summary_line, ICON_KINDS};
-    use battery_tray_ui::geom::Rect;
+    use ningora::geom::Rect;
 
     #[test]
     fn image_key_is_stable_and_separates_scales() {

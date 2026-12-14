@@ -15,7 +15,7 @@ name = "battery-tray"
 path = "src/main.rs"
 
 [dependencies]
-battery_tray_ui = { path = "ui-kit" }
+ningora = { git = "https://github.com/NingJuXOX/ningora", tag = "v0.1.0" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "bmp"] }
 # Only the features the tray still uses. Deleting the legacy windows dropped
@@ -68,11 +68,6 @@ winresource = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
-
-# The UI kit is a separate crate but ships with this repository and its tests
-# must run in the same CI job, so both are members of one workspace.
-[workspace]
-members = ["ui-kit"]
 
 [profile.release]
 opt-level = "z"
