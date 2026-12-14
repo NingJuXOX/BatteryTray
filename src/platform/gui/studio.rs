@@ -244,6 +244,7 @@ fn dispatch(host: &mut Host, call: Call) -> Value {
         "set_low" => set_global_low(host, &call.args),
         "autostart" => set_autostart(host, &call.args),
         "set_notify" => set_notify(host, &call.args),
+        "set_device_notify" => set_device_notify(host, &call.args),
         "open" => open_target(&call.args),
         "caption" => json!({"ok": true}),
         "patch" => patch_device(host, &call.args),
@@ -326,6 +327,7 @@ fn build_state(host: &mut Host, nav: Option<Value>) -> Value {
         "low_percent": low_percent,
         "autostart": autostart,
         "notify": config.get("notify").and_then(Value::as_bool).unwrap_or(true),
+        "notify_devices": config.get("notify_devices").cloned().unwrap_or(Value::Null),
         "icons": ICON_KINDS,
         "max_profiles": MAX_PROFILES,
         "sequence": snapshot.as_ref().map(|item| item.sequence).unwrap_or(0),
@@ -479,6 +481,28 @@ fn set_notify(host: &mut Host, args: &Map<String, Value>) -> Value {
                 "通知已关闭。"
             },
         ),
+        Err(error) => fail(format!("保存失败：{error}")),
+    }
+}
+
+fn set_device_notify(host: &mut Host, args: &Map<String, Value>) -> Value {
+    let key = arg_str(args, "key");
+    let Some(enabled) = arg_bool(args, "enabled") else {
+        return fail("缺少开关状态。");
+    };
+    if key.is_empty() {
+        return fail("缺少设备键。");
+    }
+    let mut config = host.store.load();
+    let mut map = config
+        .get("notify_devices")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    map.insert(key, Value::from(enabled));
+    config.insert("notify_devices".to_owned(), Value::from(map));
+    match host.store.save(config) {
+        Ok(()) => ok_state(host, "设备通知已更新。"),
         Err(error) => fail(format!("保存失败：{error}")),
     }
 }

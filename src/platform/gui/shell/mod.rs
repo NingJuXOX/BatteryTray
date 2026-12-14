@@ -132,6 +132,7 @@ pub(crate) struct Shell {
     low: u64,
     autostart: String,
     notify: bool,
+    notify_devices: std::collections::HashMap<String, bool>,
     interval_text: String,
     low_text: String,
     name: String,
@@ -212,6 +213,7 @@ impl Shell {
             low: 20,
             autostart: String::new(),
             notify: true,
+            notify_devices: std::collections::HashMap::new(),
             interval_text: "60".to_owned(),
             low_text: "20".to_owned(),
             name: String::new(),
@@ -287,6 +289,17 @@ impl Shell {
             .get("notify")
             .and_then(|value| value.as_bool())
             .unwrap_or(true);
+        self.notify_devices = state
+            .get("notify_devices")
+            .and_then(|value| value.as_object())
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, value)| {
+                        value.as_bool().map(|enabled| (key.clone(), enabled))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         self.sequence = state.get("sequence").and_then(Value::as_u64).unwrap_or(0);
         self.published_ms = state
             .get("published_ms")
@@ -705,6 +718,16 @@ impl Shell {
                 2 => self.call(
                     "patch",
                     args(&[("key", json!(key)), ("show_in_tray", json!(!tray))]),
+                ),
+                3 => self.call(
+                    "set_device_notify",
+                    args(&[
+                        ("key", json!(key)),
+                        (
+                            "enabled",
+                            json!(!self.notify_devices.get(&key).copied().unwrap_or(true)),
+                        ),
+                    ]),
                 ),
                 _ => {
                     self.session.set_focus(Some(key));

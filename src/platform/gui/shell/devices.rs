@@ -164,6 +164,26 @@ impl Shell {
             percent,
             charging,
         );
+        let notify_on = self
+            .notify_devices
+            .get(&self.cards[index].key)
+            .copied()
+            .unwrap_or(true);
+        paint::text(
+            paint.target,
+            &paint.fonts.body,
+            "通知",
+            Rect::new(tx, rect.y + pad + 66.0, 48.0, 20.0),
+            paint.palette.text,
+            1.0,
+        );
+        widgets::switch(
+            paint,
+            Rect::new(tx + text_w - 40.0, rect.y + pad + 62.0, 52.0, 28.0),
+            if notify_on { 1.0 } else { 0.0 },
+            self.visual(id + 3),
+            Some(id + 3),
+        );
         paint.hits.push(Hot {
             id,
             rect,

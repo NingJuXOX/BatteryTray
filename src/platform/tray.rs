@@ -299,6 +299,7 @@ pub fn run() -> Result<()> {
         absent_rounds: HashMap::new(),
         episodes: crate::refresh::PresenceEpisodes::default(),
         notify_enabled: true,
+        notify_devices: HashMap::new(),
         reading_cache: SharedReadingCache::default(),
         queued_manual: false,
         config_signature: Vec::new(),
@@ -525,7 +526,6 @@ impl TraySlot {
 struct WorkerResult {
     readings: Vec<Reading>,
     manual: bool,
-    presence: Vec<(String, bool)>,
 }
 
 struct TrayState {
@@ -552,6 +552,7 @@ struct TrayState {
     absent_rounds: HashMap<String, u8>,
     episodes: crate::refresh::PresenceEpisodes,
     notify_enabled: bool,
+    notify_devices: HashMap<String, bool>,
     reading_cache: SharedReadingCache,
     queued_manual: bool,
     config_signature: Vec<DeviceProfile>,
@@ -738,18 +739,6 @@ impl TrayState {
             };
             let mut reader =
                 BatteryReader::with_cache(WindowsHidBackend::new(), store, reading_cache);
-            let presence = match &snapshot {
-                Some(found) => wanted
-                    .iter()
-                    .map(|profile| {
-                        (
-                            profile.key.clone(),
-                            crate::battery::has_matching_interface(profile, found),
-                        )
-                    })
-                    .collect(),
-                None => Vec::new(),
-            };
             let readings = match &snapshot {
                 Some(found) => reader.read_profiles_with_interfaces(&wanted, found),
                 None => wanted
@@ -763,11 +752,7 @@ impl TrayState {
                     .collect(),
             };
             if let Ok(mut queue) = queue.lock() {
-                queue.push_back(WorkerResult {
-                    readings,
-                    manual,
-                    presence,
-                });
+                queue.push_back(WorkerResult { readings, manual });
             }
         });
         if !started {
@@ -818,7 +803,7 @@ impl TrayState {
         }
         self.sync_configuration();
         self.refresh_all_visuals();
-        self.note_transitions(&result.readings, &result.presence);
+        self.note_transitions(&result.readings);
         self.note_low_battery(&result.readings);
         self.publish_snapshot();
         if self.queued_manual && !self.busy.load(Ordering::Acquire) {
@@ -853,12 +838,22 @@ impl TrayState {
     }
 
     fn sync_configuration(&mut self) -> bool {
-        self.notify_enabled = self
-            .store
-            .load()
+        let config = self.store.load();
+        self.notify_enabled = config
             .get("notify")
             .and_then(|value| value.as_bool())
             .unwrap_or(true);
+        self.notify_devices = config
+            .get("notify_devices")
+            .and_then(|value| value.as_object())
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, value)| {
+                        value.as_bool().map(|enabled| (key.clone(), enabled))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let profiles = load_profiles(&self.store);
         let visible = tray_profiles(&profiles);
         let mut visible = self.visible_with_receivers(visible);
@@ -896,12 +891,22 @@ impl TrayState {
         if !self.ensure_capacity(desired.len()) {
             return changed;
         }
-        for slot in &mut self.slots {
-            if let Some(key) = slot.assigned_key.as_ref() {
-                if !desired.iter().any(|profile| &profile.key == key) {
-                    slot.hide();
+        let removals: Vec<(usize, String)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                let key = slot.assigned_key.as_ref()?;
+                if desired.iter().any(|profile| &profile.key == key) {
+                    None
+                } else {
+                    Some((index, key.clone()))
                 }
-            }
+            })
+            .collect();
+        for (index, key) in removals {
+            self.notify_slot_removal(index, &key);
+            self.slots[index].hide();
         }
         for profile in desired.drain(..) {
             let index = self
@@ -1005,6 +1010,13 @@ impl TrayState {
             if reading.key.is_empty() || reading.key == EMPTY_SLOT_KEY {
                 continue;
             }
+            // A zero reading is the sleep signature: never a low battery.
+            if reading.percent == Some(0) {
+                continue;
+            }
+            if !self.device_notify(&reading.key) {
+                continue;
+            }
             let already = self.alerted.contains(&reading.key);
             let threshold = profiles
                 .iter()
@@ -1025,23 +1037,15 @@ impl TrayState {
         }
     }
 
-    /// Updates the connect episode bookkeeping and raises the notifications.
-    /// The icon episode starts the first time a device yields a readable
-    /// battery level; the connect notice fires only on a later
-    /// unreadable→readable transition, so startup stays silent. The icon and
-    /// the disconnect notice end only when the USB enumeration misses the
-    /// device for two consecutive rounds — read failures and sleep keep the
-    /// icon.
-    fn note_transitions(&mut self, readings: &[Reading], presence: &[(String, bool)]) {
-        let absent_hit: Vec<String> = presence
-            .iter()
-            .filter(|(key, present)| {
-                !present && self.absent_rounds.get(key.as_str()) == Some(&ABSENT_ROUNDS_BEFORE_HIDE)
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        for (key, event) in self.episodes.step(readings, &absent_hit) {
-            if !self.notify_enabled {
+    /// Keeps the connect/disconnect episode bookkeeping in sync with the
+    /// readable readings. The connect notice fires on an unreadable→readable
+    /// transition; the disconnect notice lives in the slot-removal path so it
+    /// always follows the tray icon state. Startup stays silent.
+    fn note_transitions(&mut self, readings: &[Reading]) {
+        for (key, event) in self.episodes.step(readings, &[]) {
+            if !matches!(event, crate::refresh::EpisodeEvent::Connected)
+                || !self.device_notify(&key)
+            {
                 continue;
             }
             let name = self
@@ -1051,30 +1055,50 @@ impl TrayState {
                 .filter(|name| !name.is_empty())
                 .map(|name| name.to_owned())
                 .unwrap_or_else(|| "设备".to_owned());
-            match event {
-                crate::refresh::EpisodeEvent::Connected => {
-                    let percent = self
-                        .readings
-                        .get(&key)
-                        .and_then(|item| item.percent)
-                        .unwrap_or(0);
-                    self.show_slot_message(
-                        &key,
-                        &format!("{name} 已接入，电量 {percent}%"),
-                        "设备接入",
-                        nwg::TrayNotificationFlags::INFO_ICON,
-                    );
-                }
-                crate::refresh::EpisodeEvent::Disconnected => {
-                    self.show_slot_message(
-                        &key,
-                        "已断开",
-                        "设备断开",
-                        nwg::TrayNotificationFlags::INFO_ICON,
-                    );
-                }
-            }
+            let percent = self
+                .readings
+                .get(&key)
+                .and_then(|item| item.percent)
+                .unwrap_or(0);
+            self.show_slot_message(
+                &key,
+                &format!("{name} 已接入，电量 {percent}%"),
+                "设备接入",
+                nwg::TrayNotificationFlags::INFO_ICON,
+            );
         }
+    }
+
+    /// The global switch off silences every device; a per-device switch off
+    /// silences only that device while its tray icon keeps working.
+    fn device_notify(&self, key: &str) -> bool {
+        self.notify_enabled && self.notify_devices.get(key).copied().unwrap_or(true)
+    }
+
+    /// Raises the disconnect notice exactly where the tray icon disappears,
+    /// so the notice follows the icon state. Only USB enumeration misses
+    /// count; tray-off and profile disables hide the icon silently.
+    fn notify_slot_removal(&mut self, index: usize, key: &str) {
+        let absent = !self
+            .interfaces
+            .lock()
+            .map(|items| {
+                !items.is_empty()
+                    && self
+                        .absent_rounds
+                        .get(key)
+                        .is_some_and(|rounds| *rounds >= ABSENT_ROUNDS_BEFORE_HIDE)
+            })
+            .unwrap_or(false);
+        if !absent || !self.episodes.connected.remove(key) || !self.device_notify(key) {
+            return;
+        }
+        self.slots[index].tray.show(
+            "已断开",
+            Some("设备断开"),
+            Some(nwg::TrayNotificationFlags::INFO_ICON),
+            None,
+        );
     }
 
     fn show_slot_message(
