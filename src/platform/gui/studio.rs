@@ -243,6 +243,7 @@ fn dispatch(host: &mut Host, call: Call) -> Value {
         "set_interval" => set_interval(host, &call.args),
         "set_low" => set_global_low(host, &call.args),
         "autostart" => set_autostart(host, &call.args),
+        "set_notify" => set_notify(host, &call.args),
         "open" => open_target(&call.args),
         "caption" => json!({"ok": true}),
         "patch" => patch_device(host, &call.args),
@@ -324,6 +325,7 @@ fn build_state(host: &mut Host, nav: Option<Value>) -> Value {
         "interval": interval,
         "low_percent": low_percent,
         "autostart": autostart,
+        "notify": config.get("notify").and_then(Value::as_bool).unwrap_or(true),
         "icons": ICON_KINDS,
         "max_profiles": MAX_PROFILES,
         "sequence": snapshot.as_ref().map(|item| item.sequence).unwrap_or(0),
@@ -459,6 +461,25 @@ fn set_autostart(host: &mut Host, args: &Map<String, Value>) -> Value {
             ok_state(host, &message)
         }
         Err(error) => fail(format!("自启设置失败：{error}")),
+    }
+}
+
+fn set_notify(host: &mut Host, args: &Map<String, Value>) -> Value {
+    let Some(enabled) = arg_bool(args, "enabled") else {
+        return fail("缺少开关状态。");
+    };
+    let mut config = host.store.load();
+    config.insert("notify".to_owned(), Value::from(enabled));
+    match host.store.save(config) {
+        Ok(()) => ok_state(
+            host,
+            if enabled {
+                "通知已开启。"
+            } else {
+                "通知已关闭。"
+            },
+        ),
+        Err(error) => fail(format!("保存失败：{error}")),
     }
 }
 

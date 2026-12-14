@@ -45,6 +45,7 @@ const ID_INTERVAL_APPLY: u32 = 221;
 const ID_LOW: u32 = 222;
 const ID_LOW_APPLY: u32 = 223;
 const ID_AUTOSTART: u32 = 224;
+const ID_NOTIFY: u32 = 225;
 const ID_OPEN_PROJECT: u32 = 230;
 const ID_OPEN_LOG: u32 = 231;
 const ID_METHOD_AI: u32 = 300;
@@ -130,6 +131,7 @@ pub(crate) struct Shell {
     interval: u64,
     low: u64,
     autostart: String,
+    notify: bool,
     interval_text: String,
     low_text: String,
     name: String,
@@ -209,6 +211,7 @@ impl Shell {
             interval: 60,
             low: 20,
             autostart: String::new(),
+            notify: true,
             interval_text: "60".to_owned(),
             low_text: "20".to_owned(),
             name: String::new(),
@@ -280,6 +283,10 @@ impl Shell {
             }
         }
         self.autostart = text_of(&state, "autostart");
+        self.notify = state
+            .get("notify")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(true);
         self.sequence = state.get("sequence").and_then(Value::as_u64).unwrap_or(0);
         self.published_ms = state
             .get("published_ms")
@@ -504,6 +511,7 @@ impl Shell {
                         | ID_LOW
                         | ID_LOW_APPLY
                         | ID_AUTOSTART
+                        | ID_NOTIFY
                         | ID_OPEN_PROJECT
                         | ID_OPEN_LOG
                         | ID_ACCENT_HEX
@@ -571,6 +579,10 @@ impl Shell {
             ID_AUTOSTART => {
                 let enabled = self.autostart != "enabled";
                 self.call("autostart", one("enabled", json!(enabled)));
+            }
+            ID_NOTIFY => {
+                let enabled = !self.notify;
+                self.call("set_notify", one("enabled", json!(enabled)));
             }
             ID_OPEN_PROJECT => self.pending = Pending::Open("project".to_owned()),
             ID_OPEN_LOG => self.pending = Pending::Open("log".to_owned()),

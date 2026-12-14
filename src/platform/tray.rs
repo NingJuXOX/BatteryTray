@@ -297,6 +297,8 @@ pub fn run() -> Result<()> {
         interfaces,
         interfaces_dirty: dirty,
         absent_rounds: HashMap::new(),
+        present: HashMap::new(),
+        notify_enabled: true,
         reading_cache: SharedReadingCache::default(),
         queued_manual: false,
         config_signature: Vec::new(),
@@ -523,6 +525,7 @@ impl TraySlot {
 struct WorkerResult {
     readings: Vec<Reading>,
     manual: bool,
+    presence: Vec<(String, bool)>,
 }
 
 struct TrayState {
@@ -547,6 +550,8 @@ struct TrayState {
     interfaces: Arc<Mutex<Vec<HidInterface>>>,
     interfaces_dirty: Arc<AtomicBool>,
     absent_rounds: HashMap<String, u8>,
+    present: HashMap<String, bool>,
+    notify_enabled: bool,
     reading_cache: SharedReadingCache,
     queued_manual: bool,
     config_signature: Vec<DeviceProfile>,
@@ -733,8 +738,20 @@ impl TrayState {
             };
             let mut reader =
                 BatteryReader::with_cache(WindowsHidBackend::new(), store, reading_cache);
-            let readings = match snapshot {
-                Some(found) => reader.read_profiles_with_interfaces(&wanted, &found),
+            let presence = match &snapshot {
+                Some(found) => wanted
+                    .iter()
+                    .map(|profile| {
+                        (
+                            profile.key.clone(),
+                            crate::battery::has_matching_interface(profile, found),
+                        )
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            let readings = match &snapshot {
+                Some(found) => reader.read_profiles_with_interfaces(&wanted, found),
                 None => wanted
                     .iter()
                     .map(|profile| {
@@ -746,7 +763,11 @@ impl TrayState {
                     .collect(),
             };
             if let Ok(mut queue) = queue.lock() {
-                queue.push_back(WorkerResult { readings, manual });
+                queue.push_back(WorkerResult {
+                    readings,
+                    manual,
+                    presence,
+                });
             }
         });
         if !started {
@@ -797,6 +818,9 @@ impl TrayState {
         }
         self.sync_configuration();
         self.refresh_all_visuals();
+        if self.notify_enabled {
+            self.note_presence(&result.presence);
+        }
         self.note_low_battery(&result.readings);
         self.publish_snapshot();
         if self.queued_manual && !self.busy.load(Ordering::Acquire) {
@@ -831,6 +855,12 @@ impl TrayState {
     }
 
     fn sync_configuration(&mut self) -> bool {
+        self.notify_enabled = self
+            .store
+            .load()
+            .get("notify")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(true);
         let profiles = load_profiles(&self.store);
         let visible = tray_profiles(&profiles);
         let visible = self.visible_with_receivers(visible);
@@ -959,6 +989,9 @@ impl TrayState {
     /// the configured threshold. A later reading at or above it arms the
     /// reminder again.
     fn note_low_battery(&mut self, readings: &[Reading]) {
+        if !self.notify_enabled {
+            return;
+        }
         let profiles = crate::profiles::load_profiles(&self.store);
         for reading in readings {
             if reading.key.is_empty() || reading.key == EMPTY_SLOT_KEY {
@@ -982,6 +1015,53 @@ impl TrayState {
                 LowBattery::Keep => {}
             }
         }
+    }
+
+    /// Raises Windows notifications for USB connect/disconnect transitions.
+    /// Disconnect fires only on the second consecutive absent round so a
+    /// single enumeration blip stays silent; the first observation after
+    /// startup is not an event.
+    fn note_presence(&mut self, presence: &[(String, bool)]) {
+        for (key, present) in presence {
+            let prev = self.present.insert(key.clone(), *present);
+            match prev {
+                None => {}
+                Some(true) if !present => {
+                    if self.absent_rounds.get(key) == Some(&ABSENT_ROUNDS_BEFORE_HIDE) {
+                        self.show_presence_alert(key, "已断开", "设备断开");
+                    }
+                }
+                Some(false) if *present => {
+                    self.absent_rounds.remove(key);
+                    self.show_presence_alert(key, "已接入", "设备接入");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn show_presence_alert(&self, key: &str, message: &str, title: &str) {
+        let name = self
+            .readings
+            .get(key)
+            .map(|item| item.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("设备")
+            .to_owned();
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.shown && slot.assigned_key.as_deref() == Some(key))
+            .or_else(|| self.slots.iter().find(|slot| slot.shown));
+        let Some(slot) = slot else {
+            return;
+        };
+        slot.tray.show(
+            &format!("{name} {message}"),
+            Some(title),
+            Some(nwg::TrayNotificationFlags::INFO_ICON),
+            None,
+        );
     }
 
     fn show_low_alert(&self, reading: &Reading, threshold: u8) -> bool {

@@ -11,6 +11,7 @@ impl Shell {
         y = self.paint_interval_row(paint, origin, left, y);
         y = self.paint_low_row(paint, origin, left, y);
         y = self.paint_autostart_row(paint, origin, left, y);
+        y = self.paint_notify_row(paint, origin, left, y);
         y = self.paint_about_row(paint, left, y);
         paint::clip_pop(paint.target);
         self.max_scroll = (y + self.scroll + 24.0 - origin.bottom()).max(0.0);
@@ -186,6 +187,31 @@ impl Shell {
             },
             self.visual(ID_AUTOSTART),
             Some(ID_AUTOSTART),
+        );
+        y + 72.0
+    }
+
+    pub(super) fn paint_notify_row(
+        &mut self,
+        paint: &mut widgets::Paint<'_>,
+        origin: Rect,
+        left: f32,
+        y: f32,
+    ) -> f32 {
+        self.settings_row(
+            paint,
+            left,
+            y,
+            origin.w - 160.0,
+            "通知",
+            "低电量、设备接入与断开时弹系统通知。",
+        );
+        widgets::switch(
+            paint,
+            Rect::new(origin.right() - 84.0, y + 10.0, 56.0, 30.0),
+            if self.notify { 1.0 } else { 0.0 },
+            self.visual(ID_NOTIFY),
+            Some(ID_NOTIFY),
         );
         y + 72.0
     }
