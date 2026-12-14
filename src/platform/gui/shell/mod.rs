@@ -10,9 +10,10 @@ use ningora::anim::{
     Indicator, TrackId, CH_FOCUS, CH_HOVER, CH_LIGHT, CH_PRESS, CH_REVEAL, FOCUS, HOVER, PRESS,
     REVEAL, THEME_ID,
 };
+use ningora::clipboard;
 use ningora::frame::{self, Scene};
 use ningora::geom::{mix, Rect};
-use ningora::interact::{Glyph, Hot, HotKind, Role, Visual};
+use ningora::interact::{Glyph, Hot, HotKind, Role, StatusKind, Visual};
 use ningora::paint::{self, Fonts};
 use ningora::theme::{level_color, Theme, ThemeMode, ACCENTS};
 use ningora::widgets;
@@ -382,7 +383,7 @@ impl Shell {
     fn note(&mut self, value: &Value) {
         if let Some(text) = value.get("text").and_then(Value::as_str) {
             if !text.is_empty() {
-                if copy_clipboard(text) {
+                if clipboard::copy(text) {
                     self.raise_toast("提示词已复制。");
                 } else {
                     self.raise_toast("提示词没能复制到剪贴板。");
@@ -880,7 +881,7 @@ impl Shell {
     fn move_caret(&mut self, vk: u16) -> bool {
         if self.focus_field == ID_PROTOCOL {
             let len = self.protocol.chars().count();
-            self.protocol_caret = step_caret(self.protocol_caret, len, vk);
+            self.protocol_caret = widgets::caret_step(self.protocol_caret, len, vk);
             self.reveal_protocol_caret();
             return true;
         }
@@ -891,7 +892,7 @@ impl Shell {
             return false;
         }
         let len = field_len(self, self.focus_field);
-        self.caret = step_caret(self.caret, len, vk);
+        self.caret = widgets::caret_step(self.caret, len, vk);
         true
     }
 }
@@ -1374,15 +1375,6 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
 }
 
-fn step_caret(index: usize, len: usize, vk: u16) -> usize {
-    match vk {
-        0x25 => index.saturating_sub(1),
-        0x27 => index.saturating_add(1).min(len),
-        0x24 => 0,
-        _ => len,
-    }
-}
-
 fn fitted_rect(dest: Rect, width: u32, height: u32) -> Rect {
     if width == 0 || height == 0 || dest.w < 1.0 || dest.h < 1.0 {
         return dest;
@@ -1542,101 +1534,6 @@ fn hex_color(color: [u8; 3]) -> String {
 fn ctrl_down() -> bool {
     // SAFETY: GetKeyState reads the calling thread's key state. VK_CONTROL is 0x11.
     unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0 }
-}
-
-/// Keeps the clipboard open for as long as it exists and closes it on every
-/// exit path, including the early returns below.
-struct ClipboardGuard;
-
-impl ClipboardGuard {
-    fn open() -> Option<Self> {
-        // SAFETY: OpenClipboard takes no pointers and only succeeds when the
-        // clipboard is free; success is what the guard owns and closes again.
-        unsafe { windows::Win32::System::DataExchange::OpenClipboard(None) }
-            .ok()
-            .map(|()| Self)
-    }
-}
-
-impl Drop for ClipboardGuard {
-    fn drop(&mut self) {
-        // SAFETY: the guard exists only after a successful OpenClipboard on
-        // this thread, and it is dropped exactly once.
-        let _closed = unsafe { windows::Win32::System::DataExchange::CloseClipboard() };
-    }
-}
-
-fn copy_clipboard(text: &str) -> bool {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    let Some(_clipboard) = ClipboardGuard::open() else {
-        return false;
-    };
-    let mut units: Vec<u16> = text.encode_utf16().collect();
-    units.push(0);
-    // SAFETY: emptying the clipboard of the thread that just opened it needs
-    // no further preconditions.
-    let _cleared = unsafe { EmptyClipboard() };
-    // SAFETY: the requested size is the byte length of the buffer written below.
-    let Ok(global) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) }) else {
-        return false;
-    };
-    if global.0.is_null() {
-        return false;
-    }
-    // SAFETY: the handle was just allocated above and is not locked yet.
-    let ptr = unsafe { GlobalLock(global) };
-    if ptr.is_null() {
-        return false;
-    }
-    // SAFETY: the lock above returned a writable buffer of at least
-    // `units.len() * 2` bytes, and `units` is alive until the copy finishes.
-    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), ptr.cast(), units.len()) };
-    // SAFETY: the pointer was obtained from GlobalLock on this thread.
-    let _unlocked = unsafe { GlobalUnlock(global) };
-    // SAFETY: ownership of the global memory moves to the clipboard, which
-    // frees it; the buffer holds a null-terminated UTF-16 string.
-    unsafe { SetClipboardData(13, HANDLE(global.0)) }.is_ok()
-}
-
-fn clipboard_text() -> Option<String> {
-    use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::GetClipboardData;
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    let _clipboard = ClipboardGuard::open()?;
-    // SAFETY: the clipboard is open on this thread; a missing entry is reported
-    // as an error instead of a dangling handle.
-    let handle = unsafe { GetClipboardData(13) }.ok()?;
-    let global = HGLOBAL(handle.0);
-    // SAFETY: the handle belongs to the clipboard and stays valid while it is
-    // open, which the guard guarantees for this scope.
-    let ptr = unsafe { GlobalLock(global) };
-    if ptr.is_null() {
-        return None;
-    }
-    let mut units = Vec::new();
-    let mut cursor = ptr as *const u16;
-    // SAFETY: CF_UNICODETEXT is a null-terminated UTF-16 buffer owned by the
-    // clipboard; the loop stops at the terminator and the length cap.
-    unsafe {
-        while *cursor != 0 {
-            units.push(*cursor);
-            cursor = cursor.add(1);
-            if units.len() > 200_000 {
-                break;
-            }
-        }
-    }
-    // SAFETY: the pointer came from GlobalLock above; the clipboard still owns
-    // the underlying memory.
-    let _unlocked = unsafe { GlobalUnlock(global) };
-    let text = String::from_utf16_lossy(&units);
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
 }
 
 fn load_theme(path: &std::path::Path) -> (ThemeMode, [u8; 3]) {

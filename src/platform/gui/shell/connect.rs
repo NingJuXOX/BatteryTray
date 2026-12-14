@@ -398,27 +398,12 @@ impl Shell {
     }
 
     pub(super) fn insert_protocol(&mut self, ch: char) {
-        let index = self.protocol_caret.min(self.protocol.chars().count());
-        let byte: usize = self.protocol.chars().take(index).map(char::len_utf8).sum();
-        self.protocol.insert(byte, ch);
-        self.protocol_caret = index + 1;
+        self.protocol_caret = widgets::caret_insert(&mut self.protocol, self.protocol_caret, ch);
         self.reveal_protocol_caret();
     }
 
     pub(super) fn backspace_protocol(&mut self) {
-        if self.protocol_caret == 0 {
-            return;
-        }
-        let index = self.protocol_caret.min(self.protocol.chars().count());
-        let end: usize = self.protocol.chars().take(index).map(char::len_utf8).sum();
-        let start: usize = self
-            .protocol
-            .chars()
-            .take(index - 1)
-            .map(char::len_utf8)
-            .sum();
-        self.protocol.replace_range(start..end, "");
-        self.protocol_caret = index - 1;
+        self.protocol_caret = widgets::caret_backspace(&mut self.protocol, self.protocol_caret);
         self.reveal_protocol_caret();
     }
 
@@ -434,7 +419,7 @@ impl Shell {
     }
 
     pub(super) fn paste_protocol(&mut self) {
-        let Some(text) = clipboard_text() else {
+        let Some(text) = clipboard::text() else {
             return;
         };
         for ch in text.chars() {

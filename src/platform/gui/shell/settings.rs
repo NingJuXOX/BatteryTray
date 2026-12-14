@@ -228,10 +228,7 @@ impl Shell {
         title: &str,
         body: &str,
     ) {
-        widgets::body_text(paint, Rect::new(x, y, w, 24.0), title);
-        if !body.is_empty() {
-            widgets::muted(paint, Rect::new(x, y + 26.0, w, 22.0), body);
-        }
+        widgets::setting_row(paint, Rect::new(x, y, w, 48.0), title, body);
     }
 
     pub(super) fn edit_field(&mut self, ch: char) {
@@ -255,10 +252,7 @@ impl Shell {
         if self.focus_field == ID_ACCENT_HEX && text.chars().count() >= 6 {
             return;
         }
-        let index = self.caret.min(text.chars().count());
-        let byte = text.chars().take(index).map(char::len_utf8).sum();
-        text.insert(byte, ch);
-        self.caret = index + 1;
+        self.caret = widgets::caret_insert(text, self.caret, ch);
         if self.focus_field == ID_ACCENT_HEX {
             self.apply_accent_hex();
         }
@@ -293,14 +287,7 @@ impl Shell {
             ID_ACCENT_HEX => &mut self.accent_text,
             _ => return,
         };
-        if self.caret == 0 {
-            return;
-        }
-        let index = self.caret.min(text.chars().count());
-        let end: usize = text.chars().take(index).map(char::len_utf8).sum();
-        let start: usize = text.chars().take(index - 1).map(char::len_utf8).sum();
-        text.replace_range(start..end, "");
-        self.caret = index - 1;
+        self.caret = widgets::caret_backspace(text, self.caret);
         if self.focus_field == ID_ACCENT_HEX {
             self.apply_accent_hex();
         }

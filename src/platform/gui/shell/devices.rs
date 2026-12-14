@@ -13,7 +13,7 @@ impl Shell {
         let gap = 16.0;
         let cols: usize = if origin.w >= 2.0 * 300.0 + gap { 2 } else { 1 };
         let card_w = ((origin.w - gap * (cols as f32 - 1.0)) / cols as f32).max(240.0);
-        let card_h = 200.0;
+        let card_h = 96.0;
         if self.cards.is_empty() {
             paint::text(
                 paint.target,
@@ -108,29 +108,32 @@ impl Shell {
         let percent = self.cards[index].percent;
         let charging = self.cards[index].charging;
         let id = ID_CARD + index as u32 * 10;
+        if art.is_empty() {
+            let selected = self.session.focus() == Some(self.cards[index].key.as_str());
+            let status = if charging {
+                StatusKind::Charging
+            } else if percent.is_some() {
+                StatusKind::Online
+            } else {
+                StatusKind::Missing
+            };
+            let sample = widgets::DeviceSample {
+                name: &name,
+                kind: glyph_of(&icon),
+                percent,
+                charging,
+                status,
+                selected,
+            };
+            widgets::device_card(paint, rect, &sample, self.visual(id), Some(id));
+            return;
+        }
         let glow = self.visual(id).hover;
         paint::fill(paint.target, rect, 16.0, paint.palette.card, 1.0);
         paint::clip_push(paint.target, rect);
-        if art.is_empty() {
-            let side = 88.0;
-            let well = Rect::new(
-                rect.x + (rect.w - side) * 0.5,
-                rect.y + (rect.h - side) * 0.5,
-                side,
-                side,
-            );
-            widgets::device_icon(paint, well, glyph_of(&icon), true);
-        } else {
-            let fitted = Rect::new(
-                rect.x + 28.0,
-                rect.y + 28.0,
-                (rect.w - 56.0).max(32.0),
-                (rect.h - 56.0).max(32.0),
-            );
-            let px =
-                ((fitted.w.max(fitted.h) * self.dpi as f32 / 96.0).round() as u32).clamp(96, 640);
-            draw_fit(paint.target, &art, fitted, px);
-        }
+        let fitted = Rect::new(rect.x + 12.0, rect.y + 12.0, 72.0, rect.h - 24.0);
+        let px = ((72.0 * self.dpi as f32 / 96.0).round() as u32).clamp(96, 640);
+        draw_fit(paint.target, &art, fitted, px);
         paint::clip_pop(paint.target);
         paint::stroke(
             paint.target,
@@ -140,14 +143,16 @@ impl Shell {
             1.0,
             1.0,
         );
-        let name_w = (rect.w - 24.0).min(168.0);
-        let chip = Rect::new(rect.x + 10.0, rect.y + 10.0, name_w, 28.0);
-        paint::fill(paint.target, chip, 8.0, paint.palette.card, 0.9);
         paint::text(
             paint.target,
-            &paint.fonts.body,
+            &paint.fonts.section,
             &name,
-            chip,
+            Rect::new(
+                rect.x + 96.0,
+                rect.y + 12.0,
+                (rect.w - 108.0).max(40.0),
+                22.0,
+            ),
             paint.palette.text,
             1.0,
         );
@@ -155,13 +160,11 @@ impl Shell {
             .map(|value| format!("{value}%"))
             .unwrap_or_else(|| "—".to_owned());
         let ink = level_color(&paint.palette, percent, charging);
-        let badge = Rect::new(rect.right() - 108.0, rect.bottom() - 62.0, 96.0, 40.0);
-        paint::fill(paint.target, badge, 8.0, paint.palette.card, 0.9);
         paint::text(
             paint.target,
             &paint.fonts.percent,
             &percent_text,
-            badge,
+            Rect::new(rect.x + 96.0, rect.y + 36.0, 96.0, 24.0),
             if percent.is_some() {
                 ink
             } else {
@@ -169,7 +172,12 @@ impl Shell {
             },
             1.0,
         );
-        let track = Rect::new(rect.right() - 92.0, rect.bottom() - 18.0, 72.0, 4.0);
+        let track = Rect::new(
+            rect.x + 96.0,
+            rect.bottom() - 16.0,
+            (rect.w - 108.0).max(40.0),
+            4.0,
+        );
         paint::fill(paint.target, track, 2.0, paint.palette.line, 1.0);
         if let Some(value) = percent {
             let width = track.w * f32::from(value) / 100.0;
