@@ -610,7 +610,7 @@ impl TrayState {
                 nwg::Event::OnMousePress(nwg::MousePressEvent::MousePressLeftUp),
                 Some(Action::Tray(index)),
             ) => {
-                self.request_refresh(true);
+                launch("--panel");
                 let _ = index;
             }
             (nwg::Event::OnContextMenu, Some(Action::Tray(index))) => {
