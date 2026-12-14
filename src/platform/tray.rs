@@ -297,7 +297,7 @@ pub fn run() -> Result<()> {
         interfaces,
         interfaces_dirty: dirty,
         absent_rounds: HashMap::new(),
-        present: HashMap::new(),
+        episodes: crate::refresh::PresenceEpisodes::default(),
         notify_enabled: true,
         reading_cache: SharedReadingCache::default(),
         queued_manual: false,
@@ -550,7 +550,7 @@ struct TrayState {
     interfaces: Arc<Mutex<Vec<HidInterface>>>,
     interfaces_dirty: Arc<AtomicBool>,
     absent_rounds: HashMap<String, u8>,
-    present: HashMap<String, bool>,
+    episodes: crate::refresh::PresenceEpisodes,
     notify_enabled: bool,
     reading_cache: SharedReadingCache,
     queued_manual: bool,
@@ -818,9 +818,7 @@ impl TrayState {
         }
         self.sync_configuration();
         self.refresh_all_visuals();
-        if self.notify_enabled {
-            self.note_presence(&result.presence);
-        }
+        self.note_transitions(&result.readings, &result.presence);
         self.note_low_battery(&result.readings);
         self.publish_snapshot();
         if self.queued_manual && !self.busy.load(Ordering::Acquire) {
@@ -863,7 +861,17 @@ impl TrayState {
             .unwrap_or(true);
         let profiles = load_profiles(&self.store);
         let visible = tray_profiles(&profiles);
-        let visible = self.visible_with_receivers(visible);
+        let mut visible = self.visible_with_receivers(visible);
+        // The icon episode starts only once a device has yielded a readable
+        // battery level; enumeration failure leaves everything untouched.
+        if !self
+            .interfaces
+            .lock()
+            .map(|items| items.is_empty())
+            .unwrap_or(true)
+        {
+            visible.retain(|profile| self.episodes.connected.contains(&profile.key));
+        }
         // Comparing the structures avoids serializing every profile just to
         // detect a change on the 3-second configuration timer.
         let changed = visible != self.config_signature;
@@ -1017,37 +1025,65 @@ impl TrayState {
         }
     }
 
-    /// Raises Windows notifications for USB connect/disconnect transitions.
-    /// Disconnect fires only on the second consecutive absent round so a
-    /// single enumeration blip stays silent; the first observation after
-    /// startup is not an event.
-    fn note_presence(&mut self, presence: &[(String, bool)]) {
-        for (key, present) in presence {
-            let prev = self.present.insert(key.clone(), *present);
-            match prev {
-                None => {}
-                Some(true) if !present => {
-                    if self.absent_rounds.get(key) == Some(&ABSENT_ROUNDS_BEFORE_HIDE) {
-                        self.show_presence_alert(key, "已断开", "设备断开");
-                    }
+    /// Updates the connect episode bookkeeping and raises the notifications.
+    /// The icon episode starts the first time a device yields a readable
+    /// battery level; the connect notice fires only on a later
+    /// unreadable→readable transition, so startup stays silent. The icon and
+    /// the disconnect notice end only when the USB enumeration misses the
+    /// device for two consecutive rounds — read failures and sleep keep the
+    /// icon.
+    fn note_transitions(&mut self, readings: &[Reading], presence: &[(String, bool)]) {
+        let absent_hit: Vec<String> = presence
+            .iter()
+            .filter(|(key, present)| {
+                !present && self.absent_rounds.get(key.as_str()) == Some(&ABSENT_ROUNDS_BEFORE_HIDE)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for (key, event) in self.episodes.step(readings, &absent_hit) {
+            if !self.notify_enabled {
+                continue;
+            }
+            let name = self
+                .readings
+                .get(&key)
+                .map(|item| item.name.trim())
+                .filter(|name| !name.is_empty())
+                .map(|name| name.to_owned())
+                .unwrap_or_else(|| "设备".to_owned());
+            match event {
+                crate::refresh::EpisodeEvent::Connected => {
+                    let percent = self
+                        .readings
+                        .get(&key)
+                        .and_then(|item| item.percent)
+                        .unwrap_or(0);
+                    self.show_slot_message(
+                        &key,
+                        &format!("{name} 已接入，电量 {percent}%"),
+                        "设备接入",
+                        nwg::TrayNotificationFlags::INFO_ICON,
+                    );
                 }
-                Some(false) if *present => {
-                    self.absent_rounds.remove(key);
-                    self.show_presence_alert(key, "已接入", "设备接入");
+                crate::refresh::EpisodeEvent::Disconnected => {
+                    self.show_slot_message(
+                        &key,
+                        "已断开",
+                        "设备断开",
+                        nwg::TrayNotificationFlags::INFO_ICON,
+                    );
                 }
-                _ => {}
             }
         }
     }
 
-    fn show_presence_alert(&self, key: &str, message: &str, title: &str) {
-        let name = self
-            .readings
-            .get(key)
-            .map(|item| item.name.trim())
-            .filter(|name| !name.is_empty())
-            .unwrap_or("设备")
-            .to_owned();
+    fn show_slot_message(
+        &self,
+        key: &str,
+        message: &str,
+        title: &str,
+        flags: nwg::TrayNotificationFlags,
+    ) {
         let slot = self
             .slots
             .iter()
@@ -1056,12 +1092,7 @@ impl TrayState {
         let Some(slot) = slot else {
             return;
         };
-        slot.tray.show(
-            &format!("{name} {message}"),
-            Some(title),
-            Some(nwg::TrayNotificationFlags::INFO_ICON),
-            None,
-        );
+        slot.tray.show(message, Some(title), Some(flags), None);
     }
 
     fn show_low_alert(&self, reading: &Reading, threshold: u8) -> bool {

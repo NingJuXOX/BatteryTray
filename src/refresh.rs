@@ -1,6 +1,7 @@
 use crate::policy::FailurePolicy;
 use crate::protocol::{Reading, ReadingStatus};
 use chrono::Local;
+use std::collections::{HashMap, HashSet};
 
 /// Formats a tray tooltip with acquisition time and optional cache note.
 pub fn format_tooltip(reading: &Reading) -> String {
@@ -102,6 +103,57 @@ pub fn low_battery_action(already: bool, percent: Option<u8>, threshold: u8) -> 
     }
 }
 
+/// One episode transition worth notifying about.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum EpisodeEvent {
+    Connected,
+    Disconnected,
+}
+
+/// Per-device connect/disconnect bookkeeping across refresh rounds.
+///
+/// The icon episode starts the first time a device yields a readable battery
+/// level; the connect event only fires on a later unreadable→readable
+/// transition, so startup stays silent. Read loss and sleep keep the episode;
+/// only a USB enumeration miss at the debounce threshold (passed in as
+/// `absent_hit`) ends it.
+#[derive(Default)]
+pub struct PresenceEpisodes {
+    readable: HashMap<String, bool>,
+    pub connected: HashSet<String>,
+}
+
+impl PresenceEpisodes {
+    pub fn step(
+        &mut self,
+        readings: &[Reading],
+        absent_hit: &[String],
+    ) -> Vec<(String, EpisodeEvent)> {
+        let mut events = Vec::new();
+        for reading in readings {
+            let readable = reading.percent.is_some()
+                && matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging);
+            let prev = self.readable.insert(reading.key.clone(), readable);
+            if !readable {
+                continue;
+            }
+            let first = !self.connected.contains(&reading.key);
+            if first {
+                self.connected.insert(reading.key.clone());
+            }
+            if prev == Some(false) {
+                events.push((reading.key.clone(), EpisodeEvent::Connected));
+            }
+        }
+        for key in absent_hit {
+            if self.connected.remove(key) {
+                events.push((key.clone(), EpisodeEvent::Disconnected));
+            }
+        }
+        events
+    }
+}
+
 /// Creates a fallback reading for a missing device response.
 pub fn missing_reading(key: &str, name: &str) -> Reading {
     Reading {
@@ -144,5 +196,47 @@ mod tests {
         assert_eq!(low_battery_action(true, None, 20), LowBattery::Keep);
         assert_eq!(low_battery_action(true, Some(20), 20), LowBattery::Clear);
         assert_eq!(low_battery_action(false, Some(8), 0), LowBattery::Clear);
+    }
+
+    fn stub_reading(key: &str, percent: Option<u8>, status: ReadingStatus) -> Reading {
+        Reading {
+            key: key.to_owned(),
+            name: key.to_owned(),
+            percent,
+            status,
+            message: String::new(),
+            source: String::new(),
+            updated: Local::now(),
+            detail: Default::default(),
+        }
+    }
+
+    #[test]
+    fn episodes_simulate_usb_plug_and_unplug() {
+        let mut episodes = PresenceEpisodes::default();
+        // Startup observation: icon episode starts, no notice.
+        assert!(episodes
+            .step(&[stub_reading("mouse", Some(80), ReadingStatus::Ok)], &[])
+            .is_empty());
+        assert!(episodes.connected.contains("mouse"));
+        // Sleep/read loss: episode stays, no notice.
+        assert!(episodes
+            .step(&[stub_reading("mouse", None, ReadingStatus::Sleeping)], &[])
+            .is_empty());
+        assert!(episodes.connected.contains("mouse"));
+        // USB enumeration miss at the debounce threshold: disconnect notice.
+        let events = episodes.step(
+            &[stub_reading("mouse", None, ReadingStatus::NotFound)],
+            &["mouse".to_owned()],
+        );
+        assert_eq!(
+            events,
+            vec![("mouse".to_owned(), EpisodeEvent::Disconnected)]
+        );
+        assert!(!episodes.connected.contains("mouse"));
+        // Re-plug with a readable battery: connect notice.
+        let events = episodes.step(&[stub_reading("mouse", Some(42), ReadingStatus::Ok)], &[]);
+        assert_eq!(events, vec![("mouse".to_owned(), EpisodeEvent::Connected)]);
+        assert!(episodes.connected.contains("mouse"));
     }
 }
