@@ -158,36 +158,12 @@ impl Shell {
             paint.palette.text,
             1.0,
         );
-        let ink = level_color(&paint.palette, percent, charging);
-        let percent_text = percent
-            .map(|value| format!("{value}%"))
-            .unwrap_or_else(|| "—".to_owned());
-        paint::text(
-            paint.target,
-            &paint.fonts.percent,
-            &percent_text,
-            Rect::new(tx, rect.y + pad + 28.0, text_w + 12.0, 26.0),
-            if percent.is_some() {
-                ink
-            } else {
-                paint.palette.muted
-            },
-            1.0,
+        widgets::battery_indicator(
+            paint,
+            Rect::new(tx, rect.y + pad + 30.0, text_w + 12.0, 24.0),
+            percent,
+            charging,
         );
-        let track = Rect::new(tx, rect.y + pad + 60.0, text_w, 3.0);
-        paint::fill(paint.target, track, 1.5, paint.palette.line, 1.0);
-        if let Some(value) = percent {
-            let width = track.w * f32::from(value) / 100.0;
-            if width > 0.0 {
-                paint::fill(
-                    paint.target,
-                    Rect::new(track.x, track.y, width, track.h),
-                    1.5,
-                    ink,
-                    1.0,
-                );
-            }
-        }
         paint.hits.push(Hot {
             id,
             rect,

@@ -15,7 +15,7 @@ use ningora::frame::{self, Scene};
 use ningora::geom::{mix, Rect};
 use ningora::interact::{Glyph, Hot, HotKind, Role, Visual};
 use ningora::paint::{self, Fonts};
-use ningora::theme::{level_color, Theme, ThemeMode, ACCENTS};
+use ningora::theme::{Theme, ThemeMode, ACCENTS};
 use ningora::widgets;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
