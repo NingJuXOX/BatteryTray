@@ -224,8 +224,18 @@ impl Shell {
         y: f32,
     ) -> f32 {
         let title = format!("关于 {}", self.version);
-        self.settings_row(paint, left, y, 620.0, &title, &self.update_hint);
-        let y = y + 36.0;
+        self.settings_row(paint, left, y, 620.0, &title, "");
+        if !self.update_hint.is_empty() {
+            paint::text(
+                paint.target,
+                &paint.fonts.caption,
+                &self.update_hint,
+                Rect::new(left + 120.0, y + 2.0, 460.0, 22.0),
+                paint.palette.muted,
+                1.0,
+            );
+        }
+        let y = y + 26.0;
         widgets::button(
             paint,
             Rect::new(left, y, 140.0, 36.0),
@@ -260,7 +270,7 @@ impl Shell {
                 Some(ID_OPEN_RELEASE),
             );
         }
-        y + 52.0
+        y + 70.0
     }
 
     pub(super) fn settings_row(

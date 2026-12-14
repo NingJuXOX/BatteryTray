@@ -44,6 +44,7 @@ enum JobKind {
     Test {
         profile: Box<DeviceProfile>,
     },
+    Update,
 }
 
 struct Host {
@@ -59,8 +60,6 @@ struct Host {
     autostart: Option<(AutostartState, Instant)>,
     /// Bumped by every mutation that can change the reported state.
     revision: u64,
-    update_hint: String,
-    update_new: bool,
     /// Last payload handed to the window, plus the inputs it was built from.
     state_cache: Option<StateCache>,
 }
@@ -109,8 +108,6 @@ impl Session {
                 hwnd: 0,
                 autostart: None,
                 revision: 0,
-                update_hint: String::new(),
-                update_new: false,
                 state_cache: None,
             },
         }
@@ -333,8 +330,6 @@ fn build_state(host: &mut Host, nav: Option<Value>) -> Value {
         "autostart": autostart,
         "notify": config.get("notify").and_then(Value::as_bool).unwrap_or(true),
         "notify_devices": config.get("notify_devices").cloned().unwrap_or(Value::Null),
-        "update_hint": host.update_hint.clone(),
-        "update_new": host.update_new,
         "icons": ICON_KINDS,
         "max_profiles": MAX_PROFILES,
         "sequence": snapshot.as_ref().map(|item| item.sequence).unwrap_or(0),
@@ -517,21 +512,28 @@ fn set_device_notify(host: &mut Host, args: &Map<String, Value>) -> Value {
 /// Asks GitHub for the newest BatteryTray release and compares it with the
 /// running version. curl.exe ships with Windows, so no new dependency is
 /// pulled in for one request per button press.
-fn check_update(host: &mut Host) -> Value {
+fn check_update(host: &Host) -> Value {
+    spawn_job(host, JobKind::Update)
+}
+
+fn update_result() -> Value {
     let current = env!("CARGO_PKG_VERSION");
     let Some(tag) = fetch_latest_tag() else {
-        host.update_hint = "检查更新失败：没读到 release 信息（检查网络）。".to_owned();
-        host.update_new = false;
-        return ok_state(host, "检查更新失败。");
+        return fail("检查更新失败：没读到 release 信息（检查网络）。");
     };
     if version_tuple(tag.trim_start_matches('v')) > version_tuple(current) {
-        host.update_hint = format!("发现新版本 {tag}，当前 {current}。");
-        host.update_new = true;
-        return ok_state(host, "发现新版本。");
+        json!({
+            "ok": true,
+            "hint": format!("发现新版本 {tag}，当前 {current}。"),
+            "new": true,
+        })
+    } else {
+        json!({
+            "ok": true,
+            "hint": format!("已是最新版本 {current}。"),
+            "new": false,
+        })
     }
-    host.update_hint = format!("已是最新版本 {current}。");
-    host.update_new = false;
-    ok_state(host, "已是最新。")
 }
 
 fn version_tuple(text: &str) -> (u64, u64, u64) {
@@ -555,11 +557,27 @@ fn fetch_latest_tag() -> Option<String> {
     if tag.is_some() {
         return tag;
     }
-    let feed = curl_output("https://github.com/NingJuXOX/BatteryTray/tags.atom")?;
+    for base in [
+        "https://github.com",
+        "https://kkgithub.com",
+        "https://githubfast.com",
+    ] {
+        let Some(feed) = curl_output(&format!("{base}/NingJuXOX/BatteryTray/tags.atom")) else {
+            continue;
+        };
+        if let Some(title) = feed_tag(&feed) {
+            return Some(title);
+        }
+    }
+    None
+}
+
+/// Reads the first entry title from a tags feed; titles read like
+/// "BatteryTray v0.7.0", so the tag is the last word.
+fn feed_tag(feed: &str) -> Option<String> {
     let start = feed.find("<entry>")? + "<entry>".len();
     let title_start = feed[start..].find("<title>")? + "<title>".len();
     let title_end = feed[title_start..].find("</title>")?;
-    // Feed titles read like "BatteryTray v0.7.0"; the tag is the last word.
     let title = feed[title_start..title_start + title_end]
         .trim()
         .rsplit_once(' ')
@@ -574,8 +592,11 @@ fn fetch_latest_tag() -> Option<String> {
 }
 
 fn curl_output(url: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
     let output = std::process::Command::new("curl.exe")
         .args(["-s", "--max-time", "8", url])
+        .creation_flags(NO_WINDOW)
         .output()
         .ok()?;
     if !output.status.success() {
@@ -708,6 +729,16 @@ fn save_device(host: &mut Host, args: &Map<String, Value>) -> Value {
     }
     match save_profiles(&host.store, &profiles) {
         Ok(_) => {
+            let notify = arg_bool(args, "notify").unwrap_or(true);
+            let mut config = host.store.load();
+            let mut map = config
+                .get("notify_devices")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            map.insert(profile.key.clone(), Value::from(notify));
+            config.insert("notify_devices".to_owned(), Value::from(map));
+            drop(host.store.save(config));
             host.focus = Some(profile.key.clone());
             host.page = "connect".to_owned();
             ok_state(host, "已保存。托盘下一次刷新会用到。")
@@ -1005,6 +1036,7 @@ fn run_job(kind: JobKind) -> Value {
             passive_ms,
         } => crate::device_api::scan(vid, pid, mi, passive_ms),
         JobKind::Test { profile } => run_test(*profile),
+        JobKind::Update => update_result(),
     }
 }
 

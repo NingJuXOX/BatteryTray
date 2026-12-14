@@ -335,6 +335,19 @@ impl Shell {
             self.visual(ID_FORM_TRAY),
             Some(ID_FORM_TRAY),
         );
+        let notify_role = if self.notify_form {
+            Role::Primary
+        } else {
+            Role::Subtle
+        };
+        widgets::button(
+            paint,
+            Rect::new(x + 160.0, y, 72.0, 34.0),
+            "通知",
+            notify_role,
+            self.visual(ID_FORM_NOTIFY),
+            Some(ID_FORM_NOTIFY),
+        );
         y + 46.0
     }
 

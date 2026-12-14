@@ -65,6 +65,7 @@ const ID_PICK_TRAY: u32 = 336;
 const ID_NAME: u32 = 350;
 const ID_FORM_ENABLED: u32 = 360;
 const ID_FORM_TRAY: u32 = 361;
+const ID_FORM_NOTIFY: u32 = 362;
 const ID_CANDIDATE: u32 = 320;
 const ID_ICON: u32 = 340;
 const ID_ICON_TRAY: u32 = 380;
@@ -135,6 +136,7 @@ pub(crate) struct Shell {
     autostart: String,
     notify: bool,
     notify_devices: std::collections::HashMap<String, bool>,
+    notify_form: bool,
     update_hint: String,
     update_new: bool,
     interval_text: String,
@@ -218,6 +220,7 @@ impl Shell {
             autostart: String::new(),
             notify: true,
             notify_devices: std::collections::HashMap::new(),
+            notify_form: true,
             update_hint: String::new(),
             update_new: false,
             interval_text: "60".to_owned(),
@@ -306,11 +309,11 @@ impl Shell {
                     .collect()
             })
             .unwrap_or_default();
-        self.update_hint = text_of(&state, "update_hint");
-        self.update_new = state
-            .get("update_new")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        self.notify_form = self
+            .session
+            .focus()
+            .map(|key| self.notify_devices.get(key).copied().unwrap_or(true))
+            .unwrap_or(true);
         self.sequence = state.get("sequence").and_then(Value::as_u64).unwrap_or(0);
         self.published_ms = state
             .get("published_ms")
@@ -483,6 +486,10 @@ impl Shell {
                 if let Some(devices) = result.get("devices").and_then(Value::as_array) {
                     self.candidates = devices.iter().map(candidate_from).collect();
                 }
+                if let Some(hint) = result.get("hint").and_then(Value::as_str) {
+                    self.update_hint = hint.to_owned();
+                    self.update_new = result.get("new").and_then(Value::as_bool).unwrap_or(false);
+                }
                 self.note(result);
             }
         } else if value.get("ok").and_then(Value::as_bool) == Some(false) {
@@ -501,6 +508,7 @@ impl Shell {
         map.insert("tray_icon".to_owned(), json!(self.tray_icon));
         map.insert("tray_icon_path".to_owned(), json!(self.tray_icon_path));
         map.insert("enabled".to_owned(), json!(self.enabled));
+        map.insert("notify".to_owned(), json!(self.notify_form));
         map.insert("show_in_tray".to_owned(), json!(self.tray));
         map.insert(
             "low_percent".to_owned(),
@@ -563,6 +571,7 @@ impl Shell {
                         | ID_NAME
                         | ID_FORM_ENABLED
                         | ID_FORM_TRAY
+                        | ID_FORM_NOTIFY
                         | ID_PROTOCOL
                         | ID_STEPPER
                 ) || (ID_CANDIDATE..ID_CANDIDATE + 24).contains(&id)
@@ -669,6 +678,7 @@ impl Shell {
             ID_PICK_TRAY => self.pending = Pending::PickIcon { tray: true },
             ID_FORM_ENABLED => self.enabled = !self.enabled,
             ID_FORM_TRAY => self.tray = !self.tray,
+            ID_FORM_NOTIFY => self.notify_form = !self.notify_form,
             ID_NAME | ID_INTERVAL | ID_LOW => {
                 self.focus_field = id;
                 self.keyboard_focus = false;
@@ -733,16 +743,6 @@ impl Shell {
                 2 => self.call(
                     "patch",
                     args(&[("key", json!(key)), ("show_in_tray", json!(!tray))]),
-                ),
-                3 => self.call(
-                    "set_device_notify",
-                    args(&[
-                        ("key", json!(key)),
-                        (
-                            "enabled",
-                            json!(!self.notify_devices.get(&key).copied().unwrap_or(true)),
-                        ),
-                    ]),
                 ),
                 _ => {
                     self.session.set_focus(Some(key));
