@@ -12,7 +12,7 @@ impl Shell {
     pub(super) fn paint_devices(&mut self, paint: &mut widgets::Paint<'_>, origin: Rect) {
         let gap = 16.0;
         let pad = 12.0;
-        let card_h = 132.0;
+        let card_h = 160.0;
         if self.cards.is_empty() {
             paint::text(
                 paint.target,
@@ -58,9 +58,9 @@ impl Shell {
         self.clear_areas();
     }
 
-    /// Card width follows the icon aspect ratio so the artwork fills the card.
+    /// Card width follows the icon aspect ratio so the artwork fills the left box.
     fn card_width(&self, paint: &widgets::Paint<'_>, art: &str, card_h: f32, pad: f32) -> f32 {
-        let box_h = card_h - pad - 32.0;
+        let box_h = card_h - 2.0 * pad;
         let aspect = if art.is_empty() {
             1.0
         } else {
@@ -71,7 +71,7 @@ impl Shell {
                 _ => 1.0,
             }
         };
-        (box_h * aspect + 2.0 * pad).clamp(220.0, 340.0)
+        (box_h * aspect + 132.0 + 2.0 * pad).clamp(260.0, 420.0)
     }
 
     pub(super) fn paint_device_choice(
@@ -124,20 +124,21 @@ impl Shell {
         let charging = self.cards[index].charging;
         let id = ID_CARD + index as u32 * 10;
         let glow = self.visual(id).hover;
+        let pad = 12.0;
+        let text_w = 108.0;
         paint::fill(paint.target, rect, 16.0, paint.palette.card, 1.0);
         paint::clip_push(paint.target, rect);
-        let pad = 12.0;
-        let art_box = Rect::new(
+        let icon_box = Rect::new(
             rect.x + pad,
             rect.y + pad,
-            rect.w - 2.0 * pad,
-            rect.h - pad - 32.0,
+            rect.w - 2.0 * pad - 12.0 - text_w,
+            rect.h - 2.0 * pad,
         );
         if art.is_empty() {
-            widgets::device_icon(paint, art_box, glyph_of(&icon), true);
+            widgets::device_icon(paint, icon_box, glyph_of(&icon), true);
         } else {
-            let px = ((art_box.h * self.dpi as f32 / 96.0).round() as u32).clamp(96, 640);
-            draw_fit(paint.target, &art, art_box, px);
+            let px = ((icon_box.h * self.dpi as f32 / 96.0).round() as u32).clamp(96, 640);
+            draw_fit(paint.target, &art, icon_box, px);
         }
         paint::clip_pop(paint.target);
         paint::stroke(
@@ -148,20 +149,16 @@ impl Shell {
             1.0,
             1.0,
         );
-        let ink = level_color(&paint.palette, percent, charging);
+        let tx = icon_box.right() + 12.0;
         paint::text(
             paint.target,
             &paint.fonts.section,
             &name,
-            Rect::new(
-                rect.x + pad,
-                rect.y + rect.h - 30.0,
-                (rect.w * 0.6).max(40.0),
-                20.0,
-            ),
+            Rect::new(tx, rect.y + pad, text_w + 12.0, 22.0),
             paint.palette.text,
             1.0,
         );
+        let ink = level_color(&paint.palette, percent, charging);
         let percent_text = percent
             .map(|value| format!("{value}%"))
             .unwrap_or_else(|| "—".to_owned());
@@ -169,12 +166,7 @@ impl Shell {
             paint.target,
             &paint.fonts.percent,
             &percent_text,
-            Rect::new(
-                rect.x + rect.w - pad - 76.0,
-                rect.y + rect.h - 30.0,
-                76.0,
-                20.0,
-            ),
+            Rect::new(tx, rect.y + pad + 28.0, text_w + 12.0, 26.0),
             if percent.is_some() {
                 ink
             } else {
@@ -182,7 +174,7 @@ impl Shell {
             },
             1.0,
         );
-        let track = Rect::new(rect.x + pad, rect.bottom() - 6.0, rect.w - 2.0 * pad, 3.0);
+        let track = Rect::new(tx, rect.y + pad + 60.0, text_w, 3.0);
         paint::fill(paint.target, track, 1.5, paint.palette.line, 1.0);
         if let Some(value) = percent {
             let width = track.w * f32::from(value) / 100.0;
