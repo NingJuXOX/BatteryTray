@@ -59,6 +59,8 @@ struct Host {
     autostart: Option<(AutostartState, Instant)>,
     /// Bumped by every mutation that can change the reported state.
     revision: u64,
+    update_hint: String,
+    update_new: bool,
     /// Last payload handed to the window, plus the inputs it was built from.
     state_cache: Option<StateCache>,
 }
@@ -107,6 +109,8 @@ impl Session {
                 hwnd: 0,
                 autostart: None,
                 revision: 0,
+                update_hint: String::new(),
+                update_new: false,
                 state_cache: None,
             },
         }
@@ -245,6 +249,7 @@ fn dispatch(host: &mut Host, call: Call) -> Value {
         "autostart" => set_autostart(host, &call.args),
         "set_notify" => set_notify(host, &call.args),
         "set_device_notify" => set_device_notify(host, &call.args),
+        "check_update" => check_update(host),
         "open" => open_target(&call.args),
         "caption" => json!({"ok": true}),
         "patch" => patch_device(host, &call.args),
@@ -328,6 +333,8 @@ fn build_state(host: &mut Host, nav: Option<Value>) -> Value {
         "autostart": autostart,
         "notify": config.get("notify").and_then(Value::as_bool).unwrap_or(true),
         "notify_devices": config.get("notify_devices").cloned().unwrap_or(Value::Null),
+        "update_hint": host.update_hint.clone(),
+        "update_new": host.update_new,
         "icons": ICON_KINDS,
         "max_profiles": MAX_PROFILES,
         "sequence": snapshot.as_ref().map(|item| item.sequence).unwrap_or(0),
@@ -507,6 +514,76 @@ fn set_device_notify(host: &mut Host, args: &Map<String, Value>) -> Value {
     }
 }
 
+/// Asks GitHub for the newest BatteryTray release and compares it with the
+/// running version. curl.exe ships with Windows, so no new dependency is
+/// pulled in for one request per button press.
+fn check_update(host: &mut Host) -> Value {
+    let current = env!("CARGO_PKG_VERSION");
+    let Some(tag) = fetch_latest_tag() else {
+        host.update_hint = "检查更新失败：没读到 release 信息（检查网络）。".to_owned();
+        host.update_new = false;
+        return ok_state(host, "检查更新失败。");
+    };
+    if version_tuple(tag.trim_start_matches('v')) > version_tuple(current) {
+        host.update_hint = format!("发现新版本 {tag}，当前 {current}。");
+        host.update_new = true;
+        return ok_state(host, "发现新版本。");
+    }
+    host.update_hint = format!("已是最新版本 {current}。");
+    host.update_new = false;
+    ok_state(host, "已是最新。")
+}
+
+fn version_tuple(text: &str) -> (u64, u64, u64) {
+    let mut parts = [0u64; 3];
+    for (index, item) in text.split('.').take(3).enumerate() {
+        parts[index] = item.trim().parse::<u64>().unwrap_or(0);
+    }
+    (parts[0], parts[1], parts[2])
+}
+
+/// Tries the REST API first; when it is rate-limited or unreachable the
+/// tags feed on github.com (not behind the API rate limit) answers instead.
+fn fetch_latest_tag() -> Option<String> {
+    let body = curl_output("https://api.github.com/repos/NingJuXOX/BatteryTray/releases/latest")?;
+    let tag = serde_json::from_str::<Value>(&body).ok().and_then(|value| {
+        value
+            .get("tag_name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    if tag.is_some() {
+        return tag;
+    }
+    let feed = curl_output("https://github.com/NingJuXOX/BatteryTray/tags.atom")?;
+    let start = feed.find("<entry>")? + "<entry>".len();
+    let title_start = feed[start..].find("<title>")? + "<title>".len();
+    let title_end = feed[title_start..].find("</title>")?;
+    // Feed titles read like "BatteryTray v0.7.0"; the tag is the last word.
+    let title = feed[title_start..title_start + title_end]
+        .trim()
+        .rsplit_once(' ')
+        .map(|(_, tail)| tail)
+        .unwrap_or_default()
+        .to_owned();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
+}
+
+fn curl_output(url: &str) -> Option<String> {
+    let output = std::process::Command::new("curl.exe")
+        .args(["-s", "--max-time", "8", url])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn open_target(args: &Map<String, Value>) -> Value {
     let target = arg_str(args, "target");
     let url = if target == "project" {
@@ -517,6 +594,8 @@ fn open_target(args: &Map<String, Value>) -> Value {
             .join(crate::log::LOG_FILE)
             .display()
             .to_string()
+    } else if target == "release" {
+        "https://github.com/NingJuXOX/BatteryTray/releases/latest".to_owned()
     } else {
         return fail("不能打开这个目标。");
     };
@@ -1042,8 +1121,15 @@ fn lock_jobs(jobs: &Mutex<Jobs>) -> std::sync::MutexGuard<'_, Jobs> {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_protocol, mutates_state, slug};
+    use super::{merge_protocol, mutates_state, slug, version_tuple};
     use crate::profiles::custom_profile;
+
+    #[test]
+    fn version_tuple_orders_releases() {
+        assert!(version_tuple("0.7.1") > version_tuple("0.7.0"));
+        assert!(version_tuple("0.10.0") > version_tuple("0.9.9"));
+        assert_eq!(version_tuple("0.7.0"), version_tuple("0.7.0"));
+    }
 
     #[test]
     fn read_only_operations_do_not_invalidate_the_state_cache() {

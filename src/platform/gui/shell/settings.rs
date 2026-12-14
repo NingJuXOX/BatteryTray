@@ -224,7 +224,7 @@ impl Shell {
         y: f32,
     ) -> f32 {
         let title = format!("关于 {}", self.version);
-        self.settings_row(paint, left, y, 180.0, &title, "");
+        self.settings_row(paint, left, y, 620.0, &title, &self.update_hint);
         let y = y + 36.0;
         widgets::button(
             paint,
@@ -242,6 +242,24 @@ impl Shell {
             self.visual(ID_OPEN_LOG),
             Some(ID_OPEN_LOG),
         );
+        widgets::button(
+            paint,
+            Rect::new(left + 280.0, y, 116.0, 36.0),
+            "检查更新",
+            Role::Subtle,
+            self.visual(ID_UPDATE),
+            Some(ID_UPDATE),
+        );
+        if self.update_new {
+            widgets::button(
+                paint,
+                Rect::new(left + 408.0, y, 132.0, 36.0),
+                "下载新版本",
+                Role::Primary,
+                self.visual(ID_OPEN_RELEASE),
+                Some(ID_OPEN_RELEASE),
+            );
+        }
         y + 52.0
     }
 

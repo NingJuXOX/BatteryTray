@@ -48,6 +48,8 @@ const ID_AUTOSTART: u32 = 224;
 const ID_NOTIFY: u32 = 225;
 const ID_OPEN_PROJECT: u32 = 230;
 const ID_OPEN_LOG: u32 = 231;
+const ID_UPDATE: u32 = 232;
+const ID_OPEN_RELEASE: u32 = 233;
 const ID_METHOD_AI: u32 = 300;
 const ID_METHOD_JSON: u32 = 301;
 const ID_SCAN: u32 = 310;
@@ -133,6 +135,8 @@ pub(crate) struct Shell {
     autostart: String,
     notify: bool,
     notify_devices: std::collections::HashMap<String, bool>,
+    update_hint: String,
+    update_new: bool,
     interval_text: String,
     low_text: String,
     name: String,
@@ -214,6 +218,8 @@ impl Shell {
             autostart: String::new(),
             notify: true,
             notify_devices: std::collections::HashMap::new(),
+            update_hint: String::new(),
+            update_new: false,
             interval_text: "60".to_owned(),
             low_text: "20".to_owned(),
             name: String::new(),
@@ -300,6 +306,11 @@ impl Shell {
                     .collect()
             })
             .unwrap_or_default();
+        self.update_hint = text_of(&state, "update_hint");
+        self.update_new = state
+            .get("update_new")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         self.sequence = state.get("sequence").and_then(Value::as_u64).unwrap_or(0);
         self.published_ms = state
             .get("published_ms")
@@ -527,6 +538,8 @@ impl Shell {
                         | ID_NOTIFY
                         | ID_OPEN_PROJECT
                         | ID_OPEN_LOG
+                        | ID_UPDATE
+                        | ID_OPEN_RELEASE
                         | ID_ACCENT_HEX
                 ) || (ID_THEME..ID_THEME + 3).contains(&id)
                     || (ID_ACCENT..ID_ACCENT + 6).contains(&id)
@@ -599,6 +612,8 @@ impl Shell {
             }
             ID_OPEN_PROJECT => self.pending = Pending::Open("project".to_owned()),
             ID_OPEN_LOG => self.pending = Pending::Open("log".to_owned()),
+            ID_UPDATE => self.call("check_update", Map::new()),
+            ID_OPEN_RELEASE => self.pending = Pending::Open("release".to_owned()),
             ID_METHOD_AI => {
                 self.method = "ai".to_owned();
                 self.proved = false;
