@@ -213,11 +213,22 @@ impl Shell {
             &[
                 ("检查", ID_CHECK, Role::Subtle),
                 ("试读", ID_TEST, Role::Primary),
-                ("提示词", ID_PROMPT, Role::Subtle),
                 ("上一步", ID_BACK, Role::Subtle),
                 ("下一步", ID_NEXT, Role::Primary),
             ],
         );
+        let mut items: Vec<(&str, u32, Role)> = vec![
+            ("检查", ID_CHECK, Role::Subtle),
+            ("试读", ID_TEST, Role::Primary),
+        ];
+        if self.protocol.trim().is_empty() {
+            items.push(("提示词", ID_PROMPT, Role::Subtle));
+        }
+        items.extend_from_slice(&[
+            ("上一步", ID_BACK, Role::Subtle),
+            ("下一步", ID_NEXT, Role::Primary),
+        ]);
+        self.paint_footer(paint, card, &items);
     }
 
     /// Step 4: name and icon for a profile whose protocol already works.
@@ -261,11 +272,22 @@ impl Shell {
             &[
                 ("检查", ID_CHECK, Role::Subtle),
                 ("试读", ID_TEST, Role::Primary),
-                ("提示词", ID_PROMPT, Role::Subtle),
                 ("保存", ID_SAVE, Role::Primary),
                 ("删除", ID_DELETE, Role::Danger),
             ],
         );
+        let mut items: Vec<(&str, u32, Role)> = vec![
+            ("检查", ID_CHECK, Role::Subtle),
+            ("试读", ID_TEST, Role::Primary),
+        ];
+        if self.protocol.trim().is_empty() {
+            items.push(("提示词", ID_PROMPT, Role::Subtle));
+        }
+        items.extend_from_slice(&[
+            ("保存", ID_SAVE, Role::Primary),
+            ("删除", ID_DELETE, Role::Danger),
+        ]);
+        self.paint_footer(paint, card, &items);
     }
 
     pub(super) fn paint_identity(

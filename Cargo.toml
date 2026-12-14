@@ -15,7 +15,7 @@ name = "battery-tray"
 path = "src/main.rs"
 
 [dependencies]
-ningora = { git = "https://github.com/NingJuXOX/ningora", tag = "v0.1.1" }
+ningora = { git = "https://github.com/NingJuXOX/ningora", tag = "v0.1.2" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "bmp"] }
 # Only the features the tray still uses. Deleting the legacy windows dropped

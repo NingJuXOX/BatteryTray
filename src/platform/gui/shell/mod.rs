@@ -933,6 +933,13 @@ impl Scene for Shell {
         self.hover != 0
     }
 
+    fn text_cursor(&self) -> bool {
+        matches!(
+            self.hover,
+            ID_NAME | ID_INTERVAL | ID_LOW | ID_ACCENT_HEX | ID_PROTOCOL
+        )
+    }
+
     fn dark_caption(&self) -> bool {
         // palette.dark flips at 0.5. Reporting that mid-fade makes DWM
         // restyle the frame once, in the middle of the crossfade.
@@ -1005,7 +1012,16 @@ impl Scene for Shell {
         } else if id == ID_NAME || id == ID_INTERVAL || id == ID_LOW || id == ID_ACCENT_HEX {
             self.focus_field = id;
             self.keyboard_focus = false;
-            self.caret = field_len(self, id);
+            let rect = self
+                .hits
+                .iter()
+                .rev()
+                .find(|hot| hot.id == id && !hot.disabled)
+                .map(|hot| hot.rect);
+            self.caret = match rect {
+                Some(rect) => widgets::caret_index(field_value(self, id), rect, x),
+                None => field_len(self, id),
+            };
         } else if id != 0 && id != ID_STEPPER && id != ID_OUTPUT {
             self.focus_field = 0;
         }
@@ -1440,6 +1456,16 @@ fn field_len(shell: &Shell, id: u32) -> usize {
         ID_LOW => shell.low_text.chars().count(),
         ID_ACCENT_HEX => shell.accent_text.chars().count(),
         _ => 0,
+    }
+}
+
+fn field_value(shell: &Shell, id: u32) -> &str {
+    match id {
+        ID_NAME => &shell.name,
+        ID_INTERVAL => &shell.interval_text,
+        ID_LOW => &shell.low_text,
+        ID_ACCENT_HEX => &shell.accent_text,
+        _ => "",
     }
 }
 
