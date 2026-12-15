@@ -50,6 +50,9 @@ const ID_OPEN_PROJECT: u32 = 230;
 const ID_OPEN_LOG: u32 = 231;
 const ID_UPDATE: u32 = 232;
 const ID_OPEN_RELEASE: u32 = 233;
+const ID_UPDATE_OK: u32 = 234;
+const ID_UPDATE_CANCEL: u32 = 235;
+const ID_UPDATE_PLATE: u32 = 236;
 const ID_METHOD_AI: u32 = 300;
 const ID_METHOD_JSON: u32 = 301;
 const ID_SCAN: u32 = 310;
@@ -70,6 +73,7 @@ const ID_CANDIDATE: u32 = 320;
 const ID_ICON: u32 = 340;
 const ID_ICON_TRAY: u32 = 380;
 const TOAST_ID: u32 = 900;
+const UPDATE_DIALOG_ID: u32 = 950;
 const ID_CARD: u32 = 100;
 const ID_THEME: u32 = 200;
 const ID_ACCENT: u32 = 210;
@@ -115,6 +119,7 @@ enum Pending {
     PickIcon { tray: bool },
     Delete,
     Open(String),
+    ReplaceExe(String),
 }
 
 pub(crate) struct Shell {
@@ -139,6 +144,9 @@ pub(crate) struct Shell {
     notify_form: bool,
     update_hint: String,
     update_new: bool,
+    update_dialog: bool,
+    update_tag: String,
+    update_asset: String,
     interval_text: String,
     low_text: String,
     name: String,
@@ -184,6 +192,7 @@ pub(crate) struct Shell {
     caption_ink: Option<[u8; 3]>,
     caption_dark: bool,
     idle_snapshot: Value,
+    last_rect: Rect,
     probe: Option<Probe>,
 }
 
@@ -223,6 +232,9 @@ impl Shell {
             notify_form: true,
             update_hint: String::new(),
             update_new: false,
+            update_dialog: false,
+            update_tag: String::new(),
+            update_asset: String::new(),
             interval_text: "60".to_owned(),
             low_text: "20".to_owned(),
             name: String::new(),
@@ -268,6 +280,7 @@ impl Shell {
             caption_ink: None,
             caption_dark: !theme.wants_light(),
             idle_snapshot: Value::Null,
+            last_rect: Rect::new(0.0, 0.0, 1120.0, 760.0),
             probe: Probe::from_args(),
         };
         let state = shell.session.state();
@@ -455,6 +468,24 @@ impl Shell {
         }
     }
 
+    fn open_update_dialog(&mut self) {
+        self.update_dialog = true;
+        self.focus_field = 0;
+        self.keyboard_focus = false;
+        self.anim
+            .set_goal(TrackId::new(UPDATE_DIALOG_ID, CH_REVEAL), 1.0, REVEAL);
+    }
+
+    fn close_update_dialog(&mut self) {
+        self.update_dialog = false;
+        self.anim
+            .set_goal(TrackId::new(UPDATE_DIALOG_ID, CH_REVEAL), 0.0, REVEAL);
+    }
+
+    fn update_dialog_reveal(&self) -> f32 {
+        self.anim.get(TrackId::new(UPDATE_DIALOG_ID, CH_REVEAL))
+    }
+
     fn toast_alive(&self) -> bool {
         !self.toast.is_empty()
             && (Instant::now() < self.toast_until
@@ -489,6 +520,24 @@ impl Shell {
                 if let Some(hint) = result.get("hint").and_then(Value::as_str) {
                     self.update_hint = hint.to_owned();
                     self.update_new = result.get("new").and_then(Value::as_bool).unwrap_or(false);
+                    if self.update_new {
+                        self.update_tag = result
+                            .get("tag")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        self.update_asset = result
+                            .get("asset")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if !self.update_asset.is_empty() {
+                            self.open_update_dialog();
+                        }
+                    }
+                }
+                if let Some(path) = result.get("path").and_then(Value::as_str) {
+                    self.pending = Pending::ReplaceExe(path.to_owned());
                 }
                 self.note(result);
             }
@@ -549,6 +598,9 @@ impl Shell {
                         | ID_UPDATE
                         | ID_OPEN_RELEASE
                         | ID_ACCENT_HEX
+                        | ID_UPDATE_OK
+                        | ID_UPDATE_CANCEL
+                        | ID_UPDATE_PLATE
                 ) || (ID_THEME..ID_THEME + 3).contains(&id)
                     || (ID_ACCENT..ID_ACCENT + 6).contains(&id)
             }
@@ -623,6 +675,22 @@ impl Shell {
             ID_OPEN_LOG => self.pending = Pending::Open("log".to_owned()),
             ID_UPDATE => self.call("check_update", Map::new()),
             ID_OPEN_RELEASE => self.pending = Pending::Open("release".to_owned()),
+            ID_UPDATE_OK => {
+                let tag = self.update_tag.clone();
+                let url = self.update_asset.clone();
+                self.close_update_dialog();
+                if !url.is_empty() {
+                    self.toast = "正在下载新版本…".to_owned();
+                    self.toast_until = Instant::now() + Duration::from_secs(300);
+                    self.anim
+                        .set_goal(TrackId::new(TOAST_ID, CH_REVEAL), 1.0, REVEAL);
+                    let mut args = Map::new();
+                    args.insert("url".to_owned(), json!(url));
+                    args.insert("tag".to_owned(), json!(tag));
+                    self.call("download_update", args);
+                }
+            }
+            ID_UPDATE_CANCEL | ID_UPDATE_PLATE => self.close_update_dialog(),
             ID_METHOD_AI => {
                 self.method = "ai".to_owned();
                 self.proved = false;
@@ -801,7 +869,21 @@ impl Shell {
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<u32> {
+        if self.update_dialog {
+            let plate = Rect::new(
+                (self.last_rect.w - 420.0) * 0.5,
+                (self.last_rect.h - 220.0) * 0.5,
+                420.0,
+                220.0,
+            );
+            if !plate.contains(x, y) {
+                return Some(ID_UPDATE_PLATE);
+            }
+        }
         for hot in self.hits.iter().rev() {
+            if self.update_dialog && !matches!(hot.id, ID_UPDATE_OK | ID_UPDATE_CANCEL) {
+                continue;
+            }
             if hot.disabled || !hot.rect.contains(x, y) {
                 continue;
             }
@@ -944,6 +1026,51 @@ impl Shell {
         let len = field_len(self, self.focus_field);
         self.caret = widgets::caret_step(self.caret, len, vk);
         true
+    }
+
+    /// Hands the swap to a detached cmd script: this process must exit before
+    /// Windows lets anyone overwrite the running exe, so the script waits for
+    /// the copy to succeed, then launches the fresh build. The tray runs from
+    /// the same file, so it is stopped by path before the copy.
+    fn replace_executable(&mut self, staged: &str) {
+        let Ok(current) = std::env::current_exe() else {
+            self.raise_toast("无法定位当前程序，更新未安装。");
+            return;
+        };
+        let current_text = current.display().to_string();
+        let script = std::env::temp_dir().join("BatteryTray-update.cmd");
+        let pid = std::process::id();
+        let lines = vec![
+            "@echo off".to_owned(),
+            "setlocal enabledelayedexpansion".to_owned(),
+            format!("set \"BT_TARGET={current_text}\""),
+            format!("set \"BT_PID={pid}\""),
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $env:BT_TARGET -and $_.ProcessId -ne $env:BT_PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }\"".to_owned(),
+            ":retry".to_owned(),
+            format!("copy /Y \"{staged}\" \"{current_text}\" >nul 2>&1"),
+            "if errorlevel 1 (".to_owned(),
+            "  timeout /t 1 /nobreak >nul".to_owned(),
+            "  goto retry".to_owned(),
+            ")".to_owned(),
+            format!("start \"\" \"{current_text}\""),
+            format!("del /Q \"{}\" >nul 2>&1", script.display()),
+        ];
+        if std::fs::write(&script, lines.join("\r\n")).is_err() {
+            self.raise_toast("无法写入更新脚本，更新未安装。");
+            return;
+        }
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x0800_0000;
+        let spawned = std::process::Command::new("cmd.exe")
+            .args(["/C", &script.display().to_string()])
+            .creation_flags(NO_WINDOW)
+            .spawn();
+        match spawned {
+            Ok(_) => std::process::exit(0),
+            Err(error) => {
+                self.raise_toast(&format!("无法启动更新程序：{error}"));
+            }
+        }
     }
 }
 
@@ -1112,6 +1239,10 @@ impl Scene for Shell {
             return self.move_caret(vk);
         }
         if vk == 0x1B {
+            if self.update_dialog {
+                self.close_update_dialog();
+                return true;
+            }
             if self.session.page() == "connect" && self.session.focus().is_none() && self.step > 0 {
                 self.step -= 1;
             } else if self.session.page() != "devices" {
@@ -1151,6 +1282,7 @@ impl Scene for Shell {
     }
 
     fn paint(&mut self, target: &ID2D1HwndRenderTarget, fonts: &Fonts, w: f32, h: f32) {
+        self.last_rect = Rect::new(0.0, 0.0, w, h);
         let palette = self.theme.palette(&self.anim);
         paint::clear(target, palette.bg);
         let mut hits = std::mem::take(&mut self.hits);
@@ -1241,6 +1373,32 @@ impl Scene for Shell {
                     Rect::new(w - 360.0, h - 64.0, 320.0, 40.0),
                     &self.toast,
                     reveal,
+                );
+            }
+            let dialog_reveal = self.update_dialog_reveal();
+            if dialog_reveal > 0.01 {
+                let plate = Rect::new((w - 420.0) * 0.5, (h - 220.0) * 0.5, 420.0, 220.0);
+                paint.hits.push(Hot {
+                    id: ID_UPDATE_PLATE,
+                    rect: plate,
+                    disabled: false,
+                    kind: HotKind::Click,
+                });
+                let body = format!(
+                    "发现新版本 {}，当前 {}。是否下载并安装更新？",
+                    self.update_tag, self.version
+                );
+                widgets::dialog(
+                    &mut paint,
+                    Rect::new(0.0, 0.0, w, h),
+                    dialog_reveal,
+                    &widgets::Dialog {
+                        title: "发现新版本",
+                        body: &body,
+                        confirm: (self.visual(ID_UPDATE_OK), self.visual(ID_UPDATE_CANCEL)),
+                        ids: (ID_UPDATE_OK, ID_UPDATE_CANCEL),
+                        danger: false,
+                    },
                 );
             }
         }
@@ -1344,6 +1502,7 @@ impl Scene for Shell {
                 self.show_page("devices");
             }
             Pending::None => {}
+            Pending::ReplaceExe(path) => self.replace_executable(&path),
         }
     }
 }

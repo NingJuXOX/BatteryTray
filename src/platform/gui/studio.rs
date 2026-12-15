@@ -45,6 +45,10 @@ enum JobKind {
         profile: Box<DeviceProfile>,
     },
     Update,
+    DownloadUpdate {
+        url: String,
+        tag: String,
+    },
 }
 
 struct Host {
@@ -247,6 +251,7 @@ fn dispatch(host: &mut Host, call: Call) -> Value {
         "set_notify" => set_notify(host, &call.args),
         "set_device_notify" => set_device_notify(host, &call.args),
         "check_update" => check_update(host),
+        "download_update" => download_update(host, &call.args),
         "open" => open_target(&call.args),
         "caption" => json!({"ok": true}),
         "patch" => patch_device(host, &call.args),
@@ -518,14 +523,17 @@ fn check_update(host: &Host) -> Value {
 
 fn update_result() -> Value {
     let current = env!("CARGO_PKG_VERSION");
-    let Some(tag) = fetch_latest_tag() else {
+    let Some(release) = fetch_latest_release() else {
         return fail("检查更新失败：没读到 release 信息（检查网络）。");
     };
+    let tag = release.tag;
     if version_tuple(tag.trim_start_matches('v')) > version_tuple(current) {
         json!({
             "ok": true,
             "hint": format!("发现新版本 {tag}，当前 {current}。"),
             "new": true,
+            "tag": tag,
+            "asset": release.asset.unwrap_or_else(|| download_url(&tag)),
         })
     } else {
         json!({
@@ -534,6 +542,44 @@ fn update_result() -> Value {
             "new": false,
         })
     }
+}
+
+/// Downloads the release asset for a tag to the temp directory and verifies
+/// that something executable-sized landed there.
+fn download_update(host: &Host, args: &Map<String, Value>) -> Value {
+    let url = arg_str(args, "url");
+    let tag = arg_str(args, "tag");
+    if tag.is_empty() || !url.starts_with("https://github.com/") {
+        return fail("下载地址无效。");
+    }
+    spawn_job(host, JobKind::DownloadUpdate { url, tag })
+}
+
+fn download_update_result(url: &str, tag: &str) -> Value {
+    let version = tag.trim_start_matches('v');
+    let path = std::env::temp_dir().join(format!("BatteryTray-{version}-x64.exe"));
+    let path_text = path.display().to_string();
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("curl.exe")
+        .args(["-L", "-s", "--max-time", "300", "-o", &path_text, url])
+        .creation_flags(NO_WINDOW)
+        .output();
+    let Ok(output) = output else {
+        return fail("检查更新失败：无法启动下载。");
+    };
+    if !output.status.success() {
+        return fail("下载新版本失败，请检查网络后重试。");
+    }
+    let length = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    if length < 1_000_000 {
+        return fail("下载的新版本文件不完整。");
+    }
+    json!({
+        "ok": true,
+        "path": path_text,
+        "message": "下载完成，正在准备替换。",
+    })
 }
 
 fn version_tuple(text: &str) -> (u64, u64, u64) {
@@ -546,16 +592,55 @@ fn version_tuple(text: &str) -> (u64, u64, u64) {
 
 /// Tries the REST API first; when it is rate-limited or unreachable the
 /// tags feed on github.com (not behind the API rate limit) answers instead.
-fn fetch_latest_tag() -> Option<String> {
-    let body = curl_output("https://api.github.com/repos/NingJuXOX/BatteryTray/releases/latest")?;
-    let tag = serde_json::from_str::<Value>(&body).ok().and_then(|value| {
-        value
-            .get("tag_name")
+struct LatestRelease {
+    tag: String,
+    asset: Option<String>,
+}
+
+fn release_asset(body: &str, tag: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    let wanted = format!("BatteryTray-{}-x64.exe", tag.trim_start_matches('v'));
+    let assets = value.get("assets")?.as_array()?;
+    for asset in assets {
+        let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+        let url = asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if name.eq_ignore_ascii_case(&wanted) && !url.is_empty() {
+            return Some(url.to_owned());
+        }
+    }
+    assets.iter().find_map(|asset| {
+        let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+        let url = asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        (name.to_ascii_lowercase().ends_with(".exe") && !url.is_empty()).then(|| url.to_owned())
+    })
+}
+
+fn download_url(tag: &str) -> String {
+    format!(
+        "https://github.com/NingJuXOX/BatteryTray/releases/download/{tag}/BatteryTray-{}-x64.exe",
+        tag.trim_start_matches('v')
+    )
+}
+
+fn fetch_latest_release() -> Option<LatestRelease> {
+    let body = curl_output("https://api.github.com/repos/NingJuXOX/BatteryTray/releases/latest");
+    if let Some(body) = body {
+        let parsed = serde_json::from_str::<Value>(&body).ok();
+        if let Some(tag) = parsed
+            .as_ref()
+            .and_then(|value| value.get("tag_name"))
             .and_then(Value::as_str)
             .map(str::to_owned)
-    });
-    if tag.is_some() {
-        return tag;
+        {
+            let asset = release_asset(&body, &tag);
+            return Some(LatestRelease { tag, asset });
+        }
     }
     for base in [
         "https://github.com",
@@ -566,7 +651,10 @@ fn fetch_latest_tag() -> Option<String> {
             continue;
         };
         if let Some(title) = feed_tag(&feed) {
-            return Some(title);
+            return Some(LatestRelease {
+                tag: title,
+                asset: None,
+            });
         }
     }
     None
@@ -1037,6 +1125,7 @@ fn run_job(kind: JobKind) -> Value {
         } => crate::device_api::scan(vid, pid, mi, passive_ms),
         JobKind::Test { profile } => run_test(*profile),
         JobKind::Update => update_result(),
+        JobKind::DownloadUpdate { url, tag } => download_update_result(&url, &tag),
     }
 }
 
@@ -1153,7 +1242,7 @@ fn lock_jobs(jobs: &Mutex<Jobs>) -> std::sync::MutexGuard<'_, Jobs> {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_protocol, mutates_state, slug, version_tuple};
+    use super::{download_url, merge_protocol, mutates_state, release_asset, slug, version_tuple};
     use crate::profiles::custom_profile;
 
     #[test]
@@ -1161,6 +1250,25 @@ mod tests {
         assert!(version_tuple("0.7.1") > version_tuple("0.7.0"));
         assert!(version_tuple("0.10.0") > version_tuple("0.9.9"));
         assert_eq!(version_tuple("0.7.0"), version_tuple("0.7.0"));
+    }
+
+    #[test]
+    fn release_asset_prefers_the_versioned_installer() {
+        let body = r#"{
+            "tag_name": "v0.8.0",
+            "assets": [
+                {"name": "notes.txt", "browser_download_url": "https://example/notes.txt"},
+                {"name": "BatteryTray-0.8.0-x64.exe", "browser_download_url": "https://example/BatteryTray-0.8.0-x64.exe"}
+            ]
+        }"#;
+        assert_eq!(
+            release_asset(body, "v0.8.0").as_deref(),
+            Some("https://example/BatteryTray-0.8.0-x64.exe")
+        );
+        assert_eq!(
+            download_url("v0.8.0"),
+            "https://github.com/NingJuXOX/BatteryTray/releases/download/v0.8.0/BatteryTray-0.8.0-x64.exe"
+        );
     }
 
     #[test]

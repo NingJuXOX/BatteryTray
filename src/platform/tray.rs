@@ -943,7 +943,7 @@ impl TrayState {
         // removal loop below can raise the disconnect notice for it.
         if !dropped.is_empty() {
             for (key, _) in self.episodes.step(&[], &dropped) {
-                if !self.pending_disconnects.iter().any(|item| *item == key) {
+                if !self.pending_disconnects.contains(&key) {
                     self.pending_disconnects.push(key);
                 }
             }
@@ -1149,14 +1149,12 @@ impl TrayState {
         for (key, event) in self.episodes.step(readings, &[]) {
             match event {
                 crate::refresh::EpisodeEvent::Connected => {
-                    if self.device_notify(&key)
-                        && !self.pending_connects.iter().any(|item| *item == key)
-                    {
+                    if self.device_notify(&key) && !self.pending_connects.contains(&key) {
                         self.pending_connects.push(key);
                     }
                 }
                 crate::refresh::EpisodeEvent::Disconnected => {
-                    if !self.pending_disconnects.iter().any(|item| *item == key) {
+                    if !self.pending_disconnects.contains(&key) {
                         self.pending_disconnects.push(key);
                     }
                 }
