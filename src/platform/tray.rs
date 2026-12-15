@@ -168,6 +168,26 @@ mod tests {
         assert!(kept.is_empty());
         assert!(rounds.is_empty());
     }
+
+    #[test]
+    fn pending_disconnects_are_consumed_once() {
+        let mut pending = vec!["mouse".to_owned()];
+        assert!(take_pending(&mut pending, "mouse"));
+        assert!(!take_pending(&mut pending, "mouse"));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn disconnect_balloon_prefers_a_surviving_icon() {
+        // Two visible icons: the removed slot hands the balloon to the other.
+        assert_eq!(notice_plan(0, &[true, true]), (1, false));
+        // A surviving icon elsewhere carries the balloon, no defer needed.
+        assert_eq!(notice_plan(1, &[true, false]), (0, false));
+        // Single icon: the balloon rides on the removed icon and the hide waits.
+        assert_eq!(notice_plan(0, &[true]), (0, true));
+        // Nothing visible: still deferred so nothing races the delete.
+        assert_eq!(notice_plan(0, &[false]), (0, true));
+    }
 }
 
 /// Drops the devices whose 2.4G receiver is no longer plugged in.
@@ -206,10 +226,38 @@ pub(crate) fn keep_present_receivers(
         *rounds = rounds.saturating_add(1);
         if *rounds < ABSENT_ROUNDS_BEFORE_HIDE {
             kept.push(profile);
+        } else if *rounds == ABSENT_ROUNDS_BEFORE_HIDE {
+            crate::diag!("设备 {} 缺席 {} 轮，移出托盘", profile.key, *rounds);
         }
     }
     absent_rounds.retain(|key, _| configured.iter().any(|item| item == key));
     kept
+}
+
+/// Consumes a pending disconnect key, returning whether it was recorded.
+fn take_pending(pending: &mut Vec<String>, key: &str) -> bool {
+    match pending.iter().position(|item| item == key) {
+        Some(index) => {
+            pending.remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Picks the icon that carries a disconnect balloon and whether the
+/// removed slot's hide must wait. With several visible icons the balloon
+/// rides on a surviving one; with a single icon it rides on the removed
+/// one and the hide is deferred so the balloon is not torn down with it.
+fn notice_plan(removed: usize, shown: &[bool]) -> (usize, bool) {
+    match shown
+        .iter()
+        .enumerate()
+        .find(|(index, flag)| **flag && *index != removed)
+    {
+        Some((index, _)) => (index, false),
+        None => (removed, true),
+    }
 }
 
 /// Starts the native notification-area process.
@@ -298,6 +346,9 @@ pub fn run() -> Result<()> {
         interfaces_dirty: dirty,
         absent_rounds: HashMap::new(),
         episodes: crate::refresh::PresenceEpisodes::default(),
+        hide_queue: Vec::new(),
+        notifications: Vec::new(),
+        pending_disconnects: Vec::new(),
         notify_enabled: true,
         notify_devices: HashMap::new(),
         reading_cache: SharedReadingCache::default(),
@@ -551,6 +602,15 @@ struct TrayState {
     interfaces_dirty: Arc<AtomicBool>,
     absent_rounds: HashMap<String, u8>,
     episodes: crate::refresh::PresenceEpisodes,
+    /// Slots waiting to hide after a disconnect balloon: index plus the
+    /// number of syncs left before the icon delete may tear the balloon down.
+    hide_queue: Vec<(usize, u8)>,
+    /// Recorded disconnect notices, for tests and diagnostics.
+    notifications: Vec<(String, String)>,
+    /// Keys whose episode bookkeeping reported a disconnect since the last
+    /// sync; the removal loop consumes them to tell a real unplug from a
+    /// config-driven hide.
+    pending_disconnects: Vec<String>,
     notify_enabled: bool,
     notify_devices: HashMap<String, bool>,
     reading_cache: SharedReadingCache,
@@ -854,9 +914,34 @@ impl TrayState {
                     .collect()
             })
             .unwrap_or_default();
+        // Deferred icon hides: the disconnect balloon needs a moment on a
+        // surviving icon before the removed slot's icon is deleted.
+        if !self.hide_queue.is_empty() {
+            let queue = std::mem::take(&mut self.hide_queue);
+            for (index, waits) in queue {
+                if waits > 1 {
+                    self.hide_queue.push((index, waits - 1));
+                    continue;
+                }
+                if let Some(slot) = self.slots.get_mut(index) {
+                    if slot.shown {
+                        slot.hide();
+                    }
+                }
+            }
+        }
         let profiles = load_profiles(&self.store);
         let visible = tray_profiles(&profiles);
-        let mut visible = self.visible_with_receivers(visible);
+        let (mut visible, dropped) = self.visible_with_receivers(visible);
+        // A receiver miss that drops the icon also ends the episode, so the
+        // removal loop below can raise the disconnect notice for it.
+        if !dropped.is_empty() {
+            for (key, _) in self.episodes.step(&[], &dropped) {
+                if !self.pending_disconnects.iter().any(|item| *item == key) {
+                    self.pending_disconnects.push(key);
+                }
+            }
+        }
         // The icon episode starts only once a device has yielded a readable
         // battery level; enumeration failure leaves everything untouched.
         if !self
@@ -904,10 +989,12 @@ impl TrayState {
                 }
             })
             .collect();
+        let removed_keys: Vec<String> = removals.iter().map(|(_, key)| key.clone()).collect();
         for (index, key) in removals {
             self.notify_slot_removal(index, &key);
-            self.slots[index].hide();
         }
+        self.pending_disconnects
+            .retain(|key| removed_keys.contains(key));
         for profile in desired.drain(..) {
             let index = self
                 .slots
@@ -960,13 +1047,23 @@ impl TrayState {
     /// more; its tray icon would then only ever show "--". An empty interface
     /// list is left alone: that means enumeration failed, not that every
     /// receiver was removed.
-    fn visible_with_receivers(&mut self, visible: Vec<DeviceProfile>) -> Vec<DeviceProfile> {
+    fn visible_with_receivers(
+        &mut self,
+        visible: Vec<DeviceProfile>,
+    ) -> (Vec<DeviceProfile>, Vec<String>) {
         let interfaces = self
             .interfaces
             .lock()
             .map(|items| items.clone())
             .unwrap_or_default();
-        keep_present_receivers(visible, &interfaces, &mut self.absent_rounds)
+        let before: Vec<String> = visible.iter().map(|item| item.key.clone()).collect();
+        let kept = keep_present_receivers(visible, &interfaces, &mut self.absent_rounds);
+        let kept_keys: Vec<String> = kept.iter().map(|item| item.key.clone()).collect();
+        let dropped = before
+            .into_iter()
+            .filter(|key| !kept_keys.contains(key))
+            .collect();
+        (kept, dropped)
     }
 
     /// Creates tray slots for the configured devices on demand.
@@ -1043,6 +1140,12 @@ impl TrayState {
     /// always follows the tray icon state. Startup stays silent.
     fn note_transitions(&mut self, readings: &[Reading]) {
         for (key, event) in self.episodes.step(readings, &[]) {
+            if matches!(event, crate::refresh::EpisodeEvent::Disconnected) {
+                if !self.pending_disconnects.iter().any(|item| *item == key) {
+                    self.pending_disconnects.push(key);
+                }
+                continue;
+            }
             if !matches!(event, crate::refresh::EpisodeEvent::Connected)
                 || !self.device_notify(&key)
             {
@@ -1076,29 +1179,35 @@ impl TrayState {
     }
 
     /// Raises the disconnect notice exactly where the tray icon disappears,
-    /// so the notice follows the icon state. Only USB enumeration misses
-    /// count; tray-off and profile disables hide the icon silently.
+    /// so the notice follows the icon state. A real unplug (the episode
+    /// bookkeeping reporting a disconnect) raises the notice; tray-off and
+    /// profile disables hide the icon silently.
     fn notify_slot_removal(&mut self, index: usize, key: &str) {
-        let absent = !self
-            .interfaces
-            .lock()
-            .map(|items| {
-                !items.is_empty()
-                    && self
-                        .absent_rounds
-                        .get(key)
-                        .is_some_and(|rounds| *rounds >= ABSENT_ROUNDS_BEFORE_HIDE)
-            })
-            .unwrap_or(false);
-        if !absent || !self.episodes.connected.remove(key) || !self.device_notify(key) {
+        let disconnected = take_pending(&mut self.pending_disconnects, key);
+        let notify = self.device_notify(key);
+        if !disconnected || !notify {
+            crate::diag!("断开通知未弹：{key} disconnected={disconnected} notify={notify}");
+            self.slots[index].hide();
             return;
         }
-        self.slots[index].tray.show(
+        self.notifications
+            .push(("设备断开".to_owned(), "已断开".to_owned()));
+        let shown = self.slots.iter().map(|slot| slot.shown).collect::<Vec<_>>();
+        let (target, defer) = notice_plan(index, &shown);
+        crate::diag!("断开通知已弹：{key} target={target} defer={defer}");
+        self.slots[target].tray.show(
             "已断开",
             Some("设备断开"),
             Some(nwg::TrayNotificationFlags::INFO_ICON),
             None,
         );
+        if defer {
+            // The balloon must outlive the icon delete: hide two syncs later
+            // so the notice has time to be read before the icon goes away.
+            self.hide_queue.push((index, 2));
+        } else {
+            self.slots[index].hide();
+        }
     }
 
     fn show_slot_message(
