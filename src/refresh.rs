@@ -1,7 +1,7 @@
 use crate::policy::FailurePolicy;
 use crate::protocol::{Reading, ReadingStatus};
 use chrono::Local;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Formats a tray tooltip with acquisition time and optional cache note.
 pub fn format_tooltip(reading: &Reading) -> String {
@@ -112,14 +112,12 @@ pub enum EpisodeEvent {
 
 /// Per-device connect/disconnect bookkeeping across refresh rounds.
 ///
-/// The icon episode starts the first time a device yields a readable battery
-/// level; the connect event only fires on a later unreadable→readable
-/// transition, so startup stays silent. Read loss and sleep keep the episode;
-/// only a USB enumeration miss at the debounce threshold (passed in as
-/// `absent_hit`) ends it.
+/// The connect event fires when a device enters the connected episode: on its
+/// first readable battery level, and again after a USB unplug (a debounced
+/// enumeration miss). Read loss and sleep keep the episode, so a sleeping
+/// device waking up never raises a connect notice.
 #[derive(Default)]
 pub struct PresenceEpisodes {
-    readable: HashMap<String, bool>,
     pub connected: HashSet<String>,
 }
 
@@ -133,15 +131,10 @@ impl PresenceEpisodes {
         for reading in readings {
             let readable = reading.percent.is_some()
                 && matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging);
-            let prev = self.readable.insert(reading.key.clone(), readable);
             if !readable {
                 continue;
             }
-            let first = !self.connected.contains(&reading.key);
-            if first {
-                self.connected.insert(reading.key.clone());
-            }
-            if prev == Some(false) {
+            if self.connected.insert(reading.key.clone()) {
                 events.push((reading.key.clone(), EpisodeEvent::Connected));
             }
         }
@@ -214,14 +207,18 @@ mod tests {
     #[test]
     fn episodes_simulate_usb_plug_and_unplug() {
         let mut episodes = PresenceEpisodes::default();
-        // Startup observation: icon episode starts, no notice.
-        assert!(episodes
-            .step(&[stub_reading("mouse", Some(80), ReadingStatus::Ok)], &[])
-            .is_empty());
+        // First readable battery level of an existing device: connect notice.
+        let events = episodes.step(&[stub_reading("mouse", Some(80), ReadingStatus::Ok)], &[]);
+        assert_eq!(events, vec![("mouse".to_owned(), EpisodeEvent::Connected)]);
         assert!(episodes.connected.contains("mouse"));
         // Sleep/read loss: episode stays, no notice.
         assert!(episodes
             .step(&[stub_reading("mouse", None, ReadingStatus::Sleeping)], &[])
+            .is_empty());
+        assert!(episodes.connected.contains("mouse"));
+        // Waking up without a USB unplug: no connect notice either.
+        assert!(episodes
+            .step(&[stub_reading("mouse", Some(79), ReadingStatus::Ok)], &[])
             .is_empty());
         assert!(episodes.connected.contains("mouse"));
         // USB enumeration miss at the debounce threshold: disconnect notice.
@@ -238,5 +235,17 @@ mod tests {
         let events = episodes.step(&[stub_reading("mouse", Some(42), ReadingStatus::Ok)], &[]);
         assert_eq!(events, vec![("mouse".to_owned(), EpisodeEvent::Connected)]);
         assert!(episodes.connected.contains("mouse"));
+    }
+
+    #[test]
+    fn unreadable_device_without_episode_is_not_notified() {
+        let mut episodes = PresenceEpisodes::default();
+        // Startup without a battery value: nothing to announce.
+        assert!(episodes
+            .step(&[stub_reading("mouse", None, ReadingStatus::Sleeping)], &[])
+            .is_empty());
+        // Enumeration miss before a readable level: no disconnect notice.
+        assert!(episodes.step(&[], &["mouse".to_owned()]).is_empty());
+        assert!(!episodes.connected.contains("mouse"));
     }
 }

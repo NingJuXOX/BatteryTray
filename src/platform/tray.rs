@@ -349,6 +349,7 @@ pub fn run() -> Result<()> {
         hide_queue: Vec::new(),
         notifications: Vec::new(),
         pending_disconnects: Vec::new(),
+        pending_connects: Vec::new(),
         notify_enabled: true,
         notify_devices: HashMap::new(),
         reading_cache: SharedReadingCache::default(),
@@ -611,6 +612,10 @@ struct TrayState {
     /// sync; the removal loop consumes them to tell a real unplug from a
     /// config-driven hide.
     pending_disconnects: Vec<String>,
+    /// Keys whose episode bookkeeping reported a connect since the last
+    /// refresh; drained after the icons are synced so the balloon rides on
+    /// the device's own icon.
+    pending_connects: Vec<String>,
     notify_enabled: bool,
     notify_devices: HashMap<String, bool>,
     reading_cache: SharedReadingCache,
@@ -861,9 +866,10 @@ impl TrayState {
         }) {
             self.interfaces_dirty.store(true, Ordering::Release);
         }
+        self.note_transitions(&result.readings);
         self.sync_configuration();
         self.refresh_all_visuals();
-        self.note_transitions(&result.readings);
+        self.show_pending_connects();
         self.note_low_battery(&result.readings);
         self.publish_snapshot();
         if self.queued_manual && !self.busy.load(Ordering::Acquire) {
@@ -1135,37 +1141,53 @@ impl TrayState {
     }
 
     /// Keeps the connect/disconnect episode bookkeeping in sync with the
-    /// readable readings. The connect notice fires on an unreadable→readable
-    /// transition; the disconnect notice lives in the slot-removal path so it
-    /// always follows the tray icon state. Startup stays silent.
+    /// readable readings. A device entering the connected episode (its first
+    /// readable level, or a readable level after a USB unplug) queues a
+    /// connect notice; the disconnect notice lives in the slot-removal path
+    /// so it always follows the tray icon state.
     fn note_transitions(&mut self, readings: &[Reading]) {
         for (key, event) in self.episodes.step(readings, &[]) {
-            if matches!(event, crate::refresh::EpisodeEvent::Disconnected) {
-                if !self.pending_disconnects.iter().any(|item| *item == key) {
-                    self.pending_disconnects.push(key);
+            match event {
+                crate::refresh::EpisodeEvent::Connected => {
+                    if self.device_notify(&key)
+                        && !self.pending_connects.iter().any(|item| *item == key)
+                    {
+                        self.pending_connects.push(key);
+                    }
                 }
+                crate::refresh::EpisodeEvent::Disconnected => {
+                    if !self.pending_disconnects.iter().any(|item| *item == key) {
+                        self.pending_disconnects.push(key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Raises the queued connect notices after the tray icons are in sync, so
+    /// each balloon rides on the device's own icon and already shows its
+    /// battery level.
+    fn show_pending_connects(&mut self) {
+        let keys = std::mem::take(&mut self.pending_connects);
+        for key in keys {
+            if !self.device_notify(&key) || !self.episodes.connected.contains(&key) {
                 continue;
             }
-            if !matches!(event, crate::refresh::EpisodeEvent::Connected)
-                || !self.device_notify(&key)
-            {
+            let Some(reading) = self.readings.get(&key) else {
                 continue;
-            }
-            let name = self
-                .readings
-                .get(&key)
-                .map(|item| item.name.trim())
-                .filter(|name| !name.is_empty())
-                .map(|name| name.to_owned())
-                .unwrap_or_else(|| "设备".to_owned());
-            let percent = self
-                .readings
-                .get(&key)
-                .and_then(|item| item.percent)
-                .unwrap_or(0);
+            };
+            let name = if reading.name.trim().is_empty() {
+                "设备".to_owned()
+            } else {
+                reading.name.trim().to_owned()
+            };
+            let percent = reading.percent.unwrap_or(0);
+            let message = format!("{name} 已接入，电量 {percent}%");
+            self.notifications
+                .push(("设备接入".to_owned(), message.clone()));
             self.show_slot_message(
                 &key,
-                &format!("{name} 已接入，电量 {percent}%"),
+                &message,
                 "设备接入",
                 nwg::TrayNotificationFlags::INFO_ICON,
             );
@@ -1190,13 +1212,26 @@ impl TrayState {
             self.slots[index].hide();
             return;
         }
+        let name = self.slots[index]
+            .profile
+            .as_ref()
+            .map(|profile| profile.name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                self.readings
+                    .get(key)
+                    .map(|reading| reading.name.trim().to_owned())
+                    .filter(|name| !name.is_empty())
+            })
+            .unwrap_or_else(|| "设备".to_owned());
+        let message = format!("{name} 已断开");
         self.notifications
-            .push(("设备断开".to_owned(), "已断开".to_owned()));
+            .push(("设备断开".to_owned(), message.clone()));
         let shown = self.slots.iter().map(|slot| slot.shown).collect::<Vec<_>>();
         let (target, defer) = notice_plan(index, &shown);
         crate::diag!("断开通知已弹：{key} target={target} defer={defer}");
         self.slots[target].tray.show(
-            "已断开",
+            &message,
             Some("设备断开"),
             Some(nwg::TrayNotificationFlags::INFO_ICON),
             None,
