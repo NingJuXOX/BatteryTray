@@ -92,8 +92,7 @@ impl Shell {
         );
         if let Some(color) = preview_color(&self.accent_text) {
             let chip = Rect::new(left + 428.0, y + 5.0, 28.0, 28.0);
-            paint::fill(paint.target, chip, 6.0, color, 1.0);
-    paint::stroke(paint.target, chip, 6.0, paint.palette.line, 1.5, 1.0);
+            widgets::frame(paint, chip, 6.0, paint.palette.line, 1.0, 1.5, color, 1.0);
         }
         y + 64.0
     }
