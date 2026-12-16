@@ -85,9 +85,12 @@ impl Shell {
         let art = self.cards[index].art.clone();
         let on = self.session.focus() == Some(self.cards[index].key.as_str());
         let id = ID_CARD + index as u32 * 10;
-        paint::fill(paint.target, rect, 8.0, paint.palette.control, 1.0);
+        let bw = 2.0;
         if on {
-        paint::stroke(paint.target, rect, 8.0, paint.palette.accent, 2.0, 1.0);
+            paint::fill(paint.target, rect, 8.0, paint.palette.accent, 1.0);
+            paint::fill(paint.target, rect.inset(bw), 8.0 - bw, paint.palette.control, 1.0);
+        } else {
+            paint::fill(paint.target, rect, 8.0, paint.palette.control, 1.0);
         }
         let well = Rect::new(rect.x + 6.0, rect.y + 6.0, 30.0, 30.0);
         if art.is_empty() {
@@ -126,7 +129,9 @@ impl Shell {
         let glow = self.visual(id).hover;
         let pad = 12.0;
         let text_w = 108.0;
-        paint::fill(paint.target, rect, 16.0, paint.palette.card, 1.0);
+        let bw = 2.0;
+        paint::fill(paint.target, rect, 16.0, mix(paint.palette.line, paint.palette.accent, glow), 1.0);
+        paint::fill(paint.target, rect.inset(bw), 16.0 - bw, paint.palette.card, 1.0);
         paint::clip_push(paint.target, rect);
         let icon_box = Rect::new(
             rect.x + pad,
@@ -141,14 +146,6 @@ impl Shell {
             draw_fit(paint.target, &art, icon_box, px);
         }
         paint::clip_pop(paint.target);
-        paint::stroke(
-            paint.target,
-            rect,
-            16.0,
-            mix(paint.palette.line, paint.palette.accent, glow),
-            1.0,
-            3.0,
-        );
         let tx = icon_box.right() + 12.0;
         paint::text(
             paint.target,
