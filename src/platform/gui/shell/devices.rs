@@ -147,7 +147,7 @@ impl Shell {
             16.0,
             mix(paint.palette.line, paint.palette.accent, glow),
             1.0,
-            2.0,
+            3.0,
         );
         let tx = icon_box.right() + 12.0;
         paint::text(
