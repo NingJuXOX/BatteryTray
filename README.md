@@ -1,6 +1,6 @@
-# BatteryTray · 电量托盘
+<h1 align="center">BatteryTray · 电量托盘</h1>
 
-![电量托盘 logo](assets/app-source-256.png)
+<p align="center"><img src="assets/app-source-256.png" alt="电量托盘 logo" width="128"></p>
 
 一个用 Rust 写的 Windows 原生托盘程序：通过 USB HID **只读查询**无线鼠标、耳机等外设的电量，把结果显示在托盘图标和现代面板里。单文件 exe，免安装、无需 Python / .NET / WebView2 / 后台服务。
 
@@ -10,9 +10,11 @@
 
 ## 截图
 
-![设备面板](assets/shot-devices.png)
+<p align="center"><img src="assets/shot-devices.png" alt="设备面板"></p>
 
-![关于页](assets/shot-about.png)
+<p align="center"><img src="assets/shot-access.png" alt="接入页"></p>
+
+<p align="center"><img src="assets/shot-about.png" alt="关于页"></p>
 
 ---
 
