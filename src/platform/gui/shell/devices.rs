@@ -85,7 +85,7 @@ impl Shell {
         let art = self.cards[index].art.clone();
         let on = self.session.focus() == Some(self.cards[index].key.as_str());
         let id = ID_CARD + index as u32 * 10;
-        let bw = 2.0;
+        let bw = 1.0;
         if on {
             paint::fill(paint.target, rect, 8.0, paint.palette.accent, 1.0);
             paint::fill(paint.target, rect.inset(bw), 8.0 - bw, paint.palette.control, 1.0);
@@ -129,7 +129,7 @@ impl Shell {
         let glow = self.visual(id).hover;
         let pad = 12.0;
         let text_w = 108.0;
-        let bw = 2.0;
+        let bw = 1.0;
         paint::fill(paint.target, rect, 16.0, mix(paint.palette.line, paint.palette.accent, glow), 1.0);
         paint::fill(paint.target, rect.inset(bw), 16.0 - bw, paint.palette.card, 1.0);
         paint::clip_push(paint.target, rect);
