@@ -272,7 +272,7 @@ pub fn run() -> Result<()> {
     crate::platform::gui::enable_dpi_awareness();
     nwg::init().map_err(|error| BatteryTrayError::Gui(error.to_string()))?;
     if let Err(error) = nwg::Font::set_global_family("Microsoft YaHei UI") {
-        crate::diag!("设置默认字体失败：{error}");
+        crate::diag_err!("设置默认字体失败：{error}");
     }
     let queue = Arc::new(Mutex::new(VecDeque::new()));
     let busy = Arc::new(AtomicBool::new(false));
@@ -355,6 +355,7 @@ pub fn run() -> Result<()> {
         reading_cache: SharedReadingCache::default(),
         queued_manual: false,
         config_signature: Vec::new(),
+        enabled_cache: Vec::new(),
         menu_state: None,
         exit_requested: false,
         worker_count: 0,
@@ -432,10 +433,10 @@ fn launch(argument: &str) {
     match std::env::current_exe() {
         Ok(executable) => {
             if let Err(error) = Command::new(executable).arg(argument).spawn() {
-                crate::diag!("启动 {argument} 失败：{error}");
+                crate::diag_err!("启动 {argument} 失败：{error}");
             }
         }
-        Err(error) => crate::diag!("获取程序路径失败：{error}"),
+        Err(error) => crate::diag_err!("获取程序路径失败：{error}"),
     }
 }
 
@@ -621,6 +622,7 @@ struct TrayState {
     reading_cache: SharedReadingCache,
     queued_manual: bool,
     config_signature: Vec<DeviceProfile>,
+    enabled_cache: Vec<DeviceProfile>,
     /// 上一次写进菜单的（开机自启, 刷新间隔）。勾选状态没变就不必再逐项调用。
     menu_state: Option<(AutostartState, u32)>,
     exit_requested: bool,
@@ -752,15 +754,10 @@ impl TrayState {
             return;
         }
         let profiles = enabled_profiles(&load_profiles(&self.store));
-        let keys = if manual {
-            profiles
-                .iter()
-                .map(|profile| profile.key.clone())
-                .collect::<Vec<_>>()
-        } else {
-            self.policy
-                .auto_keys(profiles.iter().map(|profile| profile.key.as_str()))
-        };
+        let keys = profiles
+            .iter()
+            .map(|profile| profile.key.clone())
+            .collect::<Vec<_>>();
         if keys.is_empty() {
             self.refresh_all_visuals();
             return;
@@ -795,7 +792,7 @@ impl TrayState {
                         Some(found)
                     }
                     Err(error) => {
-                        crate::diag!("HID 枚举失败：{error}");
+                        crate::diag_err!("HID 枚举失败：{error}");
                         None
                     }
                 }
@@ -822,7 +819,7 @@ impl TrayState {
         });
         if !started {
             self.queued_manual = false;
-            crate::diag!("无法启动后台刷新任务");
+            crate::diag_err!("无法启动后台刷新任务");
         }
     }
 
@@ -852,7 +849,7 @@ impl TrayState {
                     ReadingStatus::Disabled => {}
                     _ => {
                         if self.policy.record(&reading.key, false) {
-                            crate::diag!("设备 {} 连续失败，已暂停自动刷新", reading.key);
+                            crate::diag_warn!("设备 {} 连续失败，保持轮询等待恢复", reading.key);
                         }
                     }
                 }
@@ -883,7 +880,7 @@ impl TrayState {
     /// The list follows configuration order and always has one entry per
     /// enabled device, so a subscriber never has to guess which cards to show.
     fn publish_snapshot(&mut self) {
-        let profiles = enabled_profiles(&load_profiles(&self.store));
+        let profiles = self.enabled_cache.clone();
         let readings = profiles
             .iter()
             .map(|profile| {
@@ -899,7 +896,7 @@ impl TrayState {
             readings,
         };
         if let Err(error) = snapshot::publish(self.store.directory(), &published) {
-            crate::diag!("发布读数快照失败：{error}");
+            crate::diag_err!("发布读数快照失败：{error}");
         }
     }
 
@@ -937,6 +934,7 @@ impl TrayState {
             }
         }
         let profiles = load_profiles(&self.store);
+        self.enabled_cache = enabled_profiles(&profiles);
         let visible = tray_profiles(&profiles);
         let (mut visible, dropped) = self.visible_with_receivers(visible);
         // A receiver miss that drops the icon also ends the episode, so the
@@ -1082,7 +1080,7 @@ impl TrayState {
             let slot = match TraySlot::create(index) {
                 Ok(slot) => slot,
                 Err(error) => {
-                    crate::diag!("创建托盘图标槽失败：{error}");
+                    crate::diag_err!("创建托盘图标槽失败：{error}");
                     return false;
                 }
             };
@@ -1320,7 +1318,7 @@ impl TrayState {
                 let tooltip_reading = reading.cloned().unwrap_or_else(|| {
                     Reading::new(&profile, None, ReadingStatus::Unknown, "等待首次读取")
                 });
-                compose_tooltip(&tooltip_reading, &self.policy)
+                compose_tooltip(&tooltip_reading)
             };
             // set_tip re-creates a shell tooltip every call; text usually does
             // not move, so compare first.
@@ -1338,7 +1336,7 @@ impl TrayState {
                 self.autostart = shell::autostart_state();
                 crate::diag!("{message}");
             }
-            Err(error) => crate::diag!("设置开机自启失败：{error}"),
+            Err(error) => crate::diag_err!("设置开机自启失败：{error}"),
         }
         for slot in &self.slots {
             slot.autostart
@@ -1357,7 +1355,7 @@ impl TrayState {
                     }
                 }
             }
-            Err(error) => crate::diag!("保存刷新间隔失败：{error}"),
+            Err(error) => crate::diag_err!("保存刷新间隔失败：{error}"),
         }
     }
 
@@ -1372,7 +1370,7 @@ impl TrayState {
         }
         if let Some(raw) = self.raw_handler.take() {
             if let Err(error) = nwg::unbind_raw_event_handler(&raw) {
-                crate::diag!("解除设备事件监听失败：{error}");
+                crate::diag_err!("解除设备事件监听失败：{error}");
             }
         }
         self.refresh_timer.stop();

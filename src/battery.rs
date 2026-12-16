@@ -349,13 +349,13 @@ impl<B: HidBackend> BatteryReader<B> {
                 };
                 match std::thread::Builder::new().spawn_scoped(scope, task) {
                     Ok(handle) => handles.push(handle),
-                    Err(error) => crate::diag!("无法启动设备读取线程：{error}"),
+                    Err(error) => crate::diag_err!("无法启动设备读取线程：{error}"),
                 }
             }
             for handle in handles {
                 match handle.join() {
                     Ok((index, reading)) => results[index] = Some(reading),
-                    Err(_) => crate::diag!("设备读取线程意外退出，稍后串行重试"),
+                    Err(_) => crate::diag_warn!("设备读取线程意外退出，稍后串行重试"),
                 }
             }
         });
@@ -496,7 +496,7 @@ impl<B: HidBackend> BatteryReader<B> {
         let code = self.device_error.load();
         if !is_transient_error(code) {
             if self.debug {
-                crate::diag!(
+                crate::diag_warn!(
                     "[{}] 状态 error（{}，错误码 {code}），不重试",
                     profile.key,
                     first.message
@@ -505,7 +505,7 @@ impl<B: HidBackend> BatteryReader<B> {
             return self.with_cached_percent(first);
         }
         if self.debug {
-            crate::diag!(
+            crate::diag_warn!(
                 "[{}] 状态 error（{}，错误码 {code}），重试一次",
                 profile.key,
                 first.message
@@ -522,8 +522,8 @@ impl<B: HidBackend> BatteryReader<B> {
     /// receiver keeps answering and reports the device as asleep, so the last
     /// reading is shown again with a note saying how old it is. That case is
     /// downgraded from 「离线」 to 「休眠」 as well — an idle device is not a failed
-    /// read, and it must not count towards the failure streak that pauses
-    /// automatic refreshing.
+    /// read, and it must not count towards the failure streak noted in the
+    /// log.
     fn with_cached_percent(&self, mut reading: Reading) -> Reading {
         let Ok(mut cache) = self.reading_cache.lock() else {
             return reading;

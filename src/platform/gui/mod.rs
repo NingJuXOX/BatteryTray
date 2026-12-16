@@ -207,7 +207,7 @@ pub fn enable_dpi_awareness() {
         // is called exactly once here, before any window or DC exists.
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
     {
-        crate::diag!("DPI 感知设置失败：{error}");
+        crate::diag_err!("DPI 感知设置失败：{error}");
     }
 }
 

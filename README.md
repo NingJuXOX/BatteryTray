@@ -1,8 +1,18 @@
 # BatteryTray · 电量托盘
 
+![电量托盘 logo](assets/app-source-256.png)
+
 一个用 Rust 写的 Windows 原生托盘程序：通过 USB HID **只读查询**无线鼠标、耳机等外设的电量，把结果显示在托盘图标和现代面板里。单文件 exe，免安装、无需 Python / .NET / WebView2 / 后台服务。
 
 > 由 Rust + Win32 + Direct2D + DirectWrite 原生实现，是作者的第一个项目。`0.6.0` 起界面全面重构，加入了大量动画；`0.7.0` 起 UI 组件库拆分为独立仓库 [ningora](https://github.com/NingJuXOX/ningora)，以 git tag 依赖接入。问题与建议欢迎提 Issue。
+
+---
+
+## 截图
+
+![设备面板](assets/shot-devices.png)
+
+![关于页](assets/shot-about.png)
 
 ---
 

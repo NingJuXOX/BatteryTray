@@ -148,6 +148,7 @@ pub(crate) struct Shell {
     update_dialog: bool,
     update_tag: String,
     update_asset: String,
+    update_body: String,
     interval_text: String,
     low_text: String,
     name: String,
@@ -247,8 +248,9 @@ impl Shell {
             update_hint: String::new(),
             update_new: false,
             update_dialog: false,
-            update_tag: String::new(),
-            update_asset: String::new(),
+        update_tag: String::new(),
+        update_asset: String::new(),
+        update_body: String::new(),
             interval_text: "60".to_owned(),
             low_text: "20".to_owned(),
             name: String::new(),
@@ -534,6 +536,11 @@ impl Shell {
                 if let Some(hint) = result.get("hint").and_then(Value::as_str) {
                     self.update_hint = hint.to_owned();
                     self.update_new = result.get("new").and_then(Value::as_bool).unwrap_or(false);
+                    self.update_body = result
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
                     if self.update_new {
                         self.update_tag = result
                             .get("tag")
@@ -1076,6 +1083,7 @@ impl Shell {
             "exit /b 1",
             ":done",
             "start \"\" \"%BT_TARGET%\"",
+            "del \"%BT_STAGED%\" >nul 2>&1",
             "del \"%~f0\" >nul 2>&1",
             "exit /b 0",
         ];
@@ -1412,9 +1420,13 @@ impl Scene for Shell {
                     disabled: false,
                     kind: HotKind::Click,
                 });
+                let mut excerpt = self.update_body.trim().to_owned();
+                if excerpt.chars().count() > 240 {
+                    excerpt = excerpt.chars().take(240).collect::<String>() + "…";
+                }
                 let body = format!(
-                    "发现新版本 {}，当前 {}。是否下载并安装更新？",
-                    self.update_tag, self.version
+                    "发现新版本 {}，当前 {}。是否下载并安装更新？\n{}",
+                    self.update_tag, self.version, excerpt
                 );
                 widgets::dialog(
                     &mut paint,

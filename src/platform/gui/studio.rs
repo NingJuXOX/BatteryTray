@@ -181,7 +181,7 @@ pub fn run(page: &str, focus: Option<String>) -> Result<()> {
         None => {
             write_nav(store.directory(), page, focus.as_deref())?;
             if !shell::focus_window(shell::PANEL_TITLE) {
-                crate::diag!("已有界面在运行，但未能把它带到前面");
+                crate::diag_warn!("已有界面在运行，但未能把它带到前面");
             }
             return Ok(());
         }
@@ -190,7 +190,7 @@ pub fn run(page: &str, focus: Option<String>) -> Result<()> {
     // override the page this process was started with.
     if let Err(error) = fs::remove_file(store.directory().join(NAV_FILE)) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            crate::diag!("清理界面跳转文件失败：{error}");
+            crate::diag_err!("清理界面跳转文件失败：{error}");
         }
     }
     let session = Session::open(page, focus, store);
@@ -211,7 +211,7 @@ pub fn run_probe() -> Result<i32> {
     };
     if let Err(error) = fs::remove_file(store.directory().join(NAV_FILE)) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            crate::diag!("清理界面跳转文件失败：{error}");
+            crate::diag_err!("清理界面跳转文件失败：{error}");
         }
     }
     let session = Session::open("devices", None, store);
@@ -409,7 +409,7 @@ fn take_nav(host: &mut Host) -> Option<Value> {
     host.seen_nav = stamp;
     if let Err(error) = fs::remove_file(&path) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            crate::diag!("清理界面跳转文件失败：{error}");
+            crate::diag_err!("清理界面跳转文件失败：{error}");
         }
     }
     let page = value
@@ -534,6 +534,7 @@ fn update_result() -> Value {
             "new": true,
             "tag": tag,
             "asset": release.asset.unwrap_or_else(|| download_url(&tag)),
+            "body": release.body,
         })
     } else {
         json!({
@@ -595,6 +596,7 @@ fn version_tuple(text: &str) -> (u64, u64, u64) {
 struct LatestRelease {
     tag: String,
     asset: Option<String>,
+    body: String,
 }
 
 fn release_asset(body: &str, tag: &str) -> Option<String> {
@@ -639,7 +641,13 @@ fn fetch_latest_release() -> Option<LatestRelease> {
             .map(str::to_owned)
         {
             let asset = release_asset(&body, &tag);
-            return Some(LatestRelease { tag, asset });
+            let body = parsed
+                .as_ref()
+                .and_then(|value| value.get("body"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            return Some(LatestRelease { tag, asset, body });
         }
     }
     for base in [
@@ -654,6 +662,7 @@ fn fetch_latest_release() -> Option<LatestRelease> {
             return Some(LatestRelease {
                 tag: title,
                 asset: None,
+                body: String::new(),
             });
         }
     }

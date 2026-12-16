@@ -112,11 +112,30 @@ fn rotated_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Formats a diagnostic line, prints it, and appends it to the data-directory log.
+/// Formats a diagnostic line, prints it, and appends it to the data-directory
+/// log. `diag!` marks routine lines; `diag_warn!` marks anomalies that are
+/// handled; `diag_err!` marks failures. The tag is part of the line so the log
+/// stays readable at a glance.
 #[macro_export]
 macro_rules! diag {
     ($($arg:tt)*) => {{
-        let message = ::std::format!($($arg)*);
+        let message = ::std::format!("[正常] {}", ::std::format!($($arg)*));
+        $crate::log::note(&message);
+    }};
+}
+
+#[macro_export]
+macro_rules! diag_warn {
+    ($($arg:tt)*) => {{
+        let message = ::std::format!("[警告] {}", ::std::format!($($arg)*));
+        $crate::log::note(&message);
+    }};
+}
+
+#[macro_export]
+macro_rules! diag_err {
+    ($($arg:tt)*) => {{
+        let message = ::std::format!("[报错] {}", ::std::format!($($arg)*));
         $crate::log::note(&message);
     }};
 }

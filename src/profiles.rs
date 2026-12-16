@@ -644,7 +644,7 @@ pub fn load_profiles(store: &ConfigStore) -> Vec<DeviceProfile> {
     let config = store.load();
     if let Some(version) = config.get("devices_version").and_then(Value::as_u64) {
         if version > DEVICES_VERSION {
-            crate::diag!(
+            crate::diag_warn!(
                 "配置 devices_version={version} 高于本程序的 {DEVICES_VERSION}，仍按当前规则读取，未知字段会保留"
             );
         }

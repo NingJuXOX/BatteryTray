@@ -1,4 +1,3 @@
-use crate::policy::FailurePolicy;
 use crate::protocol::{Reading, ReadingStatus};
 use chrono::Local;
 use std::collections::HashSet;
@@ -56,19 +55,8 @@ pub fn clip_tooltip(text: &str) -> String {
 }
 
 /// Adds suspension information without hiding the last known reading.
-pub fn compose_tooltip(reading: &Reading, policy: &FailurePolicy) -> String {
-    if !policy.is_suspended(&reading.key) {
-        return clip_tooltip(&format_tooltip(reading));
-    }
-    let streak = policy.streak(&reading.key).max(1);
-    let note = if reading.percent.is_some() {
-        "自动刷新已暂停（左键点击手动刷新重试）".to_owned()
-    } else {
-        format!("连续失败 {streak} 次，已暂停自动刷新（左键点击手动刷新重试）")
-    };
-    let mut adjusted = reading.clone();
-    adjusted.message = note;
-    clip_tooltip(&format_tooltip(&adjusted))
+pub fn compose_tooltip(reading: &Reading) -> String {
+    clip_tooltip(&format_tooltip(reading))
 }
 
 /// What to do with one device's low-battery reminder.

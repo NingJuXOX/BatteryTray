@@ -40,7 +40,7 @@ pub fn spawn(
             // "not busy" one message late.
             drop(guard);
             if outcome.is_err() {
-                crate::diag!("后台任务异常退出");
+                crate::diag_warn!("后台任务异常退出");
             }
             sender.notice();
         });
@@ -48,7 +48,7 @@ pub fn spawn(
         Ok(_) => true,
         Err(error) => {
             reset_on_failure.store(false, Ordering::Release);
-            crate::diag!("启动后台任务失败：{error}");
+            crate::diag_err!("启动后台任务失败：{error}");
             false
         }
     }

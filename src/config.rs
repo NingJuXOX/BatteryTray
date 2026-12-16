@@ -173,7 +173,7 @@ impl ConfigStore {
             Ok(config) => config,
             Err(error) => {
                 if !self.corruption_reported.swap(true, Ordering::Relaxed) {
-                    crate::diag!("{error}");
+                    crate::diag_err!("{error}");
                 }
                 Self::normalize(Map::new())
             }
@@ -249,7 +249,7 @@ impl ConfigStore {
                 Some(target)
             }
             Err(error) => {
-                crate::diag!("备份损坏配置失败：{error}");
+                crate::diag_err!("备份损坏配置失败：{error}");
                 None
             }
         }

@@ -271,7 +271,7 @@ fn clear_startup_approved(name: &str) {
     ) {
         if let Err(error) = key.delete_value(format!("{name}.lnk")) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                crate::diag!("清除启动项状态失败：{error}");
+                crate::diag_err!("清除启动项状态失败：{error}");
             }
         }
     }

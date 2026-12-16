@@ -108,7 +108,7 @@ pub fn clear(directory: &Path) {
         match fs::remove_file(&file) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => crate::diag!("清理读数快照失败（{}）：{error}", file.display()),
+            Err(error) => crate::diag_err!("清理读数快照失败（{}）：{error}", file.display()),
         }
     }
 }

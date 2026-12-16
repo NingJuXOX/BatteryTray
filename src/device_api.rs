@@ -102,13 +102,13 @@ pub fn scan(vid: u16, pid: u16, mi: Option<i16>, passive_ms: u32) -> Value {
             let task = move || (index, scan_interface(interface, listen_ms));
             match std::thread::Builder::new().spawn_scoped(scope, task) {
                 Ok(handle) => handles.push(handle),
-                Err(error) => crate::diag!("无法启动接口扫描线程：{error}"),
+                Err(error) => crate::diag_err!("无法启动接口扫描线程：{error}"),
             }
         }
         for handle in handles {
             match handle.join() {
                 Ok((index, value)) => results[index] = Some(value),
-                Err(_) => crate::diag!("接口扫描线程意外退出"),
+                Err(_) => crate::diag_err!("接口扫描线程意外退出"),
             }
         }
     });
@@ -804,10 +804,10 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
             match serde_json::to_string_pretty(&value) {
                 Ok(body) => {
                     if let Err(error) = std::fs::write(&result_path, body) {
-                        crate::diag!("写入试读结果失败：{error}");
+                        crate::diag_err!("写入试读结果失败：{error}");
                     }
                 }
-                Err(error) => crate::diag!("试读结果无法序列化：{error}"),
+                Err(error) => crate::diag_err!("试读结果无法序列化：{error}"),
             }
         }
         return Some(emit_json(value));
@@ -899,7 +899,7 @@ fn print_help() {
 }
 
 fn fail(message: &str) -> i32 {
-    crate::diag!("错误：{message}");
+    crate::diag_err!("错误：{message}");
     1
 }
 
