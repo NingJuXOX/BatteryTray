@@ -6,6 +6,7 @@
 use super::studio::Session;
 use crate::error::{BatteryTrayError, Result};
 use crate::platform::shell::PANEL_TITLE;
+use crate::platform::sync::{NamedMutex, TRAY_MUTEX_NAME};
 use ningora::anim::{
     Indicator, TrackId, CH_FOCUS, CH_HOVER, CH_LIGHT, CH_PRESS, CH_REVEAL, FOCUS, HOVER, PRESS,
     REVEAL, THEME_ID,
@@ -198,6 +199,21 @@ pub(crate) struct Shell {
 
 pub(crate) fn run(session: Session) -> Result<()> {
     frame::run_scene(Box::new(Shell::new(session))).map_err(BatteryTrayError::Gui)
+}
+
+/// Closes the window once the tray process is gone. The panel is a separate
+/// process and learns nothing from the tray's own exit; the tray holds
+/// TRAY_MUTEX_NAME for its whole life, so the named object vanishes when that
+/// handle dies and a panel left open after the tray exits closes with it.
+fn watch_tray_liveness() {
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if !NamedMutex::exists(TRAY_MUTEX_NAME) {
+                std::process::exit(0);
+            }
+        }
+    });
 }
 
 impl Shell {
@@ -1032,28 +1048,38 @@ impl Shell {
     /// Windows lets anyone overwrite the running exe, so the script waits for
     /// the copy to succeed, then launches the fresh build. The tray runs from
     /// the same file, so it is stopped by path before the copy.
+    ///
+    /// Paths travel through environment variables and the script stays pure
+    /// ASCII: cmd.exe reads batch files in the system code page, so a UTF-8
+    /// written Chinese path would be mangled. Sleep uses ping because timeout
+    /// fails without a console, and retries are capped so a stuck swap ends in
+    /// a log line instead of looping forever.
     fn replace_executable(&mut self, staged: &str) {
         let Ok(current) = std::env::current_exe() else {
             self.raise_toast("无法定位当前程序，更新未安装。");
             return;
         };
-        let current_text = current.display().to_string();
         let script = std::env::temp_dir().join("BatteryTray-update.cmd");
         let pid = std::process::id();
-        let lines = vec![
-            "@echo off".to_owned(),
-            "setlocal enabledelayedexpansion".to_owned(),
-            format!("set \"BT_TARGET={current_text}\""),
-            format!("set \"BT_PID={pid}\""),
-            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $env:BT_TARGET -and $_.ProcessId -ne $env:BT_PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }\"".to_owned(),
-            ":retry".to_owned(),
-            format!("copy /Y \"{staged}\" \"{current_text}\" >nul 2>&1"),
-            "if errorlevel 1 (".to_owned(),
-            "  timeout /t 1 /nobreak >nul".to_owned(),
-            "  goto retry".to_owned(),
-            ")".to_owned(),
-            format!("start \"\" \"{current_text}\""),
-            format!("del /Q \"{}\" >nul 2>&1", script.display()),
+        let lines = [
+            "@echo off",
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $env:BT_TARGET -and $_.ProcessId -ne $env:BT_PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }\"",
+            "ping -n 2 127.0.0.1 >nul",
+            "set BT_TRIES=0",
+            ":retry",
+            "copy /Y \"%BT_STAGED%\" \"%BT_TARGET%\" >nul 2>&1",
+            "if not errorlevel 1 goto done",
+            "ping -n 2 127.0.0.1 >nul",
+            "set /a BT_TRIES+=1",
+            "if %BT_TRIES% LSS 60 goto retry",
+            "if not exist \"%APPDATA%\\BatteryTray\" mkdir \"%APPDATA%\\BatteryTray\"",
+            ">>\"%APPDATA%\\BatteryTray\\update.log\" echo [%DATE% %TIME%] replace failed: %BT_TARGET%",
+            "del \"%~f0\" >nul 2>&1",
+            "exit /b 1",
+            ":done",
+            "start \"\" \"%BT_TARGET%\"",
+            "del \"%~f0\" >nul 2>&1",
+            "exit /b 0",
         ];
         if std::fs::write(&script, lines.join("\r\n")).is_err() {
             self.raise_toast("无法写入更新脚本，更新未安装。");
@@ -1063,6 +1089,9 @@ impl Shell {
         const NO_WINDOW: u32 = 0x0800_0000;
         let spawned = std::process::Command::new("cmd.exe")
             .args(["/C", &script.display().to_string()])
+            .env("BT_TARGET", &current)
+            .env("BT_PID", pid.to_string())
+            .env("BT_STAGED", staged)
             .creation_flags(NO_WINDOW)
             .spawn();
         match spawned {
@@ -1095,6 +1124,7 @@ impl Scene for Shell {
         self.hwnd = hwnd;
         self.session.set_hwnd(hwnd);
         super::apply_raw_icon(hwnd);
+        watch_tray_liveness();
     }
 
     fn set_dpi(&mut self, dpi: u32) {
