@@ -87,7 +87,7 @@ impl Shell {
         let id = ID_CARD + index as u32 * 10;
         paint::fill(paint.target, rect, 8.0, paint.palette.control, 1.0);
         if on {
-            paint::stroke(paint.target, rect, 8.0, paint.palette.accent, 1.5, 1.0);
+        paint::stroke(paint.target, rect, 8.0, paint.palette.accent, 2.0, 1.0);
         }
         let well = Rect::new(rect.x + 6.0, rect.y + 6.0, 30.0, 30.0);
         if art.is_empty() {
@@ -147,7 +147,7 @@ impl Shell {
             16.0,
             mix(paint.palette.line, paint.palette.accent, glow),
             1.0,
-            1.0,
+            2.0,
         );
         let tx = icon_box.right() + 12.0;
         paint::text(
