@@ -177,6 +177,8 @@ pub(crate) struct Shell {
     focus_field: u32,
     caret: usize,
     protocol_caret: usize,
+    protocol_anchor: usize,
+    protocol_sel: Option<(usize, usize)>,
     protocol_scroll: f32,
     output_scroll: f32,
     protocol_box: Rect,
@@ -277,9 +279,11 @@ impl Shell {
             hover: 0,
             press: 0,
             focus_field: 0,
-            caret: 0,
-            protocol_caret: 0,
-            protocol_scroll: 0.0,
+        caret: 0,
+        protocol_caret: 0,
+        protocol_anchor: 0,
+        protocol_sel: None,
+        protocol_scroll: 0.0,
             output_scroll: 0.0,
             protocol_box: Rect::new(0.0, 0.0, 0.0, 0.0),
             output_box: Rect::new(0.0, 0.0, 0.0, 0.0),
@@ -1184,6 +1188,20 @@ impl Scene for Shell {
 
     fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         self.pointer = (x, y);
+        if self.press == ID_PROTOCOL && self.focus_field == ID_PROTOCOL && self.protocol_box.contains(x, y) {
+            let local_x = x - self.protocol_box.x - 10.0;
+            let local_y = y - self.protocol_box.y - 10.0 + self.protocol_scroll;
+            let caret = paint::area_hit(
+                &self.protocol,
+                (self.protocol_box.w - 20.0).max(8.0),
+                local_x,
+                local_y,
+            );
+            self.protocol_caret = caret;
+            self.protocol_sel = Some((self.protocol_anchor.min(caret), self.protocol_anchor.max(caret)));
+            self.reveal_protocol_caret();
+            return true;
+        }
         let next = self.hit_at(x, y).unwrap_or(0);
         if next == self.hover {
             return false;
@@ -1222,6 +1240,8 @@ impl Scene for Shell {
                 local_x,
                 local_y,
             );
+            self.protocol_anchor = self.protocol_caret;
+            self.protocol_sel = None;
         } else if id == ID_NAME || id == ID_INTERVAL || id == ID_LOW || id == ID_ACCENT_HEX {
             self.focus_field = id;
             self.keyboard_focus = false;
@@ -1237,6 +1257,9 @@ impl Scene for Shell {
             };
         } else if id != 0 && id != ID_STEPPER && id != ID_OUTPUT {
             self.focus_field = 0;
+        }
+        if id != ID_PROTOCOL {
+            self.protocol_sel = None;
         }
         true
     }
@@ -1273,6 +1296,28 @@ impl Scene for Shell {
     fn key(&mut self, vk: u16, _shift: bool) -> bool {
         if matches!(vk, 0x25 | 0x27 | 0x24 | 0x23) {
             return self.move_caret(vk);
+        }
+        if vk == 0x41 && ctrl_down() && self.focus_field == ID_PROTOCOL {
+            let len = self.protocol.chars().count();
+            self.protocol_sel = Some((0, len));
+            self.protocol_caret = len;
+            self.reveal_protocol_caret();
+            return true;
+        }
+        if vk == 0x43 && ctrl_down() && self.focus_field == ID_PROTOCOL {
+            if let Some((a, b)) = self.protocol_sel {
+                let chars: Vec<char> = self.protocol.chars().collect();
+                let text: String = chars
+                    .iter()
+                    .skip(a)
+                    .take(b.saturating_sub(a).min(chars.len().saturating_sub(a)))
+                    .copied()
+                    .collect();
+                if !text.is_empty() {
+                    clipboard::copy(&text);
+                }
+            }
+            return true;
         }
         if vk == 0x1B {
             if self.update_dialog {
