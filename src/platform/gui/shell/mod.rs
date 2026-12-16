@@ -16,6 +16,7 @@ use ningora::frame::{self, Scene};
 use ningora::geom::{mix, Rect};
 use ningora::interact::{Glyph, Hot, HotKind, Role, Visual};
 use ningora::paint::{self, Fonts};
+use ningora::text_edit::{self, TextEdit};
 use ningora::theme::{Theme, ThemeMode, ACCENTS};
 use ningora::widgets;
 use serde_json::{json, Map, Value};
@@ -163,7 +164,7 @@ pub(crate) struct Shell {
     expected: String,
     driver: String,
     protocol: String,
-    output: String,
+    edit: TextEdit,
     method: String,
     step: u8,
     candidates: Vec<Candidate>,
@@ -176,13 +177,6 @@ pub(crate) struct Shell {
     press: u32,
     focus_field: u32,
     caret: usize,
-    protocol_caret: usize,
-    protocol_anchor: usize,
-    protocol_sel: Option<(usize, usize)>,
-    protocol_scroll: f32,
-    output_scroll: f32,
-    protocol_box: Rect,
-    output_box: Rect,
     pointer: (f32, f32),
     keyboard_focus: bool,
     scroll: f32,
@@ -267,7 +261,7 @@ impl Shell {
             expected: String::new(),
             driver: String::new(),
             protocol: String::new(),
-            output: String::new(),
+            edit: TextEdit::new(),
             method: "ai".to_owned(),
             step: 0,
             candidates: Vec::new(),
@@ -279,14 +273,7 @@ impl Shell {
             hover: 0,
             press: 0,
             focus_field: 0,
-        caret: 0,
-        protocol_caret: 0,
-        protocol_anchor: 0,
-        protocol_sel: None,
-        protocol_scroll: 0.0,
-            output_scroll: 0.0,
-            protocol_box: Rect::new(0.0, 0.0, 0.0, 0.0),
-            output_box: Rect::new(0.0, 0.0, 0.0, 0.0),
+            caret: 0,
             pointer: (0.0, 0.0),
             keyboard_focus: false,
             scroll: 0.0,
@@ -457,6 +444,11 @@ impl Shell {
                 }
             }
         }
+        if let Some(line) = value.get("line").and_then(Value::as_str) {
+            if !line.is_empty() {
+                self.raise_toast(line);
+            }
+        }
         let message = value
             .get("message")
             .and_then(Value::as_str)
@@ -471,8 +463,14 @@ impl Shell {
     }
 
     fn raise_toast(&mut self, message: &str) {
+        self.show_toast(message, Duration::from_millis(2400));
+    }
+
+    /// Shows a toast that stays for `life`, waking the reveal animation so it is
+    /// actually painted. Long jobs use this for their progress message.
+    fn show_toast(&mut self, message: &str, life: Duration) {
         self.toast = message.to_owned();
-        self.toast_until = Instant::now() + Duration::from_millis(2400);
+        self.toast_until = Instant::now() + life;
         self.anim
             .set_goal(TrackId::new(TOAST_ID, CH_REVEAL), 1.0, REVEAL);
     }
@@ -516,8 +514,7 @@ impl Shell {
         let value = self.session.call(op, args);
         if let Some(id) = value.get("job").and_then(Value::as_u64) {
             self.job = Some(id);
-            self.toast = "正在读取…".to_owned();
-            self.toast_until = Instant::now() + std::time::Duration::from_secs(30);
+            self.show_toast("正在读取…", Duration::from_secs(30));
             return;
         }
         self.note(&value);
@@ -565,6 +562,12 @@ impl Shell {
                     self.pending = Pending::ReplaceExe(path.to_owned());
                 }
                 self.note(result);
+                if self.toast == "正在读取…" {
+                    self.toast_until = Instant::now();
+                }
+            }
+            if self.toast == "正在读取…" {
+                self.toast_until = Instant::now();
             }
         } else if value.get("ok").and_then(Value::as_bool) == Some(false) {
             self.job = None;
@@ -705,10 +708,7 @@ impl Shell {
                 let url = self.update_asset.clone();
                 self.close_update_dialog();
                 if !url.is_empty() {
-                    self.toast = "正在下载新版本…".to_owned();
-                    self.toast_until = Instant::now() + Duration::from_secs(300);
-                    self.anim
-                        .set_goal(TrackId::new(TOAST_ID, CH_REVEAL), 1.0, REVEAL);
+                    self.show_toast("正在下载新版本…", Duration::from_secs(300));
                     let mut args = Map::new();
                     args.insert("url".to_owned(), json!(url));
                     args.insert("tag".to_owned(), json!(tag));
@@ -1019,15 +1019,13 @@ impl Shell {
     }
 
     fn clear_areas(&mut self) {
-        self.protocol_box = Rect::new(0.0, 0.0, 0.0, 0.0);
-        self.output_box = Rect::new(0.0, 0.0, 0.0, 0.0);
+        self.edit.hide();
     }
 
     fn pull_edits(&mut self) {}
 
     fn push_protocol(&mut self) {
-        self.protocol_caret = self.protocol.chars().count();
-        self.protocol_scroll = 0.0;
+        self.edit.reset(&self.protocol);
     }
 
     fn theme_settled(&self) -> bool {
@@ -1036,12 +1034,6 @@ impl Shell {
     }
 
     fn move_caret(&mut self, vk: u16) -> bool {
-        if self.focus_field == ID_PROTOCOL {
-            let len = self.protocol.chars().count();
-            self.protocol_caret = widgets::caret_step(self.protocol_caret, len, vk);
-            self.reveal_protocol_caret();
-            return true;
-        }
         if !matches!(
             self.focus_field,
             ID_NAME | ID_INTERVAL | ID_LOW | ID_ACCENT_HEX
@@ -1188,18 +1180,10 @@ impl Scene for Shell {
 
     fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         self.pointer = (x, y);
-        if self.press == ID_PROTOCOL && self.focus_field == ID_PROTOCOL && self.protocol_box.contains(x, y) {
-            let local_x = x - self.protocol_box.x - 10.0;
-            let local_y = y - self.protocol_box.y - 10.0 + self.protocol_scroll;
-            let caret = paint::area_hit(
-                &self.protocol,
-                (self.protocol_box.w - 20.0).max(8.0),
-                local_x,
-                local_y,
-            );
-            self.protocol_caret = caret;
-            self.protocol_sel = Some((self.protocol_anchor.min(caret), self.protocol_anchor.max(caret)));
-            self.reveal_protocol_caret();
+        if self.press == ID_PROTOCOL
+            && self.focus_field == ID_PROTOCOL
+            && self.edit.drag(&self.protocol, x, y)
+        {
             return true;
         }
         let next = self.hit_at(x, y).unwrap_or(0);
@@ -1232,16 +1216,7 @@ impl Scene for Shell {
         if id == ID_PROTOCOL {
             self.focus_field = id;
             self.keyboard_focus = false;
-            let local_x = x - self.protocol_box.x - 10.0;
-            let local_y = y - self.protocol_box.y - 10.0 + self.protocol_scroll;
-            self.protocol_caret = paint::area_hit(
-                &self.protocol,
-                (self.protocol_box.w - 20.0).max(8.0),
-                local_x,
-                local_y,
-            );
-            self.protocol_anchor = self.protocol_caret;
-            self.protocol_sel = None;
+            self.edit.click(&self.protocol, x, y);
         } else if id == ID_NAME || id == ID_INTERVAL || id == ID_LOW || id == ID_ACCENT_HEX {
             self.focus_field = id;
             self.keyboard_focus = false;
@@ -1259,7 +1234,7 @@ impl Scene for Shell {
             self.focus_field = 0;
         }
         if id != ID_PROTOCOL {
-            self.protocol_sel = None;
+            self.edit.clear_selection();
         }
         true
     }
@@ -1280,44 +1255,20 @@ impl Scene for Shell {
     fn wheel(&mut self, delta: i32) {
         let step = if delta > 0 { -48.0 } else { 48.0 };
         let (x, y) = self.pointer;
-        if self.protocol_box.contains(x, y) {
-            let max = area_max_scroll(&self.protocol, self.protocol_box);
-            self.protocol_scroll = (self.protocol_scroll + step).clamp(0.0, max);
-            return;
-        }
-        if self.output_box.contains(x, y) {
-            let max = area_max_scroll(&self.output, self.output_box);
-            self.output_scroll = (self.output_scroll + step).clamp(0.0, max);
+        if self.edit.wheel(&self.protocol, x, y, delta) {
             return;
         }
         self.scroll = (self.scroll + step).clamp(0.0, self.max_scroll);
     }
 
-    fn key(&mut self, vk: u16, _shift: bool) -> bool {
+    fn key(&mut self, vk: u16, shift: bool) -> bool {
+        if self.focus_field == ID_PROTOCOL
+            && self.edit.key(&mut self.protocol, vk, shift, ctrl_down())
+        {
+            return true;
+        }
         if matches!(vk, 0x25 | 0x27 | 0x24 | 0x23) {
             return self.move_caret(vk);
-        }
-        if vk == 0x41 && ctrl_down() && self.focus_field == ID_PROTOCOL {
-            let len = self.protocol.chars().count();
-            self.protocol_sel = Some((0, len));
-            self.protocol_caret = len;
-            self.reveal_protocol_caret();
-            return true;
-        }
-        if vk == 0x43 && ctrl_down() && self.focus_field == ID_PROTOCOL {
-            if let Some((a, b)) = self.protocol_sel {
-                let chars: Vec<char> = self.protocol.chars().collect();
-                let text: String = chars
-                    .iter()
-                    .skip(a)
-                    .take(b.saturating_sub(a).min(chars.len().saturating_sub(a)))
-                    .copied()
-                    .collect();
-                if !text.is_empty() {
-                    clipboard::copy(&text);
-                }
-            }
-            return true;
         }
         if vk == 0x1B {
             if self.update_dialog {
@@ -1333,10 +1284,6 @@ impl Scene for Shell {
         }
         if vk == 0x08 {
             self.backspace_field();
-            return true;
-        }
-        if vk == 0x56 && ctrl_down() && self.focus_field == ID_PROTOCOL {
-            self.paste_protocol();
             return true;
         }
         if vk == 0x09 {
@@ -1840,11 +1787,6 @@ fn paint_caption(raw: isize, bg: [u8; 3], ink: [u8; 3]) {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn area_max_scroll(text: &str, rect: Rect) -> f32 {
-    let content = paint::area_height(text, (rect.w - 20.0).max(8.0));
-    (content - (rect.h - 20.0)).max(0.0)
 }
 
 fn hex_color(color: [u8; 3]) -> String {

@@ -286,7 +286,7 @@ impl Shell {
 
     pub(super) fn edit_field(&mut self, ch: char) {
         if self.focus_field == ID_PROTOCOL {
-            self.insert_protocol(ch);
+            self.edit.insert(&mut self.protocol, ch);
             return;
         }
         if self.focus_field == ID_ACCENT_HEX && !ch.is_ascii_hexdigit() {
@@ -330,7 +330,7 @@ impl Shell {
 
     pub(super) fn backspace_field(&mut self) {
         if self.focus_field == ID_PROTOCOL {
-            self.backspace_protocol();
+            self.edit.backspace(&mut self.protocol);
             return;
         }
         let text = match self.focus_field {

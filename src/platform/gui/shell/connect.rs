@@ -13,7 +13,6 @@ impl Shell {
         };
         let (left, inner_w) = centered_column(card, column);
         let top = card.y + if editing { 20.0 } else { 84.0 };
-        self.output_box = Rect::new(0.0, 0.0, 0.0, 0.0);
         if editing {
             self.paint_edit_step(paint, card, left, inner_w, top);
         } else {
@@ -134,7 +133,7 @@ impl Shell {
             paint.palette.muted,
             1.0,
         );
-        self.protocol_box = Rect::new(0.0, 0.0, 0.0, 0.0);
+        self.edit.hide();
         self.max_scroll = 0.0;
     }
 
@@ -184,7 +183,7 @@ impl Shell {
         }
         paint::clip_pop(paint.target);
         self.max_scroll = (y - (bottom - top)).max(0.0);
-        self.protocol_box = Rect::new(0.0, 0.0, 0.0, 0.0);
+        self.edit.hide();
         self.paint_footer(
             paint,
             card,
@@ -231,7 +230,7 @@ impl Shell {
         top: f32,
     ) {
         self.paint_identity(paint, left, top, inner_w);
-        self.protocol_box = Rect::new(0.0, 0.0, 0.0, 0.0);
+        self.edit.hide();
         self.max_scroll = 0.0;
         self.paint_footer(
             paint,
@@ -394,109 +393,19 @@ impl Shell {
         row + 42.0
     }
 
+    /// Draws the protocol editor. Caret, drag selection, clipboard and scroll
+    /// live in the shared `TextEdit` component; this only wires the value in.
     pub(super) fn paint_protocol_box(&mut self, paint: &mut widgets::Paint<'_>, rect: Rect) {
-        let caret = if self.focus_field == ID_PROTOCOL {
-            Some(self.protocol_caret)
-        } else {
-            None
-        };
-        let _height = widgets::text_area(
+        let focused = self.focus_field == ID_PROTOCOL;
+        let visual = self.visual(ID_PROTOCOL);
+        let _height = text_edit::text_area(
             paint,
             rect,
             &self.protocol,
-            self.protocol_scroll,
-            caret,
-            self.visual(ID_PROTOCOL),
+            &mut self.edit,
+            focused,
+            visual,
             Some(ID_PROTOCOL),
         );
-        self.protocol_box = rect;
-        if let Some((a, b)) = self.protocol_sel {
-            if b > a {
-                let width = (rect.w - 20.0).max(40.0);
-                let end = b.min(a + 4000);
-                let mut groups: Vec<(f32, f32, f32)> = Vec::new();
-                for i in a..end {
-                    let (x, y) = paint::area_caret(&self.protocol, width, i);
-                    let (nx, _) = paint::area_caret(&self.protocol, width, i + 1);
-                    let w = (nx - x).max(6.0);
-                    if let Some(last) = groups.last_mut() {
-                        if (last.0 - y).abs() < 1.0 {
-                            last.1 = last.1.min(x);
-                            last.2 = last.2.max(x + w);
-                            continue;
-                        }
-                    }
-                    groups.push((y, x, x + w));
-                }
-                paint::clip_push(paint.target, rect);
-                for (y, minx, maxx) in groups {
-                    paint::fill(
-                        paint.target,
-                        Rect::new(
-                            rect.x + 10.0 + minx,
-                            rect.y + 10.0 + y - self.protocol_scroll,
-                            maxx - minx,
-                            18.0,
-                        ),
-                        2.0,
-                        self.theme.accent,
-                        0.3,
-                    );
-                }
-                paint::clip_pop(paint.target);
-            }
-        }
-    }
-
-    pub(super) fn insert_protocol(&mut self, ch: char) {
-        self.delete_selection();
-        self.protocol_caret = widgets::caret_insert(&mut self.protocol, self.protocol_caret, ch);
-        self.reveal_protocol_caret();
-    }
-
-    pub(super) fn delete_selection(&mut self) {
-        if let Some((a, b)) = self.protocol_sel.take() {
-            if b > a {
-                let chars: Vec<char> = self.protocol.chars().collect();
-                let mut out = String::with_capacity(chars.len().saturating_sub(b - a));
-                for (i, ch) in chars.iter().enumerate() {
-                    if i < a || i >= b {
-                        out.push(*ch);
-                    }
-                }
-                self.protocol = out;
-                self.protocol_caret = a;
-            }
-        }
-    }
-
-    pub(super) fn backspace_protocol(&mut self) {
-        self.delete_selection();
-        self.protocol_caret = widgets::caret_backspace(&mut self.protocol, self.protocol_caret);
-        self.reveal_protocol_caret();
-    }
-
-    pub(super) fn reveal_protocol_caret(&mut self) {
-        let width = (self.protocol_box.w - 20.0).max(40.0);
-        let (_x, y) = paint::area_caret(&self.protocol, width, self.protocol_caret);
-        let view = (self.protocol_box.h - 20.0).max(20.0);
-        if y < self.protocol_scroll {
-            self.protocol_scroll = y;
-        } else if y + 20.0 > self.protocol_scroll + view {
-            self.protocol_scroll = y + 20.0 - view;
-        }
-    }
-
-    pub(super) fn paste_protocol(&mut self) {
-        self.delete_selection();
-        let Some(text) = clipboard::text() else {
-            return;
-        };
-        for ch in text.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            self.insert_protocol(ch);
-        }
     }
 }
