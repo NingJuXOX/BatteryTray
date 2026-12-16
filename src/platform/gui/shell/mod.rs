@@ -206,12 +206,10 @@ pub(crate) fn run(session: Session) -> Result<()> {
 /// TRAY_MUTEX_NAME for its whole life, so the named object vanishes when that
 /// handle dies and a panel left open after the tray exits closes with it.
 fn watch_tray_liveness() {
-    std::thread::spawn(|| {
-        loop {
-            std::thread::sleep(Duration::from_millis(500));
-            if !NamedMutex::exists(TRAY_MUTEX_NAME) {
-                std::process::exit(0);
-            }
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_millis(500));
+        if !NamedMutex::exists(TRAY_MUTEX_NAME) {
+            std::process::exit(0);
         }
     });
 }

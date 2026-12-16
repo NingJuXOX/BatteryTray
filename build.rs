@@ -34,9 +34,8 @@ fn main() {
 fn windres_icon() -> Result<(), String> {
     let windres = std::env::var("WINDRES").unwrap_or_else(|_| "windres".to_string());
     let ico = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.ico");
-    let out_dir = std::path::PathBuf::from(
-        std::env::var("OUT_DIR").map_err(|error| error.to_string())?,
-    );
+    let out_dir =
+        std::path::PathBuf::from(std::env::var("OUT_DIR").map_err(|error| error.to_string())?);
     let rc = out_dir.join("batterytray.rc");
     let res = out_dir.join("batterytray.res");
     std::fs::write(&rc, format!("1 ICON \"{}\"\n", ico.display())).map_err(|e| e.to_string())?;

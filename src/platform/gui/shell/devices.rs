@@ -88,7 +88,13 @@ impl Shell {
         let bw = 1.0;
         if on {
             paint::fill(paint.target, rect, 8.0, paint.palette.accent, 1.0);
-            paint::fill(paint.target, rect.inset(bw), 8.0 - bw, paint.palette.control, 1.0);
+            paint::fill(
+                paint.target,
+                rect.inset(bw),
+                8.0 - bw,
+                paint.palette.control,
+                1.0,
+            );
         } else {
             paint::fill(paint.target, rect, 8.0, paint.palette.control, 1.0);
         }
@@ -130,8 +136,20 @@ impl Shell {
         let pad = 12.0;
         let text_w = 108.0;
         let bw = 1.0;
-        paint::fill(paint.target, rect, 16.0, mix(paint.palette.line, paint.palette.accent, glow), 1.0);
-        paint::fill(paint.target, rect.inset(bw), 16.0 - bw, paint.palette.card, 1.0);
+        paint::fill(
+            paint.target,
+            rect,
+            16.0,
+            mix(paint.palette.line, paint.palette.accent, glow),
+            1.0,
+        );
+        paint::fill(
+            paint.target,
+            rect.inset(bw),
+            16.0 - bw,
+            paint.palette.card,
+            1.0,
+        );
         paint::clip_push(paint.target, rect);
         let icon_box = Rect::new(
             rect.x + pad,
@@ -157,7 +175,12 @@ impl Shell {
         );
         widgets::battery_vertical(
             paint,
-            Rect::new(tx, rect.y + pad + 34.0, text_w + 12.0, rect.h - 2.0 * pad - 46.0),
+            Rect::new(
+                tx,
+                rect.y + pad + 34.0,
+                text_w + 12.0,
+                rect.h - 2.0 * pad - 46.0,
+            ),
             percent,
             charging,
         );
