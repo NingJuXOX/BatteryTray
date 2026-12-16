@@ -155,9 +155,9 @@ impl Shell {
             paint.palette.text,
             1.0,
         );
-        widgets::battery_indicator(
+        widgets::battery_vertical(
             paint,
-            Rect::new(tx, rect.y + pad + 30.0, text_w + 12.0, 24.0),
+            Rect::new(tx, rect.y + pad + 34.0, text_w + 12.0, rect.h - 2.0 * pad - 46.0),
             percent,
             charging,
         );
