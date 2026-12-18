@@ -141,6 +141,9 @@ impl Shell {
         if self.focus_field == ID_ACCENT_HEX && !ch.is_ascii_hexdigit() {
             return;
         }
+        if self.focus_field == ID_NAME {
+            self.name_auto = false;
+        }
         let text = match self.focus_field {
             ID_NAME => &mut self.name,
             ID_INTERVAL => &mut self.interval_text,
@@ -177,6 +180,9 @@ impl Shell {
         if self.focus_field == ID_PROTOCOL {
             self.edit.backspace(&mut self.protocol);
             return;
+        }
+        if self.focus_field == ID_NAME {
+            self.name_auto = false;
         }
         let text = match self.focus_field {
             ID_NAME => &mut self.name,

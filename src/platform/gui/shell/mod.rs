@@ -156,6 +156,7 @@ pub(crate) struct Shell {
     autostart: String,
     notify: bool,
     notify_devices: std::collections::HashMap<String, bool>,
+
     notify_form: bool,
     update_hint: String,
     update_new: bool,
@@ -166,6 +167,8 @@ pub(crate) struct Shell {
     interval_text: String,
     low_text: String,
     name: String,
+    /// 名字是程序自动填的（候选设备名或 JSON 的 name），用户手动改过后为 false。
+    name_auto: bool,
     icon: String,
     icon_path: String,
     tray_icon: String,
@@ -252,6 +255,7 @@ impl Shell {
             autostart: String::new(),
             notify: true,
             notify_devices: std::collections::HashMap::new(),
+
             notify_form: true,
             update_hint: String::new(),
             update_new: false,
@@ -262,6 +266,7 @@ impl Shell {
             interval_text: "60".to_owned(),
             low_text: "20".to_owned(),
             name: String::new(),
+            name_auto: false,
             icon: "mouse".to_owned(),
             icon_path: String::new(),
             tray_icon: "mouse".to_owned(),
@@ -383,6 +388,7 @@ impl Shell {
         let Some(card) = self.cards.iter().find(|card| card.key == focus) else {
             if focus.is_empty() {
                 self.name.clear();
+                self.name_auto = false;
                 self.icon = "mouse".to_owned();
                 self.icon_path.clear();
                 self.tray_icon = "mouse".to_owned();
@@ -396,6 +402,7 @@ impl Shell {
             return;
         };
         self.name = card.name.clone();
+        self.name_auto = false;
         self.icon = if card.icon.is_empty() {
             "mouse".to_owned()
         } else {
@@ -581,6 +588,10 @@ impl Shell {
                     self.pending = Pending::ReplaceExe(path.to_owned());
                 }
                 self.note(result);
+                if result.get("saved").and_then(Value::as_bool) == Some(true) {
+                    // 保存成功就回设备页，新卡片当场可见。
+                    self.show_page("devices");
+                }
                 if self.toast == "正在读取…" {
                     self.toast_until = Instant::now();
                 }
@@ -591,6 +602,20 @@ impl Shell {
         } else if value.get("ok").and_then(Value::as_bool) == Some(false) {
             self.job = None;
             self.note(&value);
+        }
+    }
+
+    /// JSON 导入时名字框空着（或还是上次自动填的）就取 JSON 的 name，省得再手打一遍。
+    fn adopt_json_name(&mut self) {
+        if !self.name.is_empty() && !self.name_auto {
+            return;
+        }
+        let Some(name) = json_device_name(&self.protocol) else {
+            return;
+        };
+        if self.name != name {
+            self.name = name;
+            self.name_auto = true;
         }
     }
 
@@ -619,6 +644,11 @@ impl Shell {
             self.hits.clear();
             self.hover = 0;
             self.press = 0;
+            if page == "settings" {
+                // 更新结果不缓存：进设置页就现拉一次 release 对比。
+                self.update_hint.clear();
+                self.call("check_update", Map::new());
+            }
         }
         self.session.set_page(page);
     }
@@ -750,6 +780,10 @@ impl Shell {
                 if self.step == 1 {
                     self.accept_pick();
                 }
+                if self.step == 2 {
+                    // 不点「试读」直接「下一步」也要把 JSON 里的名字带过去。
+                    self.adopt_json_name();
+                }
                 self.step = self.step.saturating_add(1).min(3);
                 self.scroll.offset = 0.0;
             }
@@ -769,6 +803,7 @@ impl Shell {
                 self.scroll.offset = 0.0;
             }
             ID_TEST => {
+                self.adopt_json_name();
                 let args = self.form();
                 self.call("test", args);
             }
@@ -779,6 +814,7 @@ impl Shell {
             ID_SAVE => {
                 // Save is gated behind a test-read: proved saves go straight
                 // through, a failed read asks the user in a dialog.
+                self.adopt_json_name();
                 let args = self.form();
                 self.pending = Pending::SaveAfterTest(args.clone());
                 self.call("test", args);
@@ -882,8 +918,9 @@ impl Shell {
         let pid = item.pid;
         let name = item.name.clone();
         let evidence = item.evidence.clone();
-        if self.name.is_empty() {
+        if self.name.is_empty() || self.name_auto {
             self.name = name;
+            self.name_auto = true;
         }
         self.evidence = evidence;
         // The protocol box stays empty until the user pastes their own JSON;
@@ -1148,6 +1185,21 @@ impl Scene for Shell {
         matches!(self.hover, ID_NAME | ID_INTERVAL | ID_LOW | ID_ACCENT_HEX | ID_PROTOCOL)
     }
 
+    fn ime_caret(&self) -> Option<Rect> {
+        if self.focus_field == 0 {
+            return None;
+        }
+        if self.focus_field == ID_PROTOCOL {
+            return self.edit.caret_rect(&self.protocol);
+        }
+        let rect = self.hits.iter().find(|hot| hot.id == self.focus_field)?.rect;
+        let text = field_value(self, self.focus_field);
+        let index = self.caret.min(text.chars().count());
+        let x = rect.x + 12.0 + paint::text_prefix_width(text, index);
+        let top = rect.y + 8.0;
+        Some(Rect::new(x, top, 1.5, (rect.h - 16.0).max(12.0)))
+    }
+
     fn dark_caption(&self) -> bool {
         // palette.dark flips at 0.5. Reporting that mid-fade makes DWM
         // restyle the frame once, in the middle of the crossfade.
@@ -1354,9 +1406,17 @@ impl Scene for Shell {
                         .push(Hot { id: Self::dialog_plate_id(kind), rect: plate, disabled: false, kind: HotKind::Click });
                     let body = match kind {
                         DialogKind::Update => {
-                            let mut excerpt = self.update_body.trim().to_owned();
-                            if excerpt.chars().count() > 240 {
-                                excerpt = excerpt.chars().take(240).collect::<String>() + "…";
+                            // 只取 release 概述段（首段纯文本）；完整变更留在 release 页。
+                            let mut excerpt = self
+                                .update_body
+                                .split("\n\n")
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .replace('`', "")
+                                .to_owned();
+                            if excerpt.chars().count() > 140 {
+                                excerpt = excerpt.chars().take(140).collect::<String>() + "…";
                             }
                             format!("发现新版本 {}，当前 {}。是否下载并安装更新？\n{}", self.update_tag, self.version, excerpt)
                         }
@@ -1439,7 +1499,8 @@ impl Scene for Shell {
     }
 
     fn needs_flush(&self) -> bool {
-        !matches!(self.pending, Pending::None)
+        // SaveAfterTest waits for poll_job (the save gate); flush must not eat it.
+        !matches!(self.pending, Pending::None | Pending::SaveAfterTest(_))
     }
 
     fn flush(&mut self) {
@@ -1958,9 +2019,20 @@ impl Shell {
     }
 }
 
+/// 从粘贴的协议 JSON 里取顶层 `name`；空串、非字符串或缺字段都算没有。
+pub(super) fn json_device_name(text: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(text).ok()?;
+    let name = value.get("name").and_then(Value::as_str)?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{centered_column, fitted_rect, image_key, summary_line, ICON_KINDS};
+    use super::{centered_column, fitted_rect, image_key, json_device_name, summary_line, ICON_KINDS};
     use ningora::geom::Rect;
 
     #[test]
@@ -2015,6 +2087,18 @@ mod tests {
         assert_eq!(summary_line(3, now - 5 * 60_000, false), "第 3 次发布 · 5 分钟前");
         // A clock that went backwards must clamp to zero instead of a huge age.
         assert_eq!(summary_line(3, now + 10_000, false), "第 3 次发布 · 刚刚");
+    }
+
+    #[test]
+    fn json_device_name_reads_only_a_nonempty_top_level_name() {
+        assert_eq!(json_device_name(r#"{"name":"VK M5","protocol":"hid_exchange"}"#), Some("VK M5".to_owned()));
+        assert_eq!(json_device_name(r#"{"name":"  VK M5  "}"#), Some("VK M5".to_owned()));
+        assert_eq!(json_device_name(r#"{"name":""}"#), None);
+        assert_eq!(json_device_name(r#"{"name":"   "}"#), None);
+        assert_eq!(json_device_name(r#"{"name":42}"#), None);
+        assert_eq!(json_device_name(r#"{"protocol":"hid_exchange"}"#), None);
+        assert_eq!(json_device_name("not json"), None);
+        assert_eq!(json_device_name(""), None);
     }
 
     #[test]

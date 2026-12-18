@@ -817,11 +817,15 @@ fn prompt_for(host: &Host, args: &Map<String, Value>) -> Value {
 fn save_device(host: &mut Host, args: &Map<String, Value>) -> Value {
     let profile = match compose(host, args) {
         Ok(profile) => profile,
-        Err(error) => return fail(error),
+        Err(error) => {
+            crate::diag_warn!("保存未落盘：{error}");
+            return fail(error);
+        }
     };
     let mut profiles = load_profiles(&host.store);
     let errors = validate_profile(&profile);
     if !errors.is_empty() {
+        crate::diag_warn!("保存未落盘：{}: {errors:?}", profile.key);
         return fail(errors.join("\n"));
     }
     if let Some(slot) = profiles.iter_mut().find(|item| item.key == profile.key) {
@@ -833,6 +837,7 @@ fn save_device(host: &mut Host, args: &Map<String, Value>) -> Value {
     }
     match save_profiles(&host.store, &profiles) {
         Ok(_) => {
+            crate::diag!("saved {}", profile.key);
             let notify = arg_bool(args, "notify").unwrap_or(true);
             let mut config = host.store.load();
             let mut map = config
@@ -844,8 +849,11 @@ fn save_device(host: &mut Host, args: &Map<String, Value>) -> Value {
             config.insert("notify_devices".to_owned(), Value::from(map));
             drop(host.store.save(config));
             host.focus = Some(profile.key.clone());
-            host.page = "connect".to_owned();
-            ok_state(host, "已保存。托盘下一次刷新会用到。")
+            let mut value = ok_state(host, "已保存。托盘下一次刷新会用到。");
+            value
+                .as_object_mut()
+                .map(|map| map.insert("saved".to_owned(), Value::from(true)));
+            value
         }
         Err(error) => fail(format!("保存失败：{error}")),
     }
@@ -854,12 +862,18 @@ fn save_device(host: &mut Host, args: &Map<String, Value>) -> Value {
 fn compose(host: &Host, args: &Map<String, Value>) -> std::result::Result<DeviceProfile, String> {
     let profiles = load_profiles(&host.store);
     let key = arg_str(args, "key");
-    let name = arg_str(args, "name");
+    let json_text = arg_str(args, "json");
+    let mut name = arg_str(args, "name");
+    if name.is_empty() {
+        name = serde_json::from_str::<Value>(&json_text)
+            .ok()
+            .and_then(|value| value.get("name").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
+    }
     if name.is_empty() {
         return Err("请先填写设备名。".to_owned());
     }
     let existing = profiles.iter().find(|item| item.key == key && !key.is_empty());
-    let json_text = arg_str(args, "json");
     let mut profile = if json_text.is_empty() {
         match existing {
             Some(seed) => seed.clone(),
