@@ -8,12 +8,21 @@
 //! separate devices is what made the picker show the same receiver many times.
 
 use crate::battery::HidInterface;
-use crate::platform::hid::enumerate_hid;
+use crate::descriptor::profile_from_standard_battery;
+use crate::platform::hid::{enumerate_hid, standard_battery_fields};
 use crate::profiles::{custom_profile, DeviceProfile};
 use crate::Result;
 
 /// Maximum number of interfaces quoted in the AI prompt.
 const MAX_PROMPT_INTERFACES: usize = 8;
+
+/// A read-only candidate derived from a standard battery field in a HID report
+/// descriptor. It remains a suggestion until the live read is confirmed.
+#[derive(Debug, Clone)]
+pub struct DiscoveredBattery {
+    pub profile: DeviceProfile,
+    pub evidence: String,
+}
 
 /// One physical device with all of its HID interfaces.
 #[derive(Debug, Clone)]
@@ -43,13 +52,7 @@ impl DeviceCandidate {
     /// `fresh` marks a device that appeared after the list was opened, which is
     /// how the "unplug and replug to confirm" hint pays off.
     pub fn label(&self, fresh: bool) -> String {
-        let mut text = format!(
-            "{}    {:04X}:{:04X}    {} 个接口",
-            self.name,
-            self.vid,
-            self.pid,
-            self.interfaces.len()
-        );
+        let mut text = format!("{}    {:04X}:{:04X}    {} 个接口", self.name, self.vid, self.pid, self.interfaces.len());
         if !self.serial.is_empty() {
             text.push_str(&format!("    SN {}", self.serial));
         }
@@ -61,10 +64,7 @@ impl DeviceCandidate {
 
     /// Evidence block injected into the AI prompt.
     pub fn evidence(&self) -> String {
-        let mut lines = vec![format!(
-            "- VID/PID：0x{:04X} / 0x{:04X}",
-            self.vid, self.pid
-        )];
+        let mut lines = vec![format!("- VID/PID：0x{:04X} / 0x{:04X}", self.vid, self.pid)];
         if !self.manufacturer.is_empty() {
             lines.push(format!("- 制造商：{}", self.manufacturer));
         }
@@ -72,12 +72,7 @@ impl DeviceCandidate {
             lines.push(format!("- 序列号：{}", self.serial));
         }
         lines.push(format!("- 系统设备实例：{}", self.instance));
-        for (index, item) in self
-            .interfaces
-            .iter()
-            .take(MAX_PROMPT_INTERFACES)
-            .enumerate()
-        {
+        for (index, item) in self.interfaces.iter().take(MAX_PROMPT_INTERFACES).enumerate() {
             lines.push(format!(
                 "- 接口 {}：MI={} · Usage 0x{:04X}:0x{:04X} · Input {}B / Output {}B / Feature {}B",
                 index + 1,
@@ -90,17 +85,9 @@ impl DeviceCandidate {
             ));
         }
         if self.interfaces.len() > MAX_PROMPT_INTERFACES {
-            lines.push(format!(
-                "- 另有 {} 个接口未列出",
-                self.interfaces.len() - MAX_PROMPT_INTERFACES
-            ));
+            lines.push(format!("- 另有 {} 个接口未列出", self.interfaces.len() - MAX_PROMPT_INTERFACES));
         }
-        lines.push(format!(
-            "- 接口路径：{}",
-            self.best_interface()
-                .map(|item| item.path.clone())
-                .unwrap_or_default()
-        ));
+        lines.push(format!("- 接口路径：{}", self.best_interface().map(|item| item.path.clone()).unwrap_or_default()));
         lines.join("\n")
     }
 
@@ -109,11 +96,7 @@ impl DeviceCandidate {
         self.interfaces
             .iter()
             .find(|item| item.feature_len > 0)
-            .or_else(|| {
-                self.interfaces
-                    .iter()
-                    .find(|item| item.input_len > 0 && item.output_len > 0)
-            })
+            .or_else(|| self.interfaces.iter().find(|item| item.input_len > 0 && item.output_len > 0))
             .or_else(|| self.interfaces.first())
     }
 
@@ -141,6 +124,29 @@ impl DeviceCandidate {
         // soon as the driver changes that string.
         profile
     }
+
+    /// Asks Windows' HID parser for standard Generic Device Controls Battery
+    /// Strength fields on the present interfaces. Parser failures are skipped:
+    /// an unusual device must not hide the candidate from the normal flow.
+    pub fn standard_battery(&self, key: &str, uid: u32) -> Option<DiscoveredBattery> {
+        for (index, interface) in self.interfaces.iter().enumerate() {
+            let Ok(fields) = standard_battery_fields(&interface.path) else {
+                continue;
+            };
+            for field in fields {
+                let Some(profile) = profile_from_standard_battery(interface, &field, key, &self.name, uid) else {
+                    continue;
+                };
+                let evidence = format!(
+                    "- 自动识别（接口 {}）：{}；已填入只读候选，试读并确认真实电量后才能保存",
+                    index + 1,
+                    field.describe()
+                );
+                return Some(DiscoveredBattery { profile, evidence });
+            }
+        }
+        None
+    }
 }
 
 /// Enumerates every present HID device, grouped by physical device.
@@ -164,8 +170,7 @@ pub fn candidates() -> Result<Vec<DeviceCandidate>> {
         }
     }
     for item in &mut grouped {
-        item.interfaces
-            .sort_by_key(|interface| interface.interface_number);
+        item.interfaces.sort_by_key(|interface| interface.interface_number);
     }
     grouped.sort_by(|left, right| {
         left.name
@@ -189,17 +194,9 @@ pub fn candidates() -> Result<Vec<DeviceCandidate>> {
 fn group_key(interface: &HidInterface) -> String {
     let serial = interface.serial.trim();
     if !serial.is_empty() {
-        return format!(
-            "{:04X}:{:04X}:{serial}",
-            interface.vendor_id, interface.product_id
-        );
+        return format!("{:04X}:{:04X}:{serial}", interface.vendor_id, interface.product_id);
     }
-    format!(
-        "{:04X}:{:04X}:{}",
-        interface.vendor_id,
-        interface.product_id,
-        display_name(interface).to_lowercase()
-    )
+    format!("{:04X}:{:04X}:{}", interface.vendor_id, interface.product_id, display_name(interface).to_lowercase())
 }
 
 /// Extracts the Windows instance id: the third `#`-separated path segment.
@@ -217,10 +214,7 @@ fn display_name(interface: &HidInterface) -> String {
     if !interface.manufacturer.trim().is_empty() {
         return interface.manufacturer.trim().to_owned();
     }
-    format!(
-        "未命名设备 {:04X}:{:04X}",
-        interface.vendor_id, interface.product_id
-    )
+    format!("未命名设备 {:04X}:{:04X}", interface.vendor_id, interface.product_id)
 }
 
 #[cfg(test)]
@@ -236,30 +230,11 @@ mod tests {
 
     #[test]
     fn collections_of_one_receiver_share_a_row() {
-        let mouse = sample_interface(
-            r"\\?\hid#vid_374a&pid_a322&mi_01&col01#9&2e780d70&0&0000#{guid}",
-            0x374A,
-            0xA322,
-            "VK M5",
-            "",
-            1,
-        );
-        let vendor = sample_interface(
-            r"\\?\hid#vid_374a&pid_a322&mi_02#9&aa0cfae&0&0000#{guid}",
-            0x374A,
-            0xA322,
-            "VK M5",
-            "",
-            2,
-        );
-        let other = sample_interface(
-            r"\\?\hid#vid_374a&pid_a322&mi_00#9&other&0&0000#{guid}",
-            0x374A,
-            0xA322,
-            "Other Mouse",
-            "",
-            0,
-        );
+        let mouse =
+            sample_interface(r"\\?\hid#vid_374a&pid_a322&mi_01&col01#9&2e780d70&0&0000#{guid}", 0x374A, 0xA322, "VK M5", "", 1);
+        let vendor = sample_interface(r"\\?\hid#vid_374a&pid_a322&mi_02#9&aa0cfae&0&0000#{guid}", 0x374A, 0xA322, "VK M5", "", 2);
+        let other =
+            sample_interface(r"\\?\hid#vid_374a&pid_a322&mi_00#9&other&0&0000#{guid}", 0x374A, 0xA322, "Other Mouse", "", 0);
         assert_eq!(group_key(&mouse), group_key(&vendor));
         assert_ne!(group_key(&mouse), group_key(&other));
         let grouped = group_for_test(vec![mouse, vendor, other]);
@@ -279,14 +254,7 @@ mod tests {
         assert_ne!(group_key(&left), group_key(&right));
     }
 
-    fn sample_interface(
-        path: &str,
-        vid: u16,
-        pid: u16,
-        product: &str,
-        serial: &str,
-        interface_number: i16,
-    ) -> HidInterface {
+    fn sample_interface(path: &str, vid: u16, pid: u16, product: &str, serial: &str, interface_number: i16) -> HidInterface {
         HidInterface {
             path: path.to_owned(),
             vendor_id: vid,

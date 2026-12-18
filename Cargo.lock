@@ -425,7 +425,6 @@ dependencies = [
 [[package]]
 name = "ningora"
 version = "0.1.8"
-source = "git+https://github.com/NingJuXOX/ningora?tag=v0.1.8#f43f0b21bd63f798b805f74f41c4cbdd86ad0fb0"
 dependencies = [
  "windows",
 ]

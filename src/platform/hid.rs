@@ -1,34 +1,46 @@
+//! Windows HID backend: interface enumeration/inspection, raw Feature/Output/
+//! Input transfers, and read-only descriptor probing for standard Battery
+//! Strength fields.
+//!
+//! Implements `battery::HidBackend` / `HidDevice` with overlapped I/O and
+//! timeouts; `standard_battery_fields` feeds the add-device candidates.
+//! Cross-process locking is provided by `platform::sync`.
 use crate::battery::{HidBackend, HidDevice, HidInterface, HidLock, OpenOptions};
+use crate::descriptor::{ReportKind, StandardBatteryField};
 use crate::error::{BatteryTrayError, Result};
 use crate::platform::sync::{hid_lock_name, NamedMutex};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use windows::core::{GUID, HRESULT, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
-    HidD_GetManufacturerString, HidD_GetPreparsedData, HidD_GetProductString,
-    HidD_GetSerialNumberString, HidD_SetFeature, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS,
+    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetManufacturerString,
+    HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetFeature, HidP_Feature, HidP_GetCaps,
+    HidP_GetUsageValue, HidP_GetValueCaps, HidP_Input, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_REPORT_TYPE, HIDP_VALUE_CAPS,
     PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INVALID_FUNCTION, ERROR_IO_PENDING, ERROR_NOT_FOUND,
-    ERROR_NO_MORE_ITEMS, ERROR_OPERATION_ABORTED, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_INVALID_FUNCTION, ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS,
+    ERROR_OPERATION_ABORTED, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
 const HIDP_STATUS_SUCCESS: NTSTATUS = NTSTATUS(0x0011_0000);
 const HID_LOCK_TIMEOUT_MS: u32 = 8000;
+/// Standard HID Generic Device Controls usage page and Battery Strength usage.
+const BATTERY_USAGE_PAGE: u16 = 0x06;
+const BATTERY_USAGE: u16 = 0x20;
+/// Bound the local read-only decoder probe so malformed huge report caps cannot
+/// stall device discovery.
+const MAX_PROBE_BYTES: usize = 4096;
 /// Wait granted to the driver after a cancelled read so its buffers can be
 /// reclaimed safely. Until this expires the operation may still be in flight.
 const CANCEL_GRACE_MS: u32 = 2_000;
@@ -85,23 +97,13 @@ impl HidBackend for WindowsHidBackend {
         enumerate_hid()
     }
 
-    fn open(
-        &mut self,
-        interface: &HidInterface,
-        options: OpenOptions,
-    ) -> Result<Box<dyn HidDevice>> {
-        WindowsHidDevice::open(interface, options)
-            .map(|device| Box::new(device) as Box<dyn HidDevice>)
+    fn open(&mut self, interface: &HidInterface, options: OpenOptions) -> Result<Box<dyn HidDevice>> {
+        WindowsHidDevice::open(interface, options).map(|device| Box::new(device) as Box<dyn HidDevice>)
     }
 
     fn lock(&mut self, key: &str, timeout_ms: u32) -> Result<Option<Box<dyn HidLock>>> {
-        let timeout = if timeout_ms == 0 {
-            HID_LOCK_TIMEOUT_MS
-        } else {
-            timeout_ms
-        };
-        NamedMutex::acquire(&hid_lock_name(key), timeout)
-            .map(|lock| lock.map(|item| Box::new(item) as Box<dyn HidLock>))
+        let timeout = if timeout_ms == 0 { HID_LOCK_TIMEOUT_MS } else { timeout_ms };
+        NamedMutex::acquire(&hid_lock_name(key), timeout).map(|lock| lock.map(|item| Box::new(item) as Box<dyn HidLock>))
     }
 
     fn duplicate(&self) -> Self {
@@ -127,15 +129,8 @@ pub fn enumerate_hid() -> Result<Vec<HidInterface>> {
     // SAFETY: HidD_GetHidGuid has no parameters and returns a value-type GUID.
     let guid: GUID = unsafe { HidD_GetHidGuid() };
     // SAFETY: GUID remains alive for the call and no enumerator/window is used.
-    let info = unsafe {
-        SetupDiGetClassDevsW(
-            Some(&guid),
-            PCWSTR::null(),
-            None,
-            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-        )
-    }
-    .map_err(|error| BatteryTrayError::Hid(format!("SetupDiGetClassDevsW 失败：{error}")))?;
+    let info = unsafe { SetupDiGetClassDevsW(Some(&guid), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) }
+        .map_err(|error| BatteryTrayError::Hid(format!("SetupDiGetClassDevsW 失败：{error}")))?;
     if info.is_invalid() {
         return Err(hid_error("SetupDiGetClassDevsW 返回无效句柄"));
     }
@@ -151,17 +146,12 @@ pub fn enumerate_hid() -> Result<Vec<HidInterface>> {
             // Use the error returned by SetupAPI rather than GetLastError, which
             // any intermediate call could have overwritten.
             Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_ITEMS.0) => break,
-            Err(error) => {
-                return Err(BatteryTrayError::Hid(format!(
-                    "SetupDiEnumDeviceInterfaces 失败：{error}"
-                )))
-            }
+            Err(error) => return Err(BatteryTrayError::Hid(format!("SetupDiEnumDeviceInterfaces 失败：{error}"))),
         }
         let mut required = 0_u32;
         // SAFETY: the first sizing call intentionally passes no detail buffer.
-        if let Err(error) = unsafe {
-            SetupDiGetDeviceInterfaceDetailW(info.0, &data, None, 0, Some(&mut required), None)
-        } {
+        let sizing = unsafe { SetupDiGetDeviceInterfaceDetailW(info.0, &data, None, 0, Some(&mut required), None) };
+        if let Err(error) = sizing {
             let _ = error;
         }
         if required < 8 {
@@ -175,11 +165,7 @@ pub fn enumerate_hid() -> Result<Vec<HidInterface>> {
             (*detail).cbSize = if size_of::<usize>() == 8 { 8 } else { 6 };
         }
         // SAFETY: all pointers reference live buffers of the sizes supplied.
-        if unsafe {
-            SetupDiGetDeviceInterfaceDetailW(info.0, &data, Some(detail), required, None, None)
-        }
-        .is_err()
-        {
+        if unsafe { SetupDiGetDeviceInterfaceDetailW(info.0, &data, Some(detail), required, None, None) }.is_err() {
             continue;
         }
         // SAFETY: SetupAPI returned a NUL-terminated path within `raw`.
@@ -194,8 +180,7 @@ pub fn enumerate_hid() -> Result<Vec<HidInterface>> {
             length += 1;
         }
         // SAFETY: `length` UTF-16 units were validated inside `raw`.
-        let path =
-            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path_ptr, length) });
+        let path = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path_ptr, length) });
         match inspect_interface(&path) {
             Ok(Some(interface)) => result.push(interface),
             Ok(None) => {}
@@ -226,6 +211,185 @@ fn open_raw(path: &str, access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result
     Ok(handle)
 }
 
+fn value_caps(preparsed: PHIDP_PREPARSED_DATA, report_type: HIDP_REPORT_TYPE, count: u16) -> Vec<HIDP_VALUE_CAPS> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut caps = vec![HIDP_VALUE_CAPS::default(); usize::from(count)];
+    let mut length = count;
+    // SAFETY: `caps` has space for `count` entries, `length` is writable, and
+    // `preparsed` is the live HID parser block owned by the calling function.
+    let status = unsafe { HidP_GetValueCaps(report_type, caps.as_mut_ptr(), &mut length, preparsed) };
+    if status != HIDP_STATUS_SUCCESS {
+        return Vec::new();
+    }
+    caps.truncate(usize::from(length).min(caps.len()));
+    caps
+}
+
+fn is_battery_strength_cap(cap: &HIDP_VALUE_CAPS) -> bool {
+    if cap.UsagePage != BATTERY_USAGE_PAGE {
+        return false;
+    }
+    if cap.IsRange.as_bool() {
+        // SAFETY: the HID parser sets IsRange exactly when the Range member is valid.
+        let range = unsafe { cap.Anonymous.Range };
+        range.UsageMin <= BATTERY_USAGE && BATTERY_USAGE <= range.UsageMax
+    } else {
+        // SAFETY: the HID parser sets IsRange false exactly when NotRange is valid.
+        (unsafe { cap.Anonymous.NotRange.Usage }) == BATTERY_USAGE
+    }
+}
+
+/// Finds a numeric field's payload bit offset without touching the device.
+/// The system HID parser exposes sizes and report IDs but not bit positions, so
+/// ask HidP to decode a synthetic local buffer with one payload bit set at a
+/// time. Only a contiguous run matching the declared size is accepted. The
+/// caller supplies the native value reader; it must not use the probe buffer as
+/// a report to send.
+fn probe_report_bit_offset<F>(report_len: usize, report_id: u8, bit_size: u16, mut read_value: F) -> Option<u32>
+where
+    F: FnMut(&[u8]) -> Option<u32>,
+{
+    if report_len == 0 || !(1..=16).contains(&bit_size) {
+        return None;
+    }
+    // Windows HID buffers always begin with the report-ID byte. Unnumbered
+    // reports use a zero placeholder there, which must not be disturbed.
+    let start_bit = 8_usize;
+    let scan_bytes = report_len.min(MAX_PROBE_BYTES);
+    let scan_end = scan_bytes.checked_mul(8)?;
+    if scan_end <= start_bit {
+        return None;
+    }
+    let mut probe = vec![0_u8; report_len];
+    if report_id != 0 {
+        probe[0] = report_id;
+    }
+    let mut found = 0_usize;
+    let mut first = None;
+    let mut last = None;
+    for bit in start_bit..scan_end {
+        let byte = bit / 8;
+        let mask = 1_u8 << (bit % 8);
+        probe[byte] |= mask;
+        let observed = read_value(&probe);
+        probe[byte] &= !mask;
+        if observed.is_some_and(|value| value != 0) {
+            found += 1;
+            if first.is_none() {
+                first = Some(bit);
+            }
+            last = Some(bit);
+        }
+    }
+    let first = first?;
+    let last = last?;
+    let expected = usize::from(bit_size);
+    if found != expected || last - first + 1 != expected {
+        return None;
+    }
+    u32::try_from(first - start_bit).ok()
+}
+
+fn standard_battery_fields_from_preparsed(preparsed: PHIDP_PREPARSED_DATA) -> Vec<StandardBatteryField> {
+    let mut caps = HIDP_CAPS::default();
+    // SAFETY: `preparsed` is a live block from HidD_GetPreparsedData and `caps`
+    // is writable for this call.
+    let status = unsafe { HidP_GetCaps(preparsed, &mut caps) };
+    if status != HIDP_STATUS_SUCCESS {
+        return Vec::new();
+    }
+    let mut fields = Vec::new();
+    // Prefer Feature reports: they can be fetched read-only on demand, whereas
+    // an input-only battery report may arrive only when the device chooses.
+    let reports = [
+        (ReportKind::Feature, HidP_Feature, caps.FeatureReportByteLength, caps.NumberFeatureValueCaps),
+        (ReportKind::Input, HidP_Input, caps.InputReportByteLength, caps.NumberInputValueCaps),
+    ];
+    for (kind, report_type, report_len, count) in reports {
+        for cap in value_caps(preparsed, report_type, count) {
+            // Windows' HID buffers include a zero ID placeholder for unnumbered
+            // reports too, so the decoder's full-response offsets work for both.
+            if cap.ReportCount != 1 || !is_battery_strength_cap(&cap) {
+                continue;
+            }
+            if cap.LogicalMin != 0 || cap.LogicalMax != 100 {
+                continue;
+            }
+            let Some(bit_offset) = probe_report_bit_offset(usize::from(report_len), cap.ReportID, cap.BitSize, |probe| {
+                let mut value = 0_u32;
+                // SAFETY: all buffers are alive for the duration of this call;
+                // `preparsed` is valid and `probe` is a local synthetic report,
+                // never device I/O.
+                let status = unsafe {
+                    HidP_GetUsageValue(
+                        report_type,
+                        BATTERY_USAGE_PAGE,
+                        cap.LinkCollection,
+                        BATTERY_USAGE,
+                        &mut value,
+                        preparsed,
+                        probe,
+                    )
+                };
+                (status == HIDP_STATUS_SUCCESS).then_some(value)
+            }) else {
+                continue;
+            };
+            let field = StandardBatteryField {
+                report_kind: kind,
+                report_id: cap.ReportID,
+                bit_offset,
+                bit_size: cap.BitSize,
+                report_count: 1,
+                logical_min: cap.LogicalMin,
+                logical_max: cap.LogicalMax,
+            };
+            if field.layout().is_some() {
+                fields.push(field);
+            }
+        }
+    }
+    fields
+}
+
+/// Discovers standard HID Generic Device Controls Battery Strength fields via
+/// Windows' own HID parser. The handle is read-only and no report is sent to
+/// the device: `HidP_GetUsageValue` only decodes synthetic local buffers to
+/// locate the field's bits. A discovered profile is a suggestion and still
+/// requires a normal live read plus user confirmation before saving.
+pub fn standard_battery_fields(path: &str) -> Result<Vec<StandardBatteryField>> {
+    let handle = open_raw(path, 0, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+    let mut preparsed = PHIDP_PREPARSED_DATA(0);
+    let mut loaded = false;
+    let result = (|| -> Result<Vec<StandardBatteryField>> {
+        // SAFETY: `preparsed` is writable storage of the documented pointer type
+        // and receives an allocation owned by this function on success.
+        if !unsafe { HidD_GetPreparsedData(handle, &mut preparsed) }.as_bool() {
+            return Err(hid_error("HidD_GetPreparsedData 失败"));
+        }
+        loaded = true;
+        Ok(standard_battery_fields_from_preparsed(preparsed))
+    })();
+    let free_ok = if loaded {
+        // SAFETY: `preparsed` was allocated by HidD and is freed exactly once.
+        unsafe { HidD_FreePreparsedData(preparsed) }.as_bool()
+    } else {
+        true
+    };
+    let outcome = if loaded && !free_ok {
+        match result {
+            Err(error) => Err(error),
+            Ok(_) => Err(hid_error("HidD_FreePreparsedData 失败")),
+        }
+    } else {
+        result
+    };
+    close_handle(handle);
+    outcome
+}
+
 fn device_string(handle: HANDLE, which: &str) -> String {
     let mut buffer = [0_u16; 256];
     let bytes = (buffer.len() * size_of::<u16>()) as u32;
@@ -242,10 +406,7 @@ fn device_string(handle: HANDLE, which: &str) -> String {
     if !ok.as_bool() {
         return String::new();
     }
-    let length = buffer
-        .iter()
-        .position(|value| *value == 0)
-        .unwrap_or(buffer.len());
+    let length = buffer.iter().position(|value| *value == 0).unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..length])
 }
 
@@ -325,10 +486,7 @@ impl PendingRead {
         // offset"; the event is assigned immediately afterwards.
         let mut overlapped: Box<OVERLAPPED> = Box::new(unsafe { zeroed() });
         overlapped.hEvent = event;
-        Self {
-            overlapped,
-            buffer: vec![0_u8; size],
-        }
+        Self { overlapped, buffer: vec![0_u8; size] }
     }
 }
 
@@ -364,10 +522,7 @@ impl PendingTransfer {
         // offset"; the event is assigned immediately afterwards.
         let mut overlapped: Box<OVERLAPPED> = Box::new(unsafe { zeroed() });
         overlapped.hEvent = event;
-        Self {
-            overlapped,
-            buffer: vec![0_u8; size].into_boxed_slice(),
-        }
+        Self { overlapped, buffer: vec![0_u8; size].into_boxed_slice() }
     }
 }
 
@@ -394,11 +549,7 @@ unsafe impl Send for WindowsHidDevice {}
 
 impl WindowsHidDevice {
     fn open(interface: &HidInterface, options: OpenOptions) -> Result<Self> {
-        let access = if options.write {
-            GENERIC_READ.0 | GENERIC_WRITE.0
-        } else {
-            0
-        };
+        let access = if options.write { GENERIC_READ.0 | GENERIC_WRITE.0 } else { 0 };
         let write_handle = open_raw(&interface.path, access, FILE_FLAGS_AND_ATTRIBUTES(0))?;
         let mut device = Self {
             interface: interface.clone(),
@@ -457,9 +608,7 @@ impl WindowsHidDevice {
         let mut read = 0_u32;
         // SAFETY: the overlapped structure and counter stay alive for the call;
         // `false` keeps this non-blocking because the event is signalled.
-        if unsafe { GetOverlappedResult(self.read_handle, &*pending.overlapped, &mut read, false) }
-            .is_err()
-        {
+        if unsafe { GetOverlappedResult(self.read_handle, &*pending.overlapped, &mut read, false) }.is_err() {
             return ReapOutcome::Completed;
         }
         ReapOutcome::Completed
@@ -483,9 +632,7 @@ impl WindowsHidDevice {
             // SAFETY: drains the completion so the buffers can be dropped.
             // A cancelled operation reports ERROR_OPERATION_ABORTED, which is
             // the expected outcome here rather than a failure.
-            match unsafe {
-                GetOverlappedResult(self.read_handle, &*pending.overlapped, &mut read, false)
-            } {
+            match unsafe { GetOverlappedResult(self.read_handle, &*pending.overlapped, &mut read, false) } {
                 Ok(()) => {}
                 Err(error) if error.code() == HRESULT::from_win32(ERROR_OPERATION_ABORTED.0) => {}
                 Err(error) => crate::diag_err!("清理已取消的 HID 读请求失败：{error}"),
@@ -511,14 +658,7 @@ impl WindowsHidDevice {
         let mut count = 0_u32;
         // SAFETY: the overlapped structure and counter stay alive for the call;
         // `false` keeps this non-blocking because the event is signalled.
-        match unsafe {
-            GetOverlappedResult(
-                self.transfer_handle,
-                &*pending.overlapped,
-                &mut count,
-                false,
-            )
-        } {
+        match unsafe { GetOverlappedResult(self.transfer_handle, &*pending.overlapped, &mut count, false) } {
             Ok(()) => TransferOutcome::Completed,
             // A cancelled transfer reports this, which still means the buffers
             // are free.
@@ -544,14 +684,7 @@ impl WindowsHidDevice {
             // SAFETY: drains the completion so the buffers can be dropped.
             // A cancelled operation reports ERROR_OPERATION_ABORTED, which is
             // the expected outcome here rather than a failure.
-            match unsafe {
-                GetOverlappedResult(
-                    self.transfer_handle,
-                    &*pending.overlapped,
-                    &mut count,
-                    false,
-                )
-            } {
+            match unsafe { GetOverlappedResult(self.transfer_handle, &*pending.overlapped, &mut count, false) } {
                 Ok(()) => {}
                 Err(error) if error.code() == HRESULT::from_win32(ERROR_OPERATION_ABORTED.0) => {}
                 Err(error) => crate::diag_err!("清理已取消的 HID 传输失败：{error}"),
@@ -630,16 +763,7 @@ impl WindowsHidDevice {
         if status == WAIT_OBJECT_0 {
             let mut count = 0_u32;
             // SAFETY: the overlapped structure and counter are still valid.
-            if unsafe {
-                GetOverlappedResult(
-                    self.transfer_handle,
-                    &*pending.overlapped,
-                    &mut count,
-                    false,
-                )
-            }
-            .is_err()
-            {
+            if unsafe { GetOverlappedResult(self.transfer_handle, &*pending.overlapped, &mut count, false) }.is_err() {
                 self.remember_error();
                 return None;
             }
@@ -687,15 +811,12 @@ impl Drop for WindowsHidDevice {
             if !self.transfer_handle.is_invalid() && !self.transfer_event.is_invalid() {
                 // SAFETY: cancels only the transfer this device started; the
                 // overlapped buffer outlives the call.
-                let cancelled =
-                    unsafe { CancelIoEx(self.transfer_handle, Some(&*pending.overlapped)) };
+                let cancelled = unsafe { CancelIoEx(self.transfer_handle, Some(&*pending.overlapped)) };
                 if let Err(error) = cancelled {
                     crate::diag_err!("关闭时取消失败的 HID 传输：{error}");
                 }
                 // SAFETY: bounded wait so shutdown cannot hang on a stuck driver.
-                if unsafe { WaitForSingleObject(self.transfer_event, CANCEL_GRACE_MS) }
-                    != WAIT_OBJECT_0
-                {
+                if unsafe { WaitForSingleObject(self.transfer_event, CANCEL_GRACE_MS) } != WAIT_OBJECT_0 {
                     crate::diag_warn!("HID 传输在关闭时仍未完成，保留缓冲区以避免悬垂写入");
                     let _leaked = Box::leak(Box::new(pending));
                 }
@@ -735,8 +856,7 @@ impl HidDevice for WindowsHidDevice {
             }
         }
         // SAFETY: buffer is writable for exactly `size` bytes and is not retained.
-        let ok =
-            unsafe { HidD_SetFeature(self.write_handle, buffer.as_mut_ptr().cast(), size as u32) };
+        let ok = unsafe { HidD_SetFeature(self.write_handle, buffer.as_mut_ptr().cast(), size as u32) };
         if !ok.as_bool() {
             self.remember_error();
         }
@@ -766,8 +886,7 @@ impl HidDevice for WindowsHidDevice {
             }
         }
         // SAFETY: buffer has `size` writable bytes and report ID is initialized.
-        let ok =
-            unsafe { HidD_GetFeature(self.write_handle, buffer.as_mut_ptr().cast(), size as u32) };
+        let ok = unsafe { HidD_GetFeature(self.write_handle, buffer.as_mut_ptr().cast(), size as u32) };
         if !ok.as_bool() {
             self.remember_error();
             return Ok(None);
@@ -800,8 +919,7 @@ impl HidDevice for WindowsHidDevice {
         let mut written = 0_u32;
         // SAFETY: buffer is readable for `size` bytes; synchronous handle means
         // no OVERLAPPED pointer is required.
-        let result =
-            unsafe { WriteFile(self.write_handle, Some(&buffer), Some(&mut written), None) };
+        let result = unsafe { WriteFile(self.write_handle, Some(&buffer), Some(&mut written), None) };
         if result.is_err() {
             self.remember_error();
             return Ok(false);
@@ -840,14 +958,8 @@ impl HidDevice for WindowsHidDevice {
         }
         // SAFETY: the buffers are owned by `pending` and stay at a stable heap
         // address for as long as the operation may be in flight.
-        let immediate = unsafe {
-            ReadFile(
-                self.read_handle,
-                Some(&mut pending.buffer),
-                Some(&mut read),
-                Some(&mut *pending.overlapped),
-            )
-        };
+        let immediate =
+            unsafe { ReadFile(self.read_handle, Some(&mut pending.buffer), Some(&mut read), Some(&mut *pending.overlapped)) };
         if immediate.is_ok() {
             let mut buffer = pending.buffer;
             buffer.truncate(read as usize);
@@ -864,11 +976,7 @@ impl HidDevice for WindowsHidDevice {
         if status == WAIT_OBJECT_0 {
             let mut count = 0_u32;
             // SAFETY: the overlapped structure and counter are still valid.
-            if unsafe {
-                GetOverlappedResult(self.read_handle, &*pending.overlapped, &mut count, false)
-            }
-            .is_err()
-            {
+            if unsafe { GetOverlappedResult(self.read_handle, &*pending.overlapped, &mut count, false) }.is_err() {
                 self.remember_error();
                 return Ok(None);
             }
@@ -887,5 +995,57 @@ impl HidDevice for WindowsHidDevice {
 
     fn last_error(&self) -> u32 {
         self.last_error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_report_bit_offset;
+
+    fn bits_at(probe: &[u8], first_bit: usize, bit_size: u16) -> u32 {
+        let mut value = 0_u32;
+        for index in 0..usize::from(bit_size) {
+            let bit = first_bit + index;
+            if bit / 8 >= probe.len() {
+                return 0;
+            }
+            if probe[bit / 8] & (1 << (bit % 8)) != 0 {
+                value |= 1 << index;
+            }
+        }
+        value
+    }
+
+    #[test]
+    fn probe_derives_payload_offset_after_report_id_and_rejects_partial_fields() {
+        let fields = [
+            (8_usize, 4_u8, 7_u16, 16_usize, Some(8_u32)),
+            (8, 4, 16, 20, Some(12)),
+            // ID 0 also has a leading placeholder byte; offsets exclude it too.
+            (6, 0, 16, 16, Some(8)),
+            // A 16-bit field at the end of a 3-byte numbered report is truncated.
+            (3, 1, 16, 16, None),
+        ];
+        for (report_len, report_id, bit_size, first_bit, expected) in fields {
+            let offset =
+                probe_report_bit_offset(report_len, report_id, bit_size, |probe| Some(bits_at(probe, first_bit, bit_size)));
+            assert_eq!(offset, expected, "length={report_len} id={report_id} bit={first_bit}");
+        }
+    }
+
+    #[test]
+    fn probe_rejects_bits_that_are_not_one_contiguous_field() {
+        assert_eq!(probe_report_bit_offset(8, 3, 8, |_| Some(0)), None);
+        assert_eq!(
+            probe_report_bit_offset(8, 3, 8, |probe| {
+                let set = probe.iter().filter(|byte| **byte != 0).count();
+                (set != 0).then_some(1)
+            }),
+            None
+        );
+        assert_eq!(
+            probe_report_bit_offset(8, 3, 8, |probe| { (bits_at(probe, 16, 7) != 0).then_some(1) }),
+            None // The native parser returned 7 bits for an 8-bit field: never guess.
+        );
     }
 }

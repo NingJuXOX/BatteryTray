@@ -1,6 +1,12 @@
+//! Reading scheduler and platform-independent HID query protocols.
+//!
+//! `BatteryReader` enumerates interfaces through `HidBackend`, opens devices
+//! through `HidDevice`, applies each `DeviceProfile` (generic/exchange/event
+//! paths), retries transient failures, caches the last good percent, and
+//! returns `Reading`s. Windows implementations live in `platform::hid`.
 use crate::config::ConfigStore;
 use crate::error::{BatteryTrayError, Result};
-use crate::profiles::{enabled_profiles, DeviceProfile};
+use crate::profiles::{enabled_profiles, DeviceProfile, EXCHANGE_READ_MODES, EXCHANGE_WRITE_MODES, MAX_EXCHANGE_ATTEMPTS};
 use crate::protocol::{decode_generic_response, parse_hex, Reading, ReadingStatus};
 use chrono::{DateTime, Local};
 use serde_json::Value;
@@ -122,11 +128,7 @@ pub trait HidBackend: Send {
     /// Enumerates present interfaces.
     fn enumerate(&mut self) -> Result<Vec<HidInterface>>;
     /// Opens an interface.
-    fn open(
-        &mut self,
-        interface: &HidInterface,
-        options: OpenOptions,
-    ) -> Result<Box<dyn HidDevice>>;
+    fn open(&mut self, interface: &HidInterface, options: OpenOptions) -> Result<Box<dyn HidDevice>>;
     /// Attempts to acquire a device lock before timeout.
     fn lock(&mut self, key: &str, timeout_ms: u32) -> Result<Option<Box<dyn HidLock>>>;
     /// Creates an independent backend for another thread.
@@ -160,14 +162,8 @@ pub struct ReadingCache {
 impl ReadingCache {
     /// Stores the newest percentage for one device key.
     fn remember(&mut self, key: &str, percent: u8, updated: DateTime<Local>) {
-        self.entries.insert(
-            key.to_owned(),
-            CachedReading {
-                percent,
-                updated,
-                acquired: Instant::now(),
-            },
-        );
+        self.entries
+            .insert(key.to_owned(), CachedReading { percent, updated, acquired: Instant::now() });
     }
 
     /// Returns the cached percentage, when it was read, and how long ago.
@@ -279,13 +275,7 @@ impl<B: HidBackend> BatteryReader<B> {
 
     /// Creates a reader that shares the reading cache with other workers.
     pub fn with_cache(backend: B, config: ConfigStore, cache: SharedReadingCache) -> Self {
-        Self {
-            backend,
-            config,
-            reading_cache: cache,
-            debug: false,
-            device_error: DeviceError::default(),
-        }
+        Self { backend, config, reading_cache: cache, debug: false, device_error: DeviceError::default() }
     }
 
     /// Enables or disables diagnostics on stderr.
@@ -327,11 +317,7 @@ impl<B: HidBackend> BatteryReader<B> {
     /// Locks are taken inside the worker threads on purpose: a Windows mutex
     /// must be released by the thread that acquired it, so neither the lock nor
     /// the device handle can be shared.
-    pub fn read_profiles_with_interfaces(
-        &mut self,
-        profiles: &[DeviceProfile],
-        interfaces: &[HidInterface],
-    ) -> Vec<Reading> {
+    pub fn read_profiles_with_interfaces(&mut self, profiles: &[DeviceProfile], interfaces: &[HidInterface]) -> Vec<Reading> {
         if profiles.len() < 2 {
             return profiles
                 .iter()
@@ -382,16 +368,9 @@ impl<B: HidBackend> BatteryReader<B> {
     }
 
     /// Opens an interface and records the device's error code on failure.
-    fn open_interface(
-        &mut self,
-        interface: &HidInterface,
-        options: OpenOptions,
-    ) -> Result<Box<dyn HidDevice>> {
+    fn open_interface(&mut self, interface: &HidInterface, options: OpenOptions) -> Result<Box<dyn HidDevice>> {
         match self.backend.open(interface, options) {
-            Ok(device) => Ok(Box::new(TrackedDevice {
-                inner: device,
-                error: self.device_error.clone(),
-            })),
+            Ok(device) => Ok(Box::new(TrackedDevice { inner: device, error: self.device_error.clone() })),
             Err(error) => {
                 // The backend reports an open failure as a message, not as a
                 // Windows code: treat it as permanent rather than retry it.
@@ -402,26 +381,14 @@ impl<B: HidBackend> BatteryReader<B> {
     }
 
     fn enumeration_error(&self, profile: &DeviceProfile, error: &BatteryTrayError) -> Reading {
-        let mut reading = Reading::new(
-            profile,
-            None,
-            ReadingStatus::Error,
-            format!("HID 接口枚举失败：{error}"),
-        );
+        let mut reading = Reading::new(profile, None, ReadingStatus::Error, format!("HID 接口枚举失败：{error}"));
         reading.source = "Windows HID".to_owned();
         reading
     }
 
     /// Reads selected devices using an existing interface snapshot.
-    pub fn read_all_with_interfaces(
-        &mut self,
-        keys: Option<&[String]>,
-        interfaces: &[HidInterface],
-    ) -> Vec<Reading> {
-        let wanted = select_profiles(
-            enabled_profiles(&crate::profiles::load_profiles(&self.config)),
-            keys,
-        );
+    pub fn read_all_with_interfaces(&mut self, keys: Option<&[String]>, interfaces: &[HidInterface]) -> Vec<Reading> {
+        let wanted = select_profiles(enabled_profiles(&crate::profiles::load_profiles(&self.config)), keys);
         self.read_profiles_with_interfaces(&wanted, interfaces)
     }
 
@@ -431,21 +398,11 @@ impl<B: HidBackend> BatteryReader<B> {
             .into_iter()
             .find(|item| item.key == key)?;
         if !profile.enabled {
-            return Some(Reading::new(
-                &profile,
-                None,
-                ReadingStatus::Disabled,
-                "该设备已关闭查询",
-            ));
+            return Some(Reading::new(&profile, None, ReadingStatus::Disabled, "该设备已关闭查询"));
         }
         match self.backend.enumerate() {
             Ok(interfaces) => Some(self.read_with_retry(&profile, &interfaces)),
-            Err(error) => Some(Reading::new(
-                &profile,
-                None,
-                ReadingStatus::Error,
-                format!("HID 接口枚举失败：{error}"),
-            )),
+            Err(error) => Some(Reading::new(&profile, None, ReadingStatus::Error, format!("HID 接口枚举失败：{error}"))),
         }
     }
 
@@ -453,12 +410,7 @@ impl<B: HidBackend> BatteryReader<B> {
     pub fn read_profile(&mut self, profile: &DeviceProfile) -> Reading {
         match self.backend.enumerate() {
             Ok(interfaces) => self.read_with_retry(profile, &interfaces),
-            Err(error) => Reading::new(
-                profile,
-                None,
-                ReadingStatus::Error,
-                format!("HID 接口枚举失败：{error}"),
-            ),
+            Err(error) => Reading::new(profile, None, ReadingStatus::Error, format!("HID 接口枚举失败：{error}")),
         }
     }
 
@@ -496,20 +448,12 @@ impl<B: HidBackend> BatteryReader<B> {
         let code = self.device_error.load();
         if !is_transient_error(code) {
             if self.debug {
-                crate::diag_warn!(
-                    "[{}] 状态 error（{}，错误码 {code}），不重试",
-                    profile.key,
-                    first.message
-                );
+                crate::diag_warn!("[{}] 状态 error（{}，错误码 {code}），不重试", profile.key, first.message);
             }
             return self.with_cached_percent(first);
         }
         if self.debug {
-            crate::diag_warn!(
-                "[{}] 状态 error（{}，错误码 {code}），重试一次",
-                profile.key,
-                first.message
-            );
+            crate::diag_warn!("[{}] 状态 error（{}，错误码 {code}），重试一次", profile.key, first.message);
         }
         self.device_error.clear();
         let retried = self.dispatch(profile, interfaces);
@@ -528,10 +472,7 @@ impl<B: HidBackend> BatteryReader<B> {
         let Ok(mut cache) = self.reading_cache.lock() else {
             return reading;
         };
-        if matches!(
-            reading.status,
-            ReadingStatus::Ok | ReadingStatus::Charging | ReadingStatus::Sleeping
-        ) {
+        if matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging | ReadingStatus::Sleeping) {
             if let Some(percent) = reading.percent {
                 cache.remember(&reading.key, percent, reading.updated);
             }
@@ -554,24 +495,17 @@ impl<B: HidBackend> BatteryReader<B> {
         } else {
             format!("{}（{note}）", reading.message.trim())
         };
-        reading
-            .detail
-            .insert("cached".to_owned(), Value::from(true));
-        reading
-            .detail
-            .insert("age".to_owned(), Value::from(age.as_secs_f64()));
+        reading.detail.insert("cached".to_owned(), Value::from(true));
+        reading.detail.insert("age".to_owned(), Value::from(age.as_secs_f64()));
         reading
     }
 
     fn dispatch(&mut self, profile: &DeviceProfile, interfaces: &[HidInterface]) -> Reading {
         match profile.protocol.as_str() {
             "hid_feature" | "hid_output_input" => self.read_generic(profile, interfaces),
-            protocol => Reading::new(
-                profile,
-                None,
-                ReadingStatus::Unsupported,
-                format!("不支持的协议：{protocol}"),
-            ),
+            "hid_event" => self.read_event(profile, interfaces),
+            "hid_exchange" => self.read_exchange(profile, interfaces),
+            protocol => Reading::new(profile, None, ReadingStatus::Unsupported, format!("不支持的协议：{protocol}")),
         }
     }
 
@@ -588,81 +522,164 @@ impl<B: HidBackend> BatteryReader<B> {
         let payload = match parse_hex(&profile.request.bytes_hex) {
             Ok(payload) if !payload.is_empty() => payload,
             Ok(_) => return Reading::new(profile, None, ReadingStatus::Error, "没有配置请求字节"),
-            Err(error) => {
-                return Reading::new(
-                    profile,
-                    None,
-                    ReadingStatus::Error,
-                    format!("请求字节无效：{error}"),
-                )
-            }
+            Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("请求字节无效：{error}")),
         };
         let output_input = profile.protocol == "hid_output_input";
-        let mut device = match self.open_interface(
-            interface,
-            OpenOptions {
-                write: true,
-                read: output_input,
-            },
-        ) {
+        let mut device = match self.open_interface(interface, OpenOptions { write: true, read: output_input }) {
             Ok(device) => device,
-            Err(error) => {
-                return Reading::new(
-                    profile,
-                    None,
-                    ReadingStatus::Error,
-                    format!("无法打开控制接口（{error}）"),
-                )
-            }
+            Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("无法打开控制接口（{error}）")),
         };
         if !output_input {
             match device.set_feature(&payload) {
                 Ok(true) => {}
-                Ok(false) => {
-                    return Reading::new(profile, None, ReadingStatus::Error, "Feature 写入失败")
-                }
-                Err(error) => {
-                    return Reading::new(
-                        profile,
-                        None,
-                        ReadingStatus::Error,
-                        format!("Feature 写入失败：{error}"),
-                    )
-                }
+                Ok(false) => return Reading::new(profile, None, ReadingStatus::Error, "Feature 写入失败"),
+                Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("Feature 写入失败：{error}")),
             }
             std::thread::sleep(Duration::from_millis(u64::from(profile.request.settle_ms)));
-            let length =
-                (profile.request.read_len > 0).then_some(usize::from(profile.request.read_len));
+            let length = (profile.request.read_len > 0).then_some(usize::from(profile.request.read_len));
             return match device.get_feature(length, 0) {
                 Ok(Some(response)) => decode_with_sleep_fallback(profile, &response),
-                Ok(None) => {
-                    Reading::new(profile, None, ReadingStatus::Error, "没有返回 Feature 响应")
-                }
-                Err(error) => Reading::new(
-                    profile,
-                    None,
-                    ReadingStatus::Error,
-                    format!("Feature 读取失败：{error}"),
-                ),
+                Ok(None) => Reading::new(profile, None, ReadingStatus::Error, "没有返回 Feature 响应"),
+                Err(error) => Reading::new(profile, None, ReadingStatus::Error, format!("Feature 读取失败：{error}")),
             };
         }
         match device.write_output(&payload) {
             Ok(true) => {}
-            Ok(false) => {
-                return Reading::new(profile, None, ReadingStatus::Error, "Output 写入失败")
-            }
-            Err(error) => {
-                return Reading::new(
-                    profile,
-                    None,
-                    ReadingStatus::Error,
-                    format!("Output 写入失败：{error}"),
-                )
-            }
+            Ok(false) => return Reading::new(profile, None, ReadingStatus::Error, "Output 写入失败"),
+            Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("Output 写入失败：{error}")),
         }
         std::thread::sleep(Duration::from_millis(u64::from(profile.request.settle_ms)));
-        let deadline =
-            Instant::now() + Duration::from_millis(u64::from(profile.request.timeout_ms));
+        Self::listen_for_report(profile, &mut *device)
+    }
+
+    /// Composable HID transport: a query can be written through Feature or
+    /// Output (or not at all), and the response can come from Feature, Input or
+    /// both. The legacy protocol identifiers above stay as behavior-compatible
+    /// presets. `write = "none"` is a read-only query: no report is sent.
+    fn read_exchange(&mut self, profile: &DeviceProfile, interfaces: &[HidInterface]) -> Reading {
+        let Some(interface) = matching_interfaces(profile, interfaces).into_iter().next() else {
+            return Reading::new(
+                profile,
+                None,
+                ReadingStatus::NotFound,
+                format!("未找到设备 {}，请检查 VID/PID 和连接状态", profile.name),
+            );
+        };
+        let request = &profile.request;
+        let write_mode = request.write.as_str();
+        let read_mode = request.read.as_str();
+        if !EXCHANGE_WRITE_MODES.contains(&write_mode) {
+            return Reading::new(profile, None, ReadingStatus::Error, "request.write 必须是 none、feature 或 output");
+        }
+        if !EXCHANGE_READ_MODES.contains(&read_mode) {
+            return Reading::new(profile, None, ReadingStatus::Error, "request.read 必须是 feature、input 或 both");
+        }
+        let payload = match parse_hex(&request.bytes_hex) {
+            Ok(payload) => payload,
+            Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("请求字节无效：{error}")),
+        };
+        if write_mode == "none" && !payload.is_empty() {
+            return Reading::new(profile, None, ReadingStatus::Error, "request.write 为 none 时 bytes_hex 必须留空");
+        }
+        if write_mode != "none" && payload.is_empty() {
+            return Reading::new(profile, None, ReadingStatus::Error, "没有配置请求字节");
+        }
+        let reads_feature = matches!(read_mode, "feature" | "both");
+        let reads_input = matches!(read_mode, "input" | "both");
+        // A Feature read itself needs the read/write handle on Windows; this
+        // opens it without sending any report when `write = none`.
+        let mut device = match self
+            .open_interface(interface, OpenOptions { write: write_mode != "none" || reads_feature, read: reads_input })
+        {
+            Ok(device) => device,
+            Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("无法打开控制接口（{error}）")),
+        };
+        let attempts = request.attempts.clamp(1, MAX_EXCHANGE_ATTEMPTS);
+        let mut last = Reading::new(profile, None, ReadingStatus::Offline, "设备没有返回电量响应");
+        for attempt in 0..attempts {
+            if attempt > 0 && request.interval_ms > 0 {
+                std::thread::sleep(Duration::from_millis(u64::from(request.interval_ms)));
+            }
+            if write_mode == "feature" {
+                match device.set_feature(&payload) {
+                    Ok(true) => {}
+                    Ok(false) => return Reading::new(profile, None, ReadingStatus::Error, "Feature 写入失败"),
+                    Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("Feature 写入失败：{error}")),
+                }
+            } else if write_mode == "output" {
+                match device.write_output(&payload) {
+                    Ok(true) => {}
+                    Ok(false) => return Reading::new(profile, None, ReadingStatus::Error, "Output 写入失败"),
+                    Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("Output 写入失败：{error}")),
+                }
+            }
+            if write_mode != "none" && request.settle_ms > 0 {
+                std::thread::sleep(Duration::from_millis(u64::from(request.settle_ms)));
+            }
+            if reads_feature {
+                let length = (request.read_len > 0).then_some(usize::from(request.read_len));
+                let report_id = u8::try_from(profile.response.report_id).unwrap_or(0);
+                match device.get_feature(length, report_id) {
+                    Ok(Some(response)) => {
+                        let reading = decode_with_sleep_fallback(profile, &response);
+                        if reading.percent.is_some() {
+                            return reading;
+                        }
+                        last = reading;
+                    }
+                    Ok(None) => {
+                        last = Reading::new(profile, None, ReadingStatus::Offline, "没有返回 Feature 响应");
+                    }
+                    Err(error) => {
+                        last = Reading::new(profile, None, ReadingStatus::Error, format!("Feature 读取失败：{error}"));
+                    }
+                }
+            }
+            if reads_input {
+                let reading = Self::listen_for_report(profile, &mut *device);
+                if reading.percent.is_some() {
+                    return reading;
+                }
+                last = reading;
+            }
+        }
+        last
+    }
+
+    /// Passive event-report protocol used by devices that push their battery
+    /// state. `request.bytes_hex` may be empty (listen only) or contain the
+    /// optional Output handshake sent before listening for Input reports.
+    fn read_event(&mut self, profile: &DeviceProfile, interfaces: &[HidInterface]) -> Reading {
+        let Some(interface) = matching_interfaces(profile, interfaces).into_iter().next() else {
+            return Reading::new(
+                profile,
+                None,
+                ReadingStatus::NotFound,
+                format!("未找到设备 {}，请检查 VID/PID 和连接状态", profile.name),
+            );
+        };
+        let handshake = match parse_hex(&profile.request.bytes_hex) {
+            Ok(payload) => payload,
+            Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("请求字节无效：{error}")),
+        };
+        let has_handshake = !handshake.is_empty();
+        let mut device = match self.open_interface(interface, OpenOptions { write: has_handshake, read: true }) {
+            Ok(device) => device,
+            Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("无法打开控制接口（{error}）")),
+        };
+        if has_handshake {
+            match device.write_output(&handshake) {
+                Ok(true) => {}
+                Ok(false) => return Reading::new(profile, None, ReadingStatus::Error, "Output 写入失败"),
+                Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("Output 写入失败：{error}")),
+            }
+            std::thread::sleep(Duration::from_millis(u64::from(profile.request.settle_ms)));
+        }
+        Self::listen_for_report(profile, &mut *device)
+    }
+
+    fn listen_for_report(profile: &DeviceProfile, device: &mut dyn HidDevice) -> Reading {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(profile.request.timeout_ms));
         let mut last_reason = "没有返回输入报告".to_owned();
         while Instant::now() < deadline {
             let remaining = deadline
@@ -671,16 +688,11 @@ impl<B: HidBackend> BatteryReader<B> {
                 .clamp(10, u128::from(u32::MAX)) as u32;
             match device.read_input(remaining) {
                 Ok(Some(data)) => {
-                    if profile.response.report_id >= 0
-                        && data.first().copied() != Some(profile.response.report_id as u8)
-                    {
+                    if profile.response.report_id >= 0 && data.first().copied() != Some(profile.response.report_id as u8) {
                         continue;
                     }
                     let reading = decode_with_sleep_fallback(profile, &data);
-                    if matches!(
-                        reading.status,
-                        ReadingStatus::Ok | ReadingStatus::Charging | ReadingStatus::Offline
-                    ) {
+                    if matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging | ReadingStatus::Offline) {
                         return reading;
                     }
                     if !reading.message.is_empty() {
@@ -689,26 +701,12 @@ impl<B: HidBackend> BatteryReader<B> {
                 }
                 Ok(None) => {
                     // Nothing arrived yet: back off instead of polling flat out.
-                    std::thread::sleep(Duration::from_millis(u64::from(
-                        remaining.min(READ_POLL_BACKOFF_MS),
-                    )));
+                    std::thread::sleep(Duration::from_millis(u64::from(remaining.min(READ_POLL_BACKOFF_MS))));
                 }
-                Err(error) => {
-                    return Reading::new(
-                        profile,
-                        None,
-                        ReadingStatus::Error,
-                        format!("Input 读取失败：{error}"),
-                    )
-                }
+                Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("Input 读取失败：{error}")),
             }
         }
-        Reading::new(
-            profile,
-            None,
-            ReadingStatus::Offline,
-            format!("设备没有返回电量响应（{last_reason}）"),
-        )
+        Reading::new(profile, None, ReadingStatus::Offline, format!("设备没有返回电量响应（{last_reason}）"))
     }
 }
 
@@ -736,9 +734,7 @@ fn decode_with_sleep_fallback(profile: &DeviceProfile, response: &[u8]) -> Readi
     }
     sleeping.status = ReadingStatus::Sleeping;
     sleeping.message = "设备已休眠，显示接收器报告的最后电量。动一下设备即可重新读取".to_owned();
-    sleeping
-        .detail
-        .insert("online".to_owned(), Value::from(false));
+    sleeping.detail.insert("online".to_owned(), Value::from(false));
     sleeping
 }
 
@@ -752,10 +748,7 @@ fn select_profiles(profiles: Vec<DeviceProfile>, keys: Option<&[String]>) -> Vec
                     selected.push(key.clone());
                 }
             }
-            profiles
-                .into_iter()
-                .filter(|item| selected.contains(&item.key))
-                .collect()
+            profiles.into_iter().filter(|item| selected.contains(&item.key)).collect()
         }
     }
 }
@@ -770,26 +763,18 @@ pub fn has_matching_interface(profile: &DeviceProfile, interfaces: &[HidInterfac
     !matching_interfaces(profile, interfaces).is_empty()
 }
 
-fn matching_interfaces<'a>(
-    profile: &DeviceProfile,
-    interfaces: &'a [HidInterface],
-) -> Vec<&'a HidInterface> {
+fn matching_interfaces<'a>(profile: &DeviceProfile, interfaces: &'a [HidInterface]) -> Vec<&'a HidInterface> {
     interfaces
         .iter()
         .filter(|item| {
             let rules = &profile.match_;
             (rules.vid == 0 || item.vendor_id == rules.vid)
                 && (rules.pid == 0 || item.product_id == rules.pid)
-                && rules
-                    .usage_page
-                    .is_none_or(|value| item.usage_page == value)
+                && rules.usage_page.is_none_or(|value| item.usage_page == value)
                 && rules.usage.is_none_or(|value| item.usage == value)
                 && (rules.interface_number < 0 || item.interface_number == rules.interface_number)
                 && (rules.product_contains.is_empty()
-                    || item
-                        .product
-                        .to_lowercase()
-                        .contains(&rules.product_contains.to_lowercase()))
+                    || item.product.to_lowercase().contains(&rules.product_contains.to_lowercase()))
                 && (rules.input_len == 0 || item.input_len == rules.input_len)
                 && (rules.output_len == 0 || item.output_len == rules.output_len)
                 && (rules.feature_len == 0 || item.feature_len == rules.feature_len)
@@ -806,10 +791,7 @@ fn matching_interfaces<'a>(
 fn device_lock_key(profile: &DeviceProfile, interfaces: &[HidInterface]) -> String {
     if let Some(interface) = matching_interfaces(profile, interfaces).first() {
         let digest = Sha256::digest(interface.path.to_lowercase().as_bytes());
-        let short = digest[..8]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let short = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         return format!("if-{short}");
     }
     let rules = &profile.match_;
@@ -842,11 +824,7 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn open(
-            &mut self,
-            _interface: &HidInterface,
-            _options: OpenOptions,
-        ) -> Result<Box<dyn HidDevice>> {
+        fn open(&mut self, _interface: &HidInterface, _options: OpenOptions) -> Result<Box<dyn HidDevice>> {
             Err(crate::error::BatteryTrayError::Hid("no device".to_owned()))
         }
 
@@ -868,11 +846,7 @@ mod tests {
             Ok(true)
         }
 
-        fn get_feature(
-            &mut self,
-            _length: Option<usize>,
-            _report_id: u8,
-        ) -> Result<Option<Vec<u8>>> {
+        fn get_feature(&mut self, _length: Option<usize>, _report_id: u8) -> Result<Option<Vec<u8>>> {
             Ok(self.response.clone())
         }
 
@@ -894,14 +868,8 @@ mod tests {
             Ok(vec![test_interface()])
         }
 
-        fn open(
-            &mut self,
-            _interface: &HidInterface,
-            _options: OpenOptions,
-        ) -> Result<Box<dyn HidDevice>> {
-            Ok(Box::new(ResponseDevice {
-                response: self.response.clone(),
-            }))
+        fn open(&mut self, _interface: &HidInterface, _options: OpenOptions) -> Result<Box<dyn HidDevice>> {
+            Ok(Box::new(ResponseDevice { response: self.response.clone() }))
         }
 
         fn lock(&mut self, _key: &str, _timeout_ms: u32) -> Result<Option<Box<dyn HidLock>>> {
@@ -909,9 +877,7 @@ mod tests {
         }
 
         fn duplicate(&self) -> Self {
-            Self {
-                response: self.response.clone(),
-            }
+            Self { response: self.response.clone() }
         }
     }
 
@@ -925,11 +891,7 @@ mod tests {
             Ok(false)
         }
 
-        fn get_feature(
-            &mut self,
-            _length: Option<usize>,
-            _report_id: u8,
-        ) -> Result<Option<Vec<u8>>> {
+        fn get_feature(&mut self, _length: Option<usize>, _report_id: u8) -> Result<Option<Vec<u8>>> {
             Ok(None)
         }
 
@@ -956,11 +918,7 @@ mod tests {
             Ok(vec![test_interface()])
         }
 
-        fn open(
-            &mut self,
-            _interface: &HidInterface,
-            _options: OpenOptions,
-        ) -> Result<Box<dyn HidDevice>> {
+        fn open(&mut self, _interface: &HidInterface, _options: OpenOptions) -> Result<Box<dyn HidDevice>> {
             self.opens.fetch_add(1, Ordering::Relaxed);
             Ok(Box::new(FailingDevice { error: self.error }))
         }
@@ -970,10 +928,7 @@ mod tests {
         }
 
         fn duplicate(&self) -> Self {
-            Self {
-                error: self.error,
-                opens: Arc::clone(&self.opens),
-            }
+            Self { error: self.error, opens: Arc::clone(&self.opens) }
         }
     }
 
@@ -1001,28 +956,18 @@ mod tests {
         };
         let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
-        let Some(store) = temporary
-            .ok()
-            .map(|dir| ConfigStore::new(dir.path().join("BatteryTray")))
-        else {
+        let Some(store) = temporary.ok().map(|dir| ConfigStore::new(dir.path().join("BatteryTray"))) else {
             return;
         };
         // 1 is ERROR_INVALID_FUNCTION: repeating it cannot help. 258 means the
         // driver still owned the read, so a second attempt is worthwhile.
         for (error, expected) in [(1_u32, 1_u32), (258, 2)] {
             let opens = Arc::new(AtomicU32::new(0));
-            let backend = FailingBackend {
-                error,
-                opens: Arc::clone(&opens),
-            };
+            let backend = FailingBackend { error, opens: Arc::clone(&opens) };
             let mut reader = BatteryReader::new(backend, store.clone());
             let reading = reader.read_profile(&profile);
             assert_eq!(reading.status, ReadingStatus::Error);
-            assert_eq!(
-                opens.load(Ordering::Relaxed),
-                expected,
-                "error code {error} must open the device {expected} time(s)"
-            );
+            assert_eq!(opens.load(Ordering::Relaxed), expected, "error code {error} must open the device {expected} time(s)");
         }
     }
 
@@ -1030,44 +975,27 @@ mod tests {
     fn parallel_reads_keep_the_configured_order() {
         let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
-        let Some(store) = temporary
-            .ok()
-            .map(|dir| ConfigStore::new(dir.path().join("BatteryTray")))
-        else {
+        let Some(store) = temporary.ok().map(|dir| ConfigStore::new(dir.path().join("BatteryTray"))) else {
             return;
         };
         let profiles = sample_profiles();
         assert!(profiles.len() >= 2);
         let mut reader = BatteryReader::new(EmptyBackend::default(), store);
         let readings = reader.read_profiles_with_interfaces(&profiles, &[]);
-        let keys = readings
-            .iter()
-            .map(|reading| reading.key.clone())
-            .collect::<Vec<_>>();
-        let expected = profiles
-            .iter()
-            .map(|profile| profile.key.clone())
-            .collect::<Vec<_>>();
+        let keys = readings.iter().map(|reading| reading.key.clone()).collect::<Vec<_>>();
+        let expected = profiles.iter().map(|profile| profile.key.clone()).collect::<Vec<_>>();
         assert_eq!(keys, expected);
-        assert!(readings
-            .iter()
-            .all(|reading| reading.status == ReadingStatus::NotFound));
+        assert!(readings.iter().all(|reading| reading.status == ReadingStatus::NotFound));
     }
 
     #[test]
     fn device_lock_key_identifies_hardware_not_profile_key() {
         let interface = test_interface();
-        let profile = sample_profiles()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| unreachable!());
+        let profile = sample_profiles().into_iter().next().unwrap_or_else(|| unreachable!());
         let mut renamed = profile.clone();
         renamed.key = "another-profile-key".to_owned();
         let with_device = device_lock_key(&profile, std::slice::from_ref(&interface));
-        assert_eq!(
-            with_device,
-            device_lock_key(&renamed, std::slice::from_ref(&interface))
-        );
+        assert_eq!(with_device, device_lock_key(&renamed, std::slice::from_ref(&interface)));
         assert!(with_device.starts_with("if-"));
 
         let mut other_path = interface;
@@ -1097,13 +1025,8 @@ mod tests {
         response[5] = 0;
         response[7] = 2;
         let cache = SharedReadingCache::default();
-        let mut fresh_reader = BatteryReader::with_cache(
-            ResponseBackend {
-                response: Some(response),
-            },
-            store.clone(),
-            Arc::clone(&cache),
-        );
+        let mut fresh_reader =
+            BatteryReader::with_cache(ResponseBackend { response: Some(response) }, store.clone(), Arc::clone(&cache));
         let fresh = fresh_reader.read_profile(&profile);
         assert_eq!(fresh.percent, Some(81));
         let _acquired_at = fresh.updated;
@@ -1114,21 +1037,15 @@ mod tests {
         idle[1] = 1;
         idle[3] = 66;
         idle[5] = 1;
-        let mut sleeping_reader = BatteryReader::with_cache(
-            ResponseBackend {
-                response: Some(idle),
-            },
-            store.clone(),
-            Arc::clone(&cache),
-        );
+        let mut sleeping_reader =
+            BatteryReader::with_cache(ResponseBackend { response: Some(idle) }, store.clone(), Arc::clone(&cache));
         let sleeping = sleeping_reader.read_profile(&profile);
         assert_eq!(sleeping.percent, Some(66));
         assert_eq!(sleeping.status, ReadingStatus::Sleeping);
         assert!(sleeping.message.contains("休眠"));
 
         // Silence after that point falls back to the last level, annotated.
-        let mut silent_reader =
-            BatteryReader::with_cache(ResponseBackend { response: None }, store, cache);
+        let mut silent_reader = BatteryReader::with_cache(ResponseBackend { response: None }, store, cache);
         let silent = silent_reader.read_profile(&profile);
         assert_eq!(silent.percent, Some(66));
         assert_eq!(silent.status, ReadingStatus::Error);
@@ -1139,19 +1056,14 @@ mod tests {
     fn shared_enumeration_and_key_filtering() {
         let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
-        let Some(store) = temporary
-            .ok()
-            .map(|dir| ConfigStore::new(dir.path().join("BatteryTray")))
-        else {
+        let Some(store) = temporary.ok().map(|dir| ConfigStore::new(dir.path().join("BatteryTray"))) else {
             return;
         };
         assert!(crate::profiles::save_profiles(&store, &sample_profiles()).is_ok());
         let mut reader = BatteryReader::new(EmptyBackend::default(), store);
         let readings = reader.read_all(None);
         assert_eq!(readings.len(), 2);
-        assert!(readings
-            .iter()
-            .all(|item| item.status == ReadingStatus::NotFound));
+        assert!(readings.iter().all(|item| item.status == ReadingStatus::NotFound));
         assert_eq!(reader.backend.enumerations, 1);
         let selected = reader.read_all(Some(&["mouse".to_owned(), "unknown".to_owned()]));
         assert_eq!(selected.len(), 1);
@@ -1159,5 +1071,250 @@ mod tests {
         assert_eq!(reader.backend.enumerations, 2);
         assert!(reader.read_all(Some(&[])).is_empty());
         assert_eq!(reader.backend.enumerations, 2);
+    }
+
+    #[derive(Default)]
+    struct ScriptedState {
+        opens: Vec<(bool, bool)>,
+        outputs: Vec<Vec<u8>>,
+        inputs: std::collections::VecDeque<Option<Vec<u8>>>,
+        feature_writes: Vec<Vec<u8>>,
+        feature_reads: Vec<(Option<usize>, u8)>,
+        feature_responses: std::collections::VecDeque<Option<Vec<u8>>>,
+    }
+
+    struct ScriptedBackend {
+        state: Arc<Mutex<ScriptedState>>,
+    }
+
+    impl ScriptedBackend {
+        fn new(inputs: impl IntoIterator<Item = Option<Vec<u8>>>) -> Self {
+            Self::with_features([], inputs)
+        }
+
+        fn with_features(
+            features: impl IntoIterator<Item = Option<Vec<u8>>>,
+            inputs: impl IntoIterator<Item = Option<Vec<u8>>>,
+        ) -> Self {
+            let mut queue = std::collections::VecDeque::new();
+            queue.extend(inputs);
+            let mut feature_queue = std::collections::VecDeque::new();
+            feature_queue.extend(features);
+            Self {
+                state: Arc::new(Mutex::new(ScriptedState {
+                    opens: Vec::new(),
+                    outputs: Vec::new(),
+                    inputs: queue,
+                    feature_writes: Vec::new(),
+                    feature_reads: Vec::new(),
+                    feature_responses: feature_queue,
+                })),
+            }
+        }
+    }
+
+    struct ScriptedDevice {
+        state: Arc<Mutex<ScriptedState>>,
+    }
+
+    impl HidDevice for ScriptedDevice {
+        fn set_feature(&mut self, data: &[u8]) -> Result<bool> {
+            let Ok(mut state) = self.state.lock() else {
+                return Err(BatteryTrayError::Hid("script lock poisoned".to_owned()));
+            };
+            state.feature_writes.push(data.to_vec());
+            Ok(true)
+        }
+
+        fn get_feature(&mut self, length: Option<usize>, report_id: u8) -> Result<Option<Vec<u8>>> {
+            let Ok(mut state) = self.state.lock() else {
+                return Err(BatteryTrayError::Hid("script lock poisoned".to_owned()));
+            };
+            state.feature_reads.push((length, report_id));
+            Ok(state.feature_responses.pop_front().flatten())
+        }
+
+        fn write_output(&mut self, data: &[u8]) -> Result<bool> {
+            let Ok(mut state) = self.state.lock() else {
+                return Ok(false);
+            };
+            state.outputs.push(data.to_vec());
+            Ok(true)
+        }
+
+        fn read_input(&mut self, _timeout_ms: u32) -> Result<Option<Vec<u8>>> {
+            let Ok(mut state) = self.state.lock() else {
+                return Err(BatteryTrayError::Hid("script lock poisoned".to_owned()));
+            };
+            Ok(state.inputs.pop_front().flatten())
+        }
+    }
+
+    impl HidBackend for ScriptedBackend {
+        fn enumerate(&mut self) -> Result<Vec<HidInterface>> {
+            Ok(vec![test_interface()])
+        }
+
+        fn open(&mut self, _interface: &HidInterface, options: OpenOptions) -> Result<Box<dyn HidDevice>> {
+            let Ok(mut state) = self.state.lock() else {
+                return Err(BatteryTrayError::Hid("script lock poisoned".to_owned()));
+            };
+            state.opens.push((options.write, options.read));
+            drop(state);
+            Ok(Box::new(ScriptedDevice { state: Arc::clone(&self.state) }))
+        }
+
+        fn lock(&mut self, _key: &str, _timeout_ms: u32) -> Result<Option<Box<dyn HidLock>>> {
+            Ok(Some(Box::new(EmptyLock)))
+        }
+
+        fn duplicate(&self) -> Self {
+            Self { state: Arc::clone(&self.state) }
+        }
+    }
+
+    fn event_test_profile() -> DeviceProfile {
+        let Some(mut profile) = sample_profiles().into_iter().next() else {
+            unreachable!()
+        };
+        profile.protocol = "hid_event".to_owned();
+        profile.request.bytes_hex.clear();
+        profile.request.settle_ms = 0;
+        profile.request.timeout_ms = 250;
+        profile
+    }
+
+    #[test]
+    fn hid_event_listens_read_only_and_filters_report_ids() {
+        let profile = event_test_profile();
+        let backend = ScriptedBackend::new([Some(vec![1, 0, 0, 99, 0, 0]), Some(vec![0, 0, 0, 73, 0, 0])]);
+        let state = Arc::clone(&backend.state);
+        let mut reader = BatteryReader::new(backend, ConfigStore::new(std::env::temp_dir()));
+        let reading = reader.dispatch(&profile, &[test_interface()]);
+        assert_eq!(reading.status, ReadingStatus::Ok);
+        assert_eq!(reading.percent, Some(73));
+        let Ok(recorded) = state.lock() else {
+            return;
+        };
+        assert_eq!(recorded.opens, vec![(false, true)]);
+        assert!(recorded.outputs.is_empty());
+    }
+
+    #[test]
+    fn hid_event_handshake_and_output_input_share_report_loop() {
+        let mut event = event_test_profile();
+        event.request.bytes_hex = "03 12 07".to_owned();
+        let backend = ScriptedBackend::new([Some(vec![0, 0, 0, 64, 0, 0])]);
+        let state = Arc::clone(&backend.state);
+        let mut reader = BatteryReader::new(backend, ConfigStore::new(std::env::temp_dir()));
+        let reading = reader.dispatch(&event, &[test_interface()]);
+        assert_eq!(reading.status, ReadingStatus::Ok);
+        assert_eq!(reading.percent, Some(64));
+        let Ok(recorded) = state.lock() else {
+            return;
+        };
+        assert_eq!(recorded.opens, vec![(true, true)]);
+        assert_eq!(recorded.outputs, vec![vec![0x03, 0x12, 0x07]]);
+        drop(recorded);
+
+        let mut output_input = event_test_profile();
+        output_input.protocol = "hid_output_input".to_owned();
+        output_input.request.bytes_hex = "03 12 07".to_owned();
+        let backend = ScriptedBackend::new([Some(vec![0, 0, 0, 55, 0, 0])]);
+        let state = Arc::clone(&backend.state);
+        let mut reader = BatteryReader::new(backend, ConfigStore::new(std::env::temp_dir()));
+        let reading = reader.dispatch(&output_input, &[test_interface()]);
+        assert_eq!(reading.status, ReadingStatus::Ok);
+        assert_eq!(reading.percent, Some(55));
+        let Ok(recorded) = state.lock() else {
+            return;
+        };
+        assert_eq!(recorded.opens, vec![(true, true)]);
+        assert_eq!(recorded.outputs, vec![vec![0x03, 0x12, 0x07]]);
+    }
+
+    #[test]
+    fn hid_event_rejects_an_invalid_handshake_without_opening() {
+        let mut profile = event_test_profile();
+        profile.request.bytes_hex = "0G".to_owned();
+        let backend = ScriptedBackend::new([]);
+        let state = Arc::clone(&backend.state);
+        let mut reader = BatteryReader::new(backend, ConfigStore::new(std::env::temp_dir()));
+        let reading = reader.dispatch(&profile, &[test_interface()]);
+        assert_eq!(reading.status, ReadingStatus::Error);
+        assert!(reading.message.contains("请求字节无效"));
+        let Ok(recorded) = state.lock() else {
+            return;
+        };
+        assert!(recorded.opens.is_empty());
+    }
+
+    fn exchange_test_profile() -> DeviceProfile {
+        let mut profile = event_test_profile();
+        profile.protocol = "hid_exchange".to_owned();
+        profile.request.write = "none".to_owned();
+        profile.request.read = "feature".to_owned();
+        profile.request.read_len = 6;
+        profile
+    }
+
+    #[test]
+    fn hid_exchange_read_only_feature_never_writes_a_report() {
+        let profile = exchange_test_profile();
+        let backend = ScriptedBackend::with_features([Some(vec![0, 0, 0, 77, 0, 0])], []);
+        let state = Arc::clone(&backend.state);
+        let mut reader = BatteryReader::new(backend, ConfigStore::new(std::env::temp_dir()));
+        let reading = reader.dispatch(&profile, &[test_interface()]);
+        assert_eq!(reading.status, ReadingStatus::Ok);
+        assert_eq!(reading.percent, Some(77));
+        let Ok(recorded) = state.lock() else {
+            return;
+        };
+        // A Feature read needs a read/write handle on Windows, but neither a
+        // Feature write nor an Output write may be issued.
+        assert_eq!(recorded.opens, vec![(true, false)]);
+        assert!(recorded.feature_writes.is_empty());
+        assert!(recorded.outputs.is_empty());
+        assert_eq!(recorded.feature_reads, vec![(Some(6), 0)]);
+    }
+
+    #[test]
+    fn hid_exchange_output_then_feature_retries_without_guessing() {
+        let mut profile = exchange_test_profile();
+        profile.request.write = "output".to_owned();
+        profile.request.bytes_hex = "03 12 07".to_owned();
+        profile.request.attempts = 2;
+        let backend = ScriptedBackend::with_features([None, Some(vec![0, 0, 0, 72, 0, 0])], []);
+        let state = Arc::clone(&backend.state);
+        let mut reader = BatteryReader::new(backend, ConfigStore::new(std::env::temp_dir()));
+        let reading = reader.dispatch(&profile, &[test_interface()]);
+        assert_eq!(reading.status, ReadingStatus::Ok);
+        assert_eq!(reading.percent, Some(72));
+        let Ok(recorded) = state.lock() else {
+            return;
+        };
+        assert_eq!(recorded.opens, vec![(true, false)]);
+        assert!(recorded.feature_writes.is_empty());
+        assert_eq!(recorded.outputs, vec![vec![0x03, 0x12, 0x07], vec![0x03, 0x12, 0x07]]);
+        assert_eq!(recorded.feature_reads.len(), 2);
+    }
+
+    #[test]
+    fn hid_exchange_read_both_falls_back_to_input() {
+        let mut profile = exchange_test_profile();
+        profile.request.read = "both".to_owned();
+        let backend = ScriptedBackend::with_features([None], [Some(vec![0, 0, 0, 66, 0, 0])]);
+        let state = Arc::clone(&backend.state);
+        let mut reader = BatteryReader::new(backend, ConfigStore::new(std::env::temp_dir()));
+        let reading = reader.dispatch(&profile, &[test_interface()]);
+        assert_eq!(reading.status, ReadingStatus::Ok);
+        assert_eq!(reading.percent, Some(66));
+        let Ok(recorded) = state.lock() else {
+            return;
+        };
+        assert_eq!(recorded.opens, vec![(true, true)]);
+        assert!(recorded.feature_writes.is_empty());
+        assert!(recorded.outputs.is_empty());
+        assert_eq!(recorded.feature_reads.len(), 1);
     }
 }

@@ -36,11 +36,7 @@ pub fn note(message: &str) {
     eprintln!("{message}");
     #[cfg(not(test))]
     {
-        let path = LOG_PATH.get_or_init(|| {
-            crate::config::ConfigStore::from_env()
-                .directory()
-                .join(LOG_FILE)
-        });
+        let path = LOG_PATH.get_or_init(|| crate::config::ConfigStore::from_env().directory().join(LOG_FILE));
         if let Err(error) = append_line(path, message) {
             // stderr only: calling note() again would recurse into this writer.
             eprintln!("写入诊断日志失败：{error}");
@@ -66,10 +62,7 @@ pub fn append_line(path: &Path, message: &str) -> io::Result<()> {
             }
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        *state = Some(Sink {
-            path: path.to_path_buf(),
-            file,
-        });
+        *state = Some(Sink { path: path.to_path_buf(), file });
     }
     let Some(sink) = state.as_mut() else {
         return Ok(());
@@ -80,10 +73,7 @@ pub fn append_line(path: &Path, message: &str) -> io::Result<()> {
         *state = None;
         rotate(path)?;
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        *state = Some(Sink {
-            path: path.to_path_buf(),
-            file,
-        });
+        *state = Some(Sink { path: path.to_path_buf(), file });
     }
     let Some(sink) = state.as_mut() else {
         return Ok(());
@@ -164,10 +154,7 @@ mod tests {
         assert!(rotated.is_file(), "previous log was not kept");
         let fresh = fs::read_to_string(&path).unwrap_or_default();
         assert!(fresh.contains("after-rotate"), "{fresh}");
-        assert!(
-            !fresh.contains("xxxx"),
-            "rotated bytes stayed in the active log"
-        );
+        assert!(!fresh.contains("xxxx"), "rotated bytes stayed in the active log");
     }
 
     #[test]

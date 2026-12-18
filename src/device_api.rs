@@ -9,9 +9,7 @@
 use crate::battery::{HidBackend, HidInterface, OpenOptions};
 use crate::config::ConfigStore;
 use crate::platform::hid::{enumerate_hid, WindowsHidBackend};
-use crate::profiles::{
-    load_profiles, normalize_profile, protocol_document, save_profiles, DeviceProfile,
-};
+use crate::profiles::{load_profiles, normalize_profile, protocol_document, save_profiles, DeviceProfile};
 use crate::protocol::{hex_dump, parse_hex};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -67,9 +65,7 @@ pub fn scan(vid: u16, pid: u16, mi: Option<i16>, passive_ms: u32) -> Value {
         Ok(items) => items
             .into_iter()
             .filter(|item| {
-                item.vendor_id == vid
-                    && item.product_id == pid
-                    && mi.is_none_or(|wanted| item.interface_number == wanted)
+                item.vendor_id == vid && item.product_id == pid && mi.is_none_or(|wanted| item.interface_number == wanted)
             })
             .collect::<Vec<_>>(),
         Err(error) => {
@@ -87,11 +83,7 @@ pub fn scan(vid: u16, pid: u16, mi: Option<i16>, passive_ms: u32) -> Value {
             "hint": "确认设备已连接；接收器离线时先动一下设备再扫描。",
         });
     }
-    let listen_ms = if passive_ms == 0 {
-        DEFAULT_PASSIVE_MS
-    } else {
-        passive_ms
-    };
+    let listen_ms = if passive_ms == 0 { DEFAULT_PASSIVE_MS } else { passive_ms };
     // Every interface spends up to `listen_ms` waiting for unsolicited reports,
     // so scanning them one by one made a two-second scan of eight interfaces
     // take sixteen. Each worker opens its own handles, so they can run at once.
@@ -147,13 +139,7 @@ fn scan_interface(interface: &HidInterface, listen_ms: u32) -> Value {
         // Only interfaces that declare feature reports are worth probing;
         // keyboards and plain collections reject the open anyway.
         if interface.feature_len > 0 {
-            match backend.open(
-                interface,
-                OpenOptions {
-                    write: true,
-                    read: false,
-                },
-            ) {
+            match backend.open(interface, OpenOptions { write: true, read: false }) {
                 Ok(mut device) => {
                     for report_id in FEATURE_REPORT_IDS {
                         let attempt_started = Instant::now();
@@ -181,21 +167,14 @@ fn scan_interface(interface: &HidInterface, listen_ms: u32) -> Value {
         }
 
         if interface.input_len > 0 {
-            match backend.open(
-                interface,
-                OpenOptions {
-                    write: false,
-                    read: true,
-                },
-            ) {
+            match backend.open(interface, OpenOptions { write: false, read: true }) {
                 Ok(mut device) => {
                     let deadline = Instant::now() + Duration::from_millis(u64::from(listen_ms));
                     while Instant::now() < deadline {
                         let remaining = deadline
                             .saturating_duration_since(Instant::now())
                             .as_millis()
-                            .clamp(10, u128::from(u32::MAX))
-                            as u32;
+                            .clamp(10, u128::from(u32::MAX)) as u32;
                         match device.read_input(remaining) {
                             Ok(Some(bytes)) => {
                                 passive.push(json!({
@@ -265,13 +244,7 @@ pub fn send(spec: &SendSpec) -> Value {
     };
     let mut backend = WindowsHidBackend::new();
     let output_mode = spec.mode == "output";
-    let mut device = match backend.open(
-        &interface,
-        OpenOptions {
-            write: true,
-            read: output_mode,
-        },
-    ) {
+    let mut device = match backend.open(&interface, OpenOptions { write: true, read: output_mode }) {
         Ok(device) => device,
         Err(error) => {
             return json!({
@@ -288,8 +261,7 @@ pub fn send(spec: &SendSpec) -> Value {
         match device.write_output(&payload) {
             Ok(true) => {
                 std::thread::sleep(Duration::from_millis(u64::from(spec.settle_ms)));
-                let deadline =
-                    Instant::now() + Duration::from_millis(u64::from(spec.timeout_ms.max(100)));
+                let deadline = Instant::now() + Duration::from_millis(u64::from(spec.timeout_ms.max(100)));
                 let mut last_error = None;
                 while Instant::now() < deadline {
                     let remaining = deadline
@@ -331,9 +303,7 @@ pub fn send(spec: &SendSpec) -> Value {
                         "elapsed_ms": sent_at.elapsed().as_millis() as u64,
                     })),
                     Ok(None) => {}
-                    Err(error) => {
-                        return json!({"ok": false, "error": format!("Feature 读取失败：{error}")})
-                    }
+                    Err(error) => return json!({"ok": false, "error": format!("Feature 读取失败：{error}")}),
                 }
                 None
             }
@@ -356,20 +326,11 @@ pub fn send(spec: &SendSpec) -> Value {
     })
 }
 
-fn pick_interface(
-    vid: u16,
-    pid: u16,
-    mi: Option<i16>,
-    mode: &str,
-) -> std::result::Result<HidInterface, String> {
+fn pick_interface(vid: u16, pid: u16, mi: Option<i16>, mode: &str) -> std::result::Result<HidInterface, String> {
     let interfaces = enumerate_hid().map_err(|error| format!("HID 枚举失败：{error}"))?;
     let mut matches = interfaces
         .into_iter()
-        .filter(|item| {
-            item.vendor_id == vid
-                && item.product_id == pid
-                && mi.is_none_or(|wanted| item.interface_number == wanted)
-        })
+        .filter(|item| item.vendor_id == vid && item.product_id == pid && mi.is_none_or(|wanted| item.interface_number == wanted))
         .collect::<Vec<_>>();
     if matches.is_empty() {
         return Err(format!("没有找到 VID=0x{vid:04X} PID=0x{pid:04X} 的接口"));
@@ -417,11 +378,7 @@ pub fn apply_profile_json(text: &str, test: bool, dry_run: bool) -> Value {
                 continue;
             }
         };
-        let name = object
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let name = object.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
         let existing_key = object.get("key").and_then(Value::as_str).map(str::to_owned);
         let key = existing_key.unwrap_or_else(|| slug(&name));
         let existing = profiles.iter().position(|item| item.key == key);
@@ -480,8 +437,7 @@ pub fn apply_profile_json(text: &str, test: bool, dry_run: bool) -> Value {
         // Enumerate once for the whole run instead of once per device: a
         // SetupAPI walk is the slowest part of a test read and its result is
         // the same for every interface.
-        let mut reader =
-            crate::battery::BatteryReader::new(WindowsHidBackend::new(), store.clone());
+        let mut reader = crate::battery::BatteryReader::new(WindowsHidBackend::new(), store.clone());
         reader
             .read_profiles(&wanted)
             .into_iter()
@@ -546,24 +502,16 @@ pub fn try_protocol_json(text: &str, expect: Option<u8>) -> Value {
             "wrote_config": false,
             "expect": expect,
             "errors": errors,
-            "revise": "按 errors 改字段。protocol 只能是 hid_feature 或 hid_output_input。不要写配置。",
+        "revise": "按 errors 改字段。protocol 只能是 hid_feature、hid_output_input、hid_event 或 hid_exchange；新设备优先只读候选，不要写配置。",
         });
     }
 
     let store = ConfigStore::from_env();
     let mut reader = crate::battery::BatteryReader::new(WindowsHidBackend::new(), store);
     let reading = reader.read_profile(&profile);
-    let received = reading
-        .detail
-        .get("raw")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let received = reading.detail.get("raw").and_then(Value::as_str).unwrap_or("").to_owned();
     let sent = profile.request.bytes_hex.clone();
-    let fresh = matches!(
-        reading.status,
-        crate::protocol::ReadingStatus::Ok | crate::protocol::ReadingStatus::Charging
-    );
+    let fresh = matches!(reading.status, crate::protocol::ReadingStatus::Ok | crate::protocol::ReadingStatus::Charging);
     let close = match (reading.percent, expect) {
         (Some(got), Some(want)) => (i16::from(got) - i16::from(want)).abs() <= 10,
         (Some(_), None) => true,
@@ -615,10 +563,7 @@ fn revise_hint(
     received: &str,
     message: &str,
 ) -> String {
-    let fresh = matches!(
-        status,
-        crate::protocol::ReadingStatus::Ok | crate::protocol::ReadingStatus::Charging
-    );
+    let fresh = matches!(status, crate::protocol::ReadingStatus::Ok | crate::protocol::ReadingStatus::Charging);
     if fresh {
         if let (Some(got), Some(want)) = (percent, expect) {
             if (i16::from(got) - i16::from(want)).abs() > 10 {
@@ -627,22 +572,18 @@ fn revise_hint(
                 );
             }
         }
-        return "读数和用户看到的接近。把同一份 JSON 交给用户粘贴到向导，由用户再确认一次。不要写配置。"
-            .to_owned();
+        return "读数和用户看到的接近。把同一份 JSON 交给用户粘贴到向导，由用户再确认一次。不要写配置。".to_owned();
     }
     match status {
         crate::protocol::ReadingStatus::NotFound => {
             "没有找到匹配接口。核对 vid、pid、interface_number。不要改电量偏移。".to_owned()
         }
-        crate::protocol::ReadingStatus::Busy => {
-            "接口被占用。请用户关掉占用该设备的程序后再试一次。不要改协议。".to_owned()
-        }
+        crate::protocol::ReadingStatus::Busy => "接口被占用。请用户关掉占用该设备的程序后再试一次。不要改协议。".to_owned(),
         crate::protocol::ReadingStatus::Unsupported => {
-            "protocol 只能是 hid_feature 或 hid_output_input。".to_owned()
+            "protocol 只能是 hid_feature、hid_output_input、hid_event 或 hid_exchange。".to_owned()
         }
         crate::protocol::ReadingStatus::Offline | crate::protocol::ReadingStatus::Sleeping => {
-            "设备在休眠，这次读数不能用来改协议。请用户动一下设备或按一下按键，等指示灯亮了再试。不要改 JSON。"
-                .to_owned()
+            "设备在休眠，这次读数不能用来改协议。请用户动一下设备或按一下按键，等指示灯亮了再试。不要改 JSON。".to_owned()
         }
         _ if received.is_empty() => format!(
             "没有收到响应：{message}。请用户先动一下设备或按一下按键再试。醒了仍没有 received_hex，再换查询报文，不要改解码偏移。"
@@ -703,17 +644,10 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
         return Some(emit_json(catalog()));
     }
     if has("--export-protocol") {
-        let Some(index) = arguments
-            .iter()
-            .position(|item| item == "--export-protocol")
-        else {
+        let Some(index) = arguments.iter().position(|item| item == "--export-protocol") else {
             return Some(fail("缺少 --export-protocol"));
         };
-        let Some(key) = arguments
-            .iter()
-            .skip(index + 1)
-            .find(|item| !item.starts_with("--"))
-        else {
+        let Some(key) = arguments.iter().skip(index + 1).find(|item| !item.starts_with("--")) else {
             return Some(fail("缺少设备 key"));
         };
         return Some(print_protocol(key));
@@ -727,9 +661,7 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
             Ok(value) => value,
             Err(error) => return Some(fail(&error)),
         };
-        let mi = options
-            .get("--mi")
-            .and_then(|value| value.parse::<i16>().ok());
+        let mi = options.get("--mi").and_then(|value| value.parse::<i16>().ok());
         let passive = number_option(&options, "--passive-ms", 0);
         return Some(emit_json(scan(vid, pid, mi, passive)));
     }
@@ -749,15 +681,9 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
         let spec = SendSpec {
             vid,
             pid,
-            mi: options
-                .get("--mi")
-                .and_then(|value| value.parse::<i16>().ok()),
+            mi: options.get("--mi").and_then(|value| value.parse::<i16>().ok()),
             hex,
-            mode: options
-                .get("--mode")
-                .map(String::as_str)
-                .unwrap_or("feature")
-                .to_owned(),
+            mode: options.get("--mode").map(String::as_str).unwrap_or("feature").to_owned(),
             settle_ms: number_option(&options, "--settle-ms", 50),
             timeout_ms: number_option(&options, "--timeout-ms", 1000),
             read_len: number_option(&options, "--read-len", 0) as u16,
@@ -765,14 +691,8 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
         return Some(emit_json(send(&spec)));
     }
     if has("--try-protocol") {
-        let index = arguments
-            .iter()
-            .position(|item| item == "--try-protocol")
-            .unwrap_or(0);
-        let path = arguments
-            .iter()
-            .skip(index + 1)
-            .find(|item| !item.starts_with("--"));
+        let index = arguments.iter().position(|item| item == "--try-protocol").unwrap_or(0);
+        let path = arguments.iter().skip(index + 1).find(|item| !item.starts_with("--"));
         let Some(path) = path else {
             return Some(fail("缺少协议文件；用 - 表示从标准输入读取"));
         };
@@ -813,14 +733,8 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
         return Some(emit_json(value));
     }
     if has("--apply-profile") {
-        let index = arguments
-            .iter()
-            .position(|item| item == "--apply-profile")
-            .unwrap_or(0);
-        let path = arguments
-            .iter()
-            .skip(index + 1)
-            .find(|item| !item.starts_with("--"));
+        let index = arguments.iter().position(|item| item == "--apply-profile").unwrap_or(0);
+        let path = arguments.iter().skip(index + 1).find(|item| !item.starts_with("--"));
         let Some(path) = path else {
             return Some(fail("缺少配置路径；用 - 表示从标准输入读取"));
         };
@@ -849,16 +763,14 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
         });
     }
     if has("--install-desktop") {
-        return Some(
-            match crate::platform::shell::install_desktop_shortcut("电量托盘 Rust") {
-                Ok(link) => {
-                    println!("桌面快捷方式：{}", link.display());
-                    println!("未修改开机自启。");
-                    0
-                }
-                Err(error) => fail(&error.to_string()),
-            },
-        );
+        return Some(match crate::platform::system::install_desktop_shortcut("电量托盘 Rust") {
+            Ok(link) => {
+                println!("桌面快捷方式：{}", link.display());
+                println!("未修改开机自启。");
+                0
+            }
+            Err(error) => fail(&error.to_string()),
+        });
     }
     if has("--install") {
         return Some(match install(has("--no-startup")) {
@@ -888,9 +800,7 @@ fn print_help() {
     println!("  --try-protocol device.json [--expect 60]  实机试读，不写配置，并给出修改提示");
     println!("  --apply-profile device.json --dry-run  试读电量但不写配置");
     println!("  --apply-profile device.json --test      整份写入并实测（不走向导的字段合并）");
-    println!(
-        "--try-protocol 把同一份 JSON 再写入 device.json.result.json，终端没有回显时读这个文件。"
-    );
+    println!("--try-protocol 把同一份 JSON 再写入 device.json.result.json，终端没有回显时读这个文件。");
     println!("向导复制的提示词要求 AI 用 --try-protocol 自测；保存仍由向导合并 protocol/match/request/response。");
     println!("--export-protocol 的标准输出就是这份 JSON，不是带 ok 字段的信封。");
     println!("  --apply-profile -                     从标准输入读取配置");
@@ -949,9 +859,7 @@ fn parse_options(arguments: &[String]) -> HashMap<String, String> {
         if argument.starts_with("--") && !argument.contains('=') {
             if let Some(next) = arguments.get(index + 1) {
                 if !next.starts_with("--") {
-                    options
-                        .entry(argument.clone())
-                        .or_insert_with(|| next.clone());
+                    options.entry(argument.clone()).or_insert_with(|| next.clone());
                 }
             }
         }
@@ -1017,27 +925,21 @@ fn list_hid() -> crate::error::Result<()> {
 }
 
 fn install(no_startup: bool) -> crate::error::Result<()> {
-    let executable = crate::platform::shell::tray_executable()?;
+    let executable = crate::platform::system::tray_executable()?;
     let project = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     println!("项目目录：{}", project.display());
     println!("托盘程序：{}", executable.display());
-    for path in crate::platform::shell::legacy_entries() {
+    for path in crate::platform::system::legacy_entries() {
         println!("检测到 Python 版入口（保持原样）：{}", path.display());
     }
-    for entry in crate::platform::shell::ensure_desktop_entries(&project, &executable)? {
-        println!(
-            "{}：{} -> {}（{}）",
-            entry.kind,
-            entry.path.display(),
-            entry.target.display(),
-            entry.method
-        );
+    for entry in crate::platform::system::ensure_desktop_entries(&project, &executable)? {
+        println!("{}：{} -> {}（{}）", entry.kind, entry.path.display(), entry.target.display(), entry.method);
     }
     if no_startup {
-        crate::platform::shell::set_autostart(false)?;
+        crate::platform::system::set_autostart(false)?;
         println!("开机自启：已关闭");
     } else {
-        println!("开机自启：{}", crate::platform::shell::set_autostart(true)?);
+        println!("开机自启：{}", crate::platform::system::set_autostart(true)?);
     }
     Ok(())
 }
@@ -1064,13 +966,7 @@ mod tests {
 
     #[test]
     fn mismatch_is_not_a_successful_read() {
-        let hint = revise_hint(
-            crate::protocol::ReadingStatus::Ok,
-            Some(12),
-            Some(60),
-            "00 0c",
-            "",
-        );
+        let hint = revise_hint(crate::protocol::ReadingStatus::Ok, Some(12), Some(60), "00 0c", "");
         assert!(hint.contains("12%") && hint.contains("60%"), "{hint}");
         assert!(hint.contains("不要写配置"));
     }

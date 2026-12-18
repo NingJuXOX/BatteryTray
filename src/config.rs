@@ -1,3 +1,8 @@
+//! Main configuration store (`config.json`) and its in-process cache.
+//!
+//! `ConfigStore` resolves `%APPDATA%\BatteryTray`, loads with mtime+size
+//! caching, backs up corrupt files, writes atomically, and clamps global
+//! interval/low-battery values. Device profiles live in `profiles`.
 use crate::error::{BatteryTrayError, Result};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -97,10 +102,7 @@ fn forget_config(path: &Path) {
 pub fn clamp_interval(value: Option<&Value>) -> u32 {
     let parsed = match value {
         Some(Value::Number(number)) => number.as_i64().unwrap_or(CONFIG_INTERVAL_DEFAULT as i64),
-        Some(Value::String(text)) => text
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(CONFIG_INTERVAL_DEFAULT as i64),
+        Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(CONFIG_INTERVAL_DEFAULT as i64),
         _ => CONFIG_INTERVAL_DEFAULT as i64,
     };
     parsed.clamp(CONFIG_INTERVAL_MIN as i64, CONFIG_INTERVAL_MAX as i64) as u32
@@ -110,10 +112,7 @@ pub fn clamp_interval(value: Option<&Value>) -> u32 {
 pub fn clamp_low_percent(value: Option<&Value>) -> u8 {
     let parsed = match value {
         Some(Value::Number(number)) => number.as_i64().unwrap_or(LOW_PERCENT_DEFAULT as i64),
-        Some(Value::String(text)) => text
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(LOW_PERCENT_DEFAULT as i64),
+        Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(LOW_PERCENT_DEFAULT as i64),
         _ => LOW_PERCENT_DEFAULT as i64,
     };
     parsed.clamp(0, 100) as u8
@@ -129,20 +128,14 @@ pub struct ConfigStore {
 impl ConfigStore {
     /// Creates a store at an explicit data directory.
     pub fn new(directory: PathBuf) -> Self {
-        Self {
-            directory,
-            corruption_reported: Arc::new(AtomicBool::new(false)),
-        }
+        Self { directory, corruption_reported: Arc::new(AtomicBool::new(false)) }
     }
 
     /// Creates the standard `%APPDATA%\BatteryTray` store.
     pub fn from_env() -> Self {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
-            })
+            .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("AppData").join("Roaming")))
             .unwrap_or_else(|| PathBuf::from("."));
         Self::new(base.join("BatteryTray"))
     }
@@ -201,9 +194,7 @@ impl ConfigStore {
     fn parse_file(&self, path: &Path) -> Result<Map<String, Value>> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::normalize(Map::new()))
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::normalize(Map::new())),
             Err(error) => return Err(error.into()),
         };
         match serde_json::from_slice::<Value>(&bytes) {
@@ -216,14 +207,8 @@ impl ConfigStore {
     /// Moves a corrupt configuration aside and describes the outcome.
     fn reject_corrupt(&self, reason: &str) -> BatteryTrayError {
         match self.backup_corrupt() {
-            Some(path) => BatteryTrayError::Invalid(format!(
-                "{reason}；原文件已备份到 {}，请检查后重试",
-                path.display()
-            )),
-            None => BatteryTrayError::Invalid(format!(
-                "{reason}；备份失败，请手动检查 {}",
-                self.path().display()
-            )),
+            Some(path) => BatteryTrayError::Invalid(format!("{reason}；原文件已备份到 {}，请检查后重试", path.display())),
+            None => BatteryTrayError::Invalid(format!("{reason}；备份失败，请手动检查 {}", self.path().display())),
         }
     }
 
@@ -258,26 +243,16 @@ impl ConfigStore {
     /// Atomically replaces the complete configuration while holding a process lock.
     pub fn save(&self, mut config: Map<String, Value>) -> Result<()> {
         #[cfg(windows)]
-        let _lock = crate::platform::sync::NamedMutex::acquire(
-            crate::platform::sync::CONFIG_MUTEX_NAME,
-            3000,
-        )?
-        .ok_or_else(|| {
-            BatteryTrayError::Invalid("配置文件正被另一个窗口写入，请稍后重试".to_owned())
-        })?;
+        let _lock = crate::platform::sync::NamedMutex::acquire(crate::platform::sync::CONFIG_MUTEX_NAME, 3000)?
+            .ok_or_else(|| BatteryTrayError::Invalid("配置文件正被另一个窗口写入，请稍后重试".to_owned()))?;
         self.write_locked(&mut config)
     }
 
     /// Merges changes into the latest configuration under the same write lock.
     pub fn update(&self, changes: impl IntoIterator<Item = (String, Value)>) -> Result<()> {
         #[cfg(windows)]
-        let _lock = crate::platform::sync::NamedMutex::acquire(
-            crate::platform::sync::CONFIG_MUTEX_NAME,
-            3000,
-        )?
-        .ok_or_else(|| {
-            BatteryTrayError::Invalid("配置文件正被另一个窗口写入，请稍后重试".to_owned())
-        })?;
+        let _lock = crate::platform::sync::NamedMutex::acquire(crate::platform::sync::CONFIG_MUTEX_NAME, 3000)?
+            .ok_or_else(|| BatteryTrayError::Invalid("配置文件正被另一个窗口写入，请稍后重试".to_owned()))?;
         let mut config = self.load_strict()?;
         config.extend(changes);
         self.write_locked(&mut config)
@@ -288,9 +263,9 @@ impl ConfigStore {
         config.insert("interval".to_owned(), Value::from(interval));
         fs::create_dir_all(&self.directory)?;
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary =
-            self.path()
-                .with_extension(format!("json.{}.{}.tmp", std::process::id(), sequence));
+        let temporary = self
+            .path()
+            .with_extension(format!("json.{}.{}.tmp", std::process::id(), sequence));
         let mut bytes = serde_json::to_vec_pretty(config)?;
         bytes.push(b'\n');
         let write_result = (|| -> Result<()> {
@@ -307,9 +282,7 @@ impl ConfigStore {
         if let Err(error) = write_result {
             if let Err(remove_error) = fs::remove_file(&temporary) {
                 if remove_error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(BatteryTrayError::Invalid(format!(
-                        "{error}; 临时文件清理失败：{remove_error}"
-                    )));
+                    return Err(BatteryTrayError::Invalid(format!("{error}; 临时文件清理失败：{remove_error}")));
                 }
             }
             return Err(error);
@@ -335,12 +308,9 @@ impl ConfigStore {
                 Err(error) => return Err(error.into()),
             }
         }
-        Err(BatteryTrayError::Io(last_error.unwrap_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "配置文件正被其他进程占用",
-            )
-        })))
+        Err(BatteryTrayError::Io(
+            last_error.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "配置文件正被其他进程占用")),
+        ))
     }
 
     /// Reads the low-battery threshold. Missing or invalid values use 20.
@@ -397,10 +367,7 @@ mod tests {
         assert!(!store.path().exists());
         let result = store.update([
             ("interval".to_owned(), Value::from(300)),
-            (
-                "calibration".to_owned(),
-                serde_json::json!({"mouse_battery_index": 7}),
-            ),
+            ("calibration".to_owned(), serde_json::json!({"mouse_battery_index": 7})),
         ]);
         assert!(result.is_ok(), "configuration update failed: {result:?}");
         assert_eq!(store.load().get("interval"), Some(&Value::from(300)));
@@ -424,9 +391,7 @@ mod tests {
         assert_eq!(store.load().get("marker"), Some(&Value::from(1)));
 
         // A write through the store must invalidate its own cached copy.
-        assert!(store
-            .update([("marker".to_owned(), Value::from(2))])
-            .is_ok());
+        assert!(store.update([("marker".to_owned(), Value::from(2))]).is_ok());
         assert_eq!(store.load().get("marker"), Some(&Value::from(2)));
     }
 
@@ -445,10 +410,7 @@ mod tests {
         // Writing must refuse rather than replace the damaged file.
         let update = store.update([("interval".to_owned(), Value::from(300))]);
         assert!(update.is_err(), "corrupt config must not be overwritten");
-        assert!(
-            store.path().exists(),
-            "damaged file is preserved and reset to a valid empty object"
-        );
+        assert!(store.path().exists(), "damaged file is preserved and reset to a valid empty object");
 
         let backups = std::fs::read_dir(&root)
             .map(|entries| {
@@ -464,10 +426,7 @@ mod tests {
             })
             .unwrap_or_default();
         assert_eq!(backups.len(), 1, "exactly one backup must be created");
-        assert_eq!(
-            std::fs::read(&backups[0]).ok().as_deref(),
-            Some(original.as_slice())
-        );
+        assert_eq!(std::fs::read(&backups[0]).ok().as_deref(), Some(original.as_slice()));
 
         // The original bytes are preserved and the live file is now valid.
         assert_eq!(store.load().get("interval"), Some(&Value::from(60)));

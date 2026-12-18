@@ -1,3 +1,9 @@
+//! Pure refresh/notification policy helpers.
+//!
+//! Tooltip text formatting/clipping, low-battery alert decisions
+//! (`LowBattery`/`low_battery_action`), and connect/disconnect presence
+//! episodes (`PresenceEpisodes`). Side effects (UI, notifications) are
+//! applied by the caller (`platform::tray`).
 use crate::protocol::{Reading, ReadingStatus};
 use chrono::Local;
 use std::collections::HashSet;
@@ -24,11 +30,7 @@ pub fn format_tooltip(reading: &Reading) -> String {
             if reading.message.trim().is_empty() {
                 format!("{}：{percent}%（{stamp} 更新）", name)
             } else {
-                format!(
-                    "{}：{percent}%（{stamp} 更新，{}）",
-                    name,
-                    reading.message.trim()
-                )
+                format!("{}：{percent}%（{stamp} 更新，{}）", name, reading.message.trim())
             }
         }
     }
@@ -110,15 +112,10 @@ pub struct PresenceEpisodes {
 }
 
 impl PresenceEpisodes {
-    pub fn step(
-        &mut self,
-        readings: &[Reading],
-        absent_hit: &[String],
-    ) -> Vec<(String, EpisodeEvent)> {
+    pub fn step(&mut self, readings: &[Reading], absent_hit: &[String]) -> Vec<(String, EpisodeEvent)> {
         let mut events = Vec::new();
         for reading in readings {
-            let readable = reading.percent.is_some()
-                && matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging);
+            let readable = reading.percent.is_some() && matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging);
             if !readable {
                 continue;
             }
@@ -156,10 +153,7 @@ mod tests {
 
     #[test]
     fn tooltip_matches_legacy_format_and_utf16_limit() {
-        let profile = sample_profiles()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| unreachable!());
+        let profile = sample_profiles().into_iter().next().unwrap_or_else(|| unreachable!());
         let mut reading = Reading::new(&profile, Some(94), ReadingStatus::Ok, "");
         assert!(format_tooltip(&reading).contains("：94%（"));
         reading.percent = None;
@@ -210,14 +204,8 @@ mod tests {
             .is_empty());
         assert!(episodes.connected.contains("mouse"));
         // USB enumeration miss at the debounce threshold: disconnect notice.
-        let events = episodes.step(
-            &[stub_reading("mouse", None, ReadingStatus::NotFound)],
-            &["mouse".to_owned()],
-        );
-        assert_eq!(
-            events,
-            vec![("mouse".to_owned(), EpisodeEvent::Disconnected)]
-        );
+        let events = episodes.step(&[stub_reading("mouse", None, ReadingStatus::NotFound)], &["mouse".to_owned()]);
+        assert_eq!(events, vec![("mouse".to_owned(), EpisodeEvent::Disconnected)]);
         assert!(!episodes.connected.contains("mouse"));
         // Re-plug with a readable battery: connect notice.
         let events = episodes.step(&[stub_reading("mouse", Some(42), ReadingStatus::Ok)], &[]);

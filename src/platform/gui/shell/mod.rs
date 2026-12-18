@@ -5,11 +5,10 @@
 
 use super::studio::Session;
 use crate::error::{BatteryTrayError, Result};
-use crate::platform::shell::PANEL_TITLE;
 use crate::platform::sync::{NamedMutex, TRAY_MUTEX_NAME};
+use crate::platform::system::PANEL_TITLE;
 use ningora::anim::{
-    Indicator, TrackId, CH_FOCUS, CH_HOVER, CH_LIGHT, CH_PRESS, CH_REVEAL, FOCUS, HOVER, PRESS,
-    REVEAL, THEME_ID,
+    Indicator, TrackId, CH_FOCUS, CH_HOVER, CH_LIGHT, CH_PRESS, CH_REVEAL, CH_VALUE, FOCUS, HOVER, KNOB, PRESS, REVEAL, THEME_ID,
 };
 use ningora::clipboard;
 use ningora::frame::{self, Scene};
@@ -60,13 +59,16 @@ const ID_METHOD_JSON: u32 = 301;
 const ID_SCAN: u32 = 310;
 const ID_NEXT: u32 = 311;
 const ID_BACK: u32 = 312;
-const ID_CHECK: u32 = 330;
+
 const ID_TEST: u32 = 331;
 const ID_PROMPT: u32 = 332;
 const ID_SAVE: u32 = 333;
 const ID_DELETE: u32 = 334;
 const ID_PICK: u32 = 335;
 const ID_PICK_TRAY: u32 = 336;
+const ID_SAVE_CANCEL: u32 = 345;
+const ID_SAVE_RETRY: u32 = 346;
+const ID_SAVE_FORCE: u32 = 347;
 const ID_NAME: u32 = 350;
 const ID_FORM_ENABLED: u32 = 360;
 const ID_FORM_TRAY: u32 = 361;
@@ -112,16 +114,27 @@ struct Candidate {
     name: String,
     vid: u16,
     pid: u16,
-    seed: String,
     evidence: String,
+    auto: bool,
+}
+
+/// Which modal overlay is on screen: one slot, two specs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogKind {
+    Update,
+    SaveUnread,
 }
 
 enum Pending {
     None,
-    PickIcon { tray: bool },
+    PickIcon {
+        tray: bool,
+    },
     Delete,
     Open(String),
     ReplaceExe(String),
+    /// Args of a save whose test-read gate is still unresolved.
+    SaveAfterTest(Map<String, Value>),
 }
 
 pub(crate) struct Shell {
@@ -146,7 +159,7 @@ pub(crate) struct Shell {
     notify_form: bool,
     update_hint: String,
     update_new: bool,
-    update_dialog: bool,
+    dialog: Option<DialogKind>,
     update_tag: String,
     update_asset: String,
     update_body: String,
@@ -179,8 +192,7 @@ pub(crate) struct Shell {
     caret: usize,
     pointer: (f32, f32),
     keyboard_focus: bool,
-    scroll: f32,
-    max_scroll: f32,
+    scroll: widgets::Scroll,
     toast: String,
     toast_until: Instant,
     pending: Pending,
@@ -243,7 +255,7 @@ impl Shell {
             notify_form: true,
             update_hint: String::new(),
             update_new: false,
-            update_dialog: false,
+            dialog: None,
             update_tag: String::new(),
             update_asset: String::new(),
             update_body: String::new(),
@@ -276,8 +288,7 @@ impl Shell {
             caret: 0,
             pointer: (0.0, 0.0),
             keyboard_focus: false,
-            scroll: 0.0,
-            max_scroll: 0.0,
+            scroll: widgets::Scroll::new(0.0),
             toast: String::new(),
             toast_until: Instant::now(),
             pending: Pending::None,
@@ -314,18 +325,13 @@ impl Shell {
             }
         }
         self.autostart = text_of(&state, "autostart");
-        self.notify = state
-            .get("notify")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(true);
+        self.notify = state.get("notify").and_then(|value| value.as_bool()).unwrap_or(true);
         self.notify_devices = state
             .get("notify_devices")
             .and_then(|value| value.as_object())
             .map(|map| {
                 map.iter()
-                    .filter_map(|(key, value)| {
-                        value.as_bool().map(|enabled| (key.clone(), enabled))
-                    })
+                    .filter_map(|(key, value)| value.as_bool().map(|enabled| (key.clone(), enabled)))
                     .collect()
             })
             .unwrap_or_default();
@@ -335,10 +341,7 @@ impl Shell {
             .map(|key| self.notify_devices.get(key).copied().unwrap_or(true))
             .unwrap_or(true);
         self.sequence = state.get("sequence").and_then(Value::as_u64).unwrap_or(0);
-        self.published_ms = state
-            .get("published_ms")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        self.published_ms = state.get("published_ms").and_then(Value::as_i64).unwrap_or(0);
         self.stale = state.get("stale").and_then(Value::as_bool).unwrap_or(false);
         let readings = state.get("readings").cloned().unwrap_or(Value::Null);
         self.cards.clear();
@@ -350,21 +353,13 @@ impl Shell {
                         .iter()
                         .find(|item| item.get("key").and_then(Value::as_str) == Some(key.as_str()))
                 });
-                let status = reading
-                    .map(|item| text_of(item, "status"))
-                    .unwrap_or_default();
+                let status = reading.map(|item| text_of(item, "status")).unwrap_or_default();
                 self.cards.push(Card {
                     key,
                     name: text_of(profile, "name"),
                     icon: text_of(profile, "icon"),
-                    enabled: profile
-                        .get("enabled")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
-                    tray: profile
-                        .get("show_in_tray")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
+                    enabled: profile.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    tray: profile.get("show_in_tray").and_then(Value::as_bool).unwrap_or(true),
                     percent: reading
                         .and_then(|item| item.get("percent"))
                         .and_then(Value::as_u64)
@@ -471,43 +466,71 @@ impl Shell {
     fn show_toast(&mut self, message: &str, life: Duration) {
         self.toast = message.to_owned();
         self.toast_until = Instant::now() + life;
-        self.anim
-            .set_goal(TrackId::new(TOAST_ID, CH_REVEAL), 1.0, REVEAL);
+        self.anim.set_goal(TrackId::new(TOAST_ID, CH_REVEAL), 1.0, REVEAL);
     }
 
     fn retire_toast(&mut self) {
         if self.toast.is_empty() || Instant::now() < self.toast_until {
             return;
         }
-        self.anim
-            .set_goal(TrackId::new(TOAST_ID, CH_REVEAL), 0.0, REVEAL);
+        self.anim.set_goal(TrackId::new(TOAST_ID, CH_REVEAL), 0.0, REVEAL);
         if self.anim.get(TrackId::new(TOAST_ID, CH_REVEAL)) < 0.01 {
             self.toast.clear();
         }
     }
 
-    fn open_update_dialog(&mut self) {
-        self.update_dialog = true;
+    fn dialog_track(kind: DialogKind) -> TrackId {
+        match kind {
+            DialogKind::Update => TrackId::new(UPDATE_DIALOG_ID, CH_REVEAL),
+            DialogKind::SaveUnread => TrackId::new(ID_SAVE_CANCEL, CH_REVEAL),
+        }
+    }
+
+    fn open_dialog(&mut self, kind: DialogKind) {
+        self.dialog = Some(kind);
         self.focus_field = 0;
         self.keyboard_focus = false;
-        self.anim
-            .set_goal(TrackId::new(UPDATE_DIALOG_ID, CH_REVEAL), 1.0, REVEAL);
+        self.anim.set_goal(Self::dialog_track(kind), 1.0, REVEAL);
     }
 
-    fn close_update_dialog(&mut self) {
-        self.update_dialog = false;
-        self.anim
-            .set_goal(TrackId::new(UPDATE_DIALOG_ID, CH_REVEAL), 0.0, REVEAL);
+    fn close_dialog(&mut self) {
+        if let Some(kind) = self.dialog {
+            self.dialog = None;
+            self.anim.set_goal(Self::dialog_track(kind), 0.0, REVEAL);
+        }
     }
 
-    fn update_dialog_reveal(&self) -> f32 {
-        self.anim.get(TrackId::new(UPDATE_DIALOG_ID, CH_REVEAL))
+    fn dialog_reveal(&self, kind: DialogKind) -> f32 {
+        self.anim.get(Self::dialog_track(kind))
+    }
+
+    fn dialog_plate_id(kind: DialogKind) -> u32 {
+        match kind {
+            DialogKind::Update => ID_UPDATE_PLATE,
+            DialogKind::SaveUnread => ID_SAVE_CANCEL,
+        }
+    }
+
+    fn dialog_cancel_id(kind: DialogKind) -> u32 {
+        match kind {
+            DialogKind::Update => ID_UPDATE_CANCEL,
+            DialogKind::SaveUnread => ID_SAVE_CANCEL,
+        }
+    }
+
+    /// Unwraps the pending save args, clearing the pending slot.
+    fn take_save_args(&mut self) -> Map<String, Value> {
+        match std::mem::replace(&mut self.pending, Pending::None) {
+            Pending::SaveAfterTest(args) => args,
+            other => {
+                self.pending = other;
+                Map::new()
+            }
+        }
     }
 
     fn toast_alive(&self) -> bool {
-        !self.toast.is_empty()
-            && (Instant::now() < self.toast_until
-                || self.anim.get(TrackId::new(TOAST_ID, CH_REVEAL)) > 0.01)
+        !self.toast.is_empty() && (Instant::now() < self.toast_until || self.anim.get(TrackId::new(TOAST_ID, CH_REVEAL)) > 0.01)
     }
 
     fn call(&mut self, op: &str, args: Map<String, Value>) {
@@ -531,30 +554,26 @@ impl Shell {
                 if result.get("proved").and_then(Value::as_bool) == Some(true) {
                     self.proved = true;
                 }
+                if matches!(self.pending, Pending::SaveAfterTest(_)) {
+                    if result.get("proved").and_then(Value::as_bool) == Some(true) {
+                        let args = self.take_save_args();
+                        self.call("save", args);
+                    } else {
+                        self.open_dialog(DialogKind::SaveUnread);
+                    }
+                }
                 if let Some(devices) = result.get("devices").and_then(Value::as_array) {
                     self.candidates = devices.iter().map(candidate_from).collect();
                 }
                 if let Some(hint) = result.get("hint").and_then(Value::as_str) {
                     self.update_hint = hint.to_owned();
                     self.update_new = result.get("new").and_then(Value::as_bool).unwrap_or(false);
-                    self.update_body = result
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
+                    self.update_body = result.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
                     if self.update_new {
-                        self.update_tag = result
-                            .get("tag")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        self.update_asset = result
-                            .get("asset")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
+                        self.update_tag = result.get("tag").and_then(Value::as_str).unwrap_or("").to_owned();
+                        self.update_asset = result.get("asset").and_then(Value::as_str).unwrap_or("").to_owned();
                         if !self.update_asset.is_empty() {
-                            self.open_update_dialog();
+                            self.open_dialog(DialogKind::Update);
                         }
                     }
                 }
@@ -587,10 +606,7 @@ impl Shell {
         map.insert("enabled".to_owned(), json!(self.enabled));
         map.insert("notify".to_owned(), json!(self.notify_form));
         map.insert("show_in_tray".to_owned(), json!(self.tray));
-        map.insert(
-            "low_percent".to_owned(),
-            json!(parse_u64(&self.device_low).unwrap_or(self.low)),
-        );
+        map.insert("low_percent".to_owned(), json!(parse_u64(&self.device_low).unwrap_or(self.low)));
         map.insert("json".to_owned(), json!(self.protocol));
         map.insert("evidence".to_owned(), json!(self.evidence));
         map.insert("expected".to_owned(), json!(self.expected));
@@ -641,10 +657,12 @@ impl Shell {
                         | ID_SCAN
                         | ID_NEXT
                         | ID_BACK
-                        | ID_CHECK
                         | ID_TEST
                         | ID_PROMPT
                         | ID_SAVE
+                        | ID_SAVE_CANCEL
+                        | ID_SAVE_RETRY
+                        | ID_SAVE_FORCE
                         | ID_DELETE
                         | ID_PICK
                         | ID_PICK_TRAY
@@ -706,7 +724,7 @@ impl Shell {
             ID_UPDATE_OK => {
                 let tag = self.update_tag.clone();
                 let url = self.update_asset.clone();
-                self.close_update_dialog();
+                self.close_dialog();
                 if !url.is_empty() {
                     self.show_toast("正在下载新版本…", Duration::from_secs(300));
                     let mut args = Map::new();
@@ -715,7 +733,7 @@ impl Shell {
                     self.call("download_update", args);
                 }
             }
-            ID_UPDATE_CANCEL | ID_UPDATE_PLATE => self.close_update_dialog(),
+            ID_UPDATE_CANCEL | ID_UPDATE_PLATE => self.close_dialog(),
             ID_METHOD_AI => {
                 self.method = "ai".to_owned();
                 self.proved = false;
@@ -733,7 +751,7 @@ impl Shell {
                     self.accept_pick();
                 }
                 self.step = self.step.saturating_add(1).min(3);
-                self.scroll = 0.0;
+                self.scroll.offset = 0.0;
             }
             ID_BACK => {
                 self.step = match self.step {
@@ -748,11 +766,7 @@ impl Shell {
                     3 => 2,
                     _ => 0,
                 };
-                self.scroll = 0.0;
-            }
-            ID_CHECK => {
-                let args = self.form();
-                self.call("check", args);
+                self.scroll.offset = 0.0;
             }
             ID_TEST => {
                 let args = self.form();
@@ -763,7 +777,25 @@ impl Shell {
                 self.call("prompt", args);
             }
             ID_SAVE => {
+                // Save is gated behind a test-read: proved saves go straight
+                // through, a failed read asks the user in a dialog.
                 let args = self.form();
+                self.pending = Pending::SaveAfterTest(args.clone());
+                self.call("test", args);
+            }
+            ID_SAVE_CANCEL => {
+                self.take_save_args();
+                self.close_dialog();
+            }
+            ID_SAVE_RETRY => {
+                let args = self.take_save_args();
+                self.close_dialog();
+                self.pending = Pending::SaveAfterTest(args.clone());
+                self.call("test", args);
+            }
+            ID_SAVE_FORCE => {
+                let args = self.take_save_args();
+                self.close_dialog();
                 self.call("save", args);
             }
             ID_DELETE => self.pending = Pending::Delete,
@@ -829,14 +861,8 @@ impl Shell {
             let enabled = card.enabled;
             let tray = card.tray;
             match slot {
-                1 => self.call(
-                    "patch",
-                    args(&[("key", json!(key)), ("enabled", json!(!enabled))]),
-                ),
-                2 => self.call(
-                    "patch",
-                    args(&[("key", json!(key)), ("show_in_tray", json!(!tray))]),
-                ),
+                1 => self.call("patch", args(&[("key", json!(key)), ("enabled", json!(!enabled))])),
+                2 => self.call("patch", args(&[("key", json!(key)), ("show_in_tray", json!(!tray))])),
                 _ => {
                     self.session.set_focus(Some(key));
                     self.show_page("connect");
@@ -856,23 +882,13 @@ impl Shell {
         let pid = item.pid;
         let name = item.name.clone();
         let evidence = item.evidence.clone();
-        let seed = item.seed.clone();
         if self.name.is_empty() {
             self.name = name;
         }
         self.evidence = evidence;
-        if self.protocol.is_empty() {
-            self.protocol = seed;
-            self.push_protocol();
-        }
-        self.call(
-            "scan",
-            args(&[
-                ("vid", json!(vid)),
-                ("pid", json!(pid)),
-                ("kind", json!("scan")),
-            ]),
-        );
+        // The protocol box stays empty until the user pastes their own JSON;
+        // the 提示词 button covers the "I need a starting point" case.
+        self.call("scan", args(&[("vid", json!(vid)), ("pid", json!(pid)), ("kind", json!("scan"))]));
     }
 
     fn visual(&self, id: u32) -> Visual {
@@ -893,21 +909,30 @@ impl Shell {
         self.anim.set_goal(TrackId::new(id, channel), goal, motion);
     }
 
+    /// Eased knob value for pill switches: the library draws whatever value the
+    /// host passes, so the shell drives CH_VALUE per switch id.
+    fn switch_knob(&mut self, id: u32, on: bool) -> f32 {
+        let goal = if on { 1.0 } else { 0.0 };
+        self.anim.set_goal(TrackId::new(id, CH_VALUE), goal, KNOB);
+        self.anim.get(TrackId::new(id, CH_VALUE))
+    }
+
     fn hit_at(&self, x: f32, y: f32) -> Option<u32> {
-        if self.update_dialog {
-            let plate = Rect::new(
-                (self.last_rect.w - 420.0) * 0.5,
-                (self.last_rect.h - 220.0) * 0.5,
-                420.0,
-                220.0,
-            );
+        if let Some(kind) = self.dialog {
+            let plate = Rect::new((self.last_rect.w - 420.0) * 0.5, (self.last_rect.h - 220.0) * 0.5, 420.0, 220.0);
             if !plate.contains(x, y) {
-                return Some(ID_UPDATE_PLATE);
+                return Some(Self::dialog_plate_id(kind));
             }
         }
         for hot in self.hits.iter().rev() {
-            if self.update_dialog && !matches!(hot.id, ID_UPDATE_OK | ID_UPDATE_CANCEL) {
-                continue;
+            if let Some(kind) = self.dialog {
+                let allowed: &[u32] = match kind {
+                    DialogKind::Update => &[ID_UPDATE_OK, ID_UPDATE_CANCEL],
+                    DialogKind::SaveUnread => &[ID_SAVE_FORCE, ID_SAVE_RETRY, ID_SAVE_CANCEL],
+                };
+                if !allowed.contains(&hot.id) {
+                    continue;
+                }
             }
             if hot.disabled || !hot.rect.contains(x, y) {
                 continue;
@@ -962,28 +987,12 @@ impl Shell {
         }
     }
 
-    fn paint_footer(
-        &mut self,
-        paint: &mut widgets::Paint<'_>,
-        card: Rect,
-        items: &[(&str, u32, Role)],
-    ) {
+    fn paint_footer(&mut self, paint: &mut widgets::Paint<'_>, card: Rect, items: &[(&str, u32, Role)]) {
         let y = card.bottom() - 48.0;
         let mut x = card.x + (card.w - footer_width(items)) * 0.5;
         for (label, id, role) in items {
-            let width = if label.chars().count() > 2 {
-                84.0
-            } else {
-                72.0
-            };
-            widgets::button(
-                paint,
-                Rect::new(x, y, width, 36.0),
-                label,
-                *role,
-                self.visual(*id),
-                Some(*id),
-            );
+            let width = if label.chars().count() > 2 { 84.0 } else { 72.0 };
+            widgets::button(paint, Rect::new(x, y, width, 36.0), label, *role, self.visual(*id), Some(*id));
             x += width + 8.0;
         }
     }
@@ -998,11 +1007,7 @@ impl Shell {
         } else {
             self.indicator.retarget(span.0, span.1);
         }
-        let visuals = [
-            self.visual(NAV_DEVICES),
-            self.visual(NAV_CONNECT),
-            self.visual(NAV_SETTINGS),
-        ];
+        let visuals = [self.visual(NAV_DEVICES), self.visual(NAV_CONNECT), self.visual(NAV_SETTINGS)];
         widgets::navigation(
             paint,
             nav,
@@ -1034,10 +1039,7 @@ impl Shell {
     }
 
     fn move_caret(&mut self, vk: u16) -> bool {
-        if !matches!(
-            self.focus_field,
-            ID_NAME | ID_INTERVAL | ID_LOW | ID_ACCENT_HEX
-        ) {
+        if !matches!(self.focus_field, ID_NAME | ID_INTERVAL | ID_LOW | ID_ACCENT_HEX) {
             return false;
         }
         let len = field_len(self, self.focus_field);
@@ -1143,10 +1145,7 @@ impl Scene for Shell {
     }
 
     fn text_cursor(&self) -> bool {
-        matches!(
-            self.hover,
-            ID_NAME | ID_INTERVAL | ID_LOW | ID_ACCENT_HEX | ID_PROTOCOL
-        )
+        matches!(self.hover, ID_NAME | ID_INTERVAL | ID_LOW | ID_ACCENT_HEX | ID_PROTOCOL)
     }
 
     fn dark_caption(&self) -> bool {
@@ -1171,19 +1170,12 @@ impl Scene for Shell {
     }
 
     fn wants_frames(&self) -> bool {
-        self.anim.moving()
-            || !self.indicator.settled()
-            || self.toast_alive()
-            || self.job.is_some()
-            || self.probe_hot()
+        self.anim.moving() || !self.indicator.settled() || self.toast_alive() || self.job.is_some() || self.probe_hot()
     }
 
     fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         self.pointer = (x, y);
-        if self.press == ID_PROTOCOL
-            && self.focus_field == ID_PROTOCOL
-            && self.edit.drag(&self.protocol, x, y)
-        {
+        if self.press == ID_PROTOCOL && self.focus_field == ID_PROTOCOL && self.edit.drag(&self.protocol, x, y) {
             return true;
         }
         let next = self.hit_at(x, y).unwrap_or(0);
@@ -1230,7 +1222,7 @@ impl Scene for Shell {
                 Some(rect) => widgets::caret_index(field_value(self, id), rect, x),
                 None => field_len(self, id),
             };
-        } else if id != 0 && id != ID_STEPPER && id != ID_OUTPUT {
+        } else if id == 0 || (id != ID_STEPPER && id != ID_OUTPUT) {
             self.focus_field = 0;
         }
         if id != ID_PROTOCOL {
@@ -1253,26 +1245,26 @@ impl Scene for Shell {
     }
 
     fn wheel(&mut self, delta: i32) {
-        let step = if delta > 0 { -48.0 } else { 48.0 };
         let (x, y) = self.pointer;
         if self.edit.wheel(&self.protocol, x, y, delta) {
             return;
         }
-        self.scroll = (self.scroll + step).clamp(0.0, self.max_scroll);
+        self.scroll.wheel(delta, -48.0);
     }
 
     fn key(&mut self, vk: u16, shift: bool) -> bool {
-        if self.focus_field == ID_PROTOCOL
-            && self.edit.key(&mut self.protocol, vk, shift, ctrl_down())
-        {
+        if self.focus_field == ID_PROTOCOL && self.edit.key(&mut self.protocol, vk, shift, ctrl_down()) {
             return true;
         }
         if matches!(vk, 0x25 | 0x27 | 0x24 | 0x23) {
             return self.move_caret(vk);
         }
         if vk == 0x1B {
-            if self.update_dialog {
-                self.close_update_dialog();
+            if self.dialog.is_some() {
+                if self.dialog == Some(DialogKind::SaveUnread) {
+                    self.take_save_args();
+                }
+                self.close_dialog();
                 return true;
             }
             if self.session.page() == "connect" && self.session.focus().is_none() && self.step > 0 {
@@ -1293,8 +1285,7 @@ impl Scene for Shell {
                 ID_INTERVAL => ID_LOW,
                 _ => ID_NAME,
             };
-            self.anim
-                .set_goal(TrackId::new(self.focus_field, CH_FOCUS), 1.0, FOCUS);
+            self.anim.set_goal(TrackId::new(self.focus_field, CH_FOCUS), 1.0, FOCUS);
             self.caret = field_len(self, self.focus_field);
             return true;
         }
@@ -1314,68 +1305,24 @@ impl Scene for Shell {
         let palette = self.theme.palette(&self.anim);
         paint::clear(target, palette.bg);
         let mut hits = std::mem::take(&mut self.hits);
-        let content = Rect::new(
-            RAIL_W + 16.0,
-            HEADER,
-            (w - RAIL_W - 32.0).max(240.0),
-            (h - HEADER - 12.0).max(80.0),
-        );
+        let content = Rect::new(RAIL_W + 16.0, HEADER, (w - RAIL_W - 32.0).max(240.0), (h - HEADER - 12.0).max(80.0));
         {
-            let mut paint = widgets::Paint {
-                target,
-                fonts,
-                palette,
-                hits: &mut hits,
-            };
+            let mut paint = widgets::Paint { target, fonts, palette, hits: &mut hits };
             paint::clip_push(target, content);
             self.paint_page(&mut paint, content);
             paint::clip_pop(target);
         }
         hits.retain(|hot| overlaps(hot.rect, content));
         {
-            let mut paint = widgets::Paint {
-                target,
-                fonts,
-                palette,
-                hits: &mut hits,
-            };
-            paint::fill(
-                target,
-                Rect::new(0.0, 0.0, RAIL_W, h),
-                0.0,
-                palette.rail,
-                1.0,
-            );
-            paint::fill(
-                target,
-                Rect::new(RAIL_W - 1.0, 0.0, 1.0, h),
-                0.0,
-                palette.line,
-                1.0,
-            );
-            paint::fill(
-                target,
-                Rect::new(RAIL_W, 0.0, (w - RAIL_W).max(0.0), HEADER),
-                0.0,
-                palette.bg,
-                1.0,
-            );
+            let mut paint = widgets::Paint { target, fonts, palette, hits: &mut hits };
+            paint::fill(target, Rect::new(0.0, 0.0, RAIL_W, h), 0.0, palette.rail, 1.0);
+            paint::fill(target, Rect::new(RAIL_W - 1.0, 0.0, 1.0, h), 0.0, palette.line, 1.0);
+            paint::fill(target, Rect::new(RAIL_W, 0.0, (w - RAIL_W).max(0.0), HEADER), 0.0, palette.bg, 1.0);
             self.paint_rail(&mut paint);
             let title = self.page_title();
             let sub = self.page_sub();
-            paint::text(
-                target,
-                &fonts.title,
-                title,
-                Rect::new(RAIL_W + 28.0, 16.0, 280.0, 40.0),
-                palette.text,
-                1.0,
-            );
-            widgets::muted(
-                &mut paint,
-                Rect::new(RAIL_W + 28.0, 58.0, (w - RAIL_W - 250.0).max(160.0), 24.0),
-                &sub,
-            );
+            paint::text(target, &fonts.title, title, Rect::new(RAIL_W + 28.0, 16.0, 280.0, 40.0), palette.text, 1.0);
+            widgets::muted(&mut paint, Rect::new(RAIL_W + 28.0, 58.0, (w - RAIL_W - 250.0).max(160.0), 24.0), &sub);
             if self.session.page() == "devices" {
                 widgets::button(
                     &mut paint,
@@ -1396,42 +1343,51 @@ impl Scene for Shell {
             }
             let reveal = self.anim.get(TrackId::new(TOAST_ID, CH_REVEAL));
             if reveal > 0.01 && !self.toast.is_empty() {
-                widgets::toast_bubble(
-                    &mut paint,
-                    Rect::new(w - 360.0, h - 64.0, 320.0, 40.0),
-                    &self.toast,
-                    reveal,
-                );
+                widgets::toast_bubble(&mut paint, Rect::new(w - 360.0, h - 64.0, 320.0, 40.0), &self.toast, reveal);
             }
-            let dialog_reveal = self.update_dialog_reveal();
-            if dialog_reveal > 0.01 {
-                let plate = Rect::new((w - 420.0) * 0.5, (h - 220.0) * 0.5, 420.0, 220.0);
-                paint.hits.push(Hot {
-                    id: ID_UPDATE_PLATE,
-                    rect: plate,
-                    disabled: false,
-                    kind: HotKind::Click,
-                });
-                let mut excerpt = self.update_body.trim().to_owned();
-                if excerpt.chars().count() > 240 {
-                    excerpt = excerpt.chars().take(240).collect::<String>() + "…";
+            if let Some(kind) = self.dialog {
+                let reveal = self.dialog_reveal(kind);
+                if reveal > 0.01 {
+                    let plate = Rect::new((w - 420.0) * 0.5, (h - 220.0) * 0.5, 420.0, 220.0);
+                    paint
+                        .hits
+                        .push(Hot { id: Self::dialog_plate_id(kind), rect: plate, disabled: false, kind: HotKind::Click });
+                    let body = match kind {
+                        DialogKind::Update => {
+                            let mut excerpt = self.update_body.trim().to_owned();
+                            if excerpt.chars().count() > 240 {
+                                excerpt = excerpt.chars().take(240).collect::<String>() + "…";
+                            }
+                            format!("发现新版本 {}，当前 {}。是否下载并安装更新？\n{}", self.update_tag, self.version, excerpt)
+                        }
+                        DialogKind::SaveUnread => "试读没读到电量。仍要保存这台设备的协议吗？".to_owned(),
+                    };
+                    let (title, danger, confirm_label, ok_id, extra) = match kind {
+                        DialogKind::Update => ("发现新版本", false, "", ID_UPDATE_OK, None),
+                        DialogKind::SaveUnread => (
+                            "未读取到电量",
+                            true,
+                            "直接保存",
+                            ID_SAVE_FORCE,
+                            Some(("再次试读", Role::Primary, self.visual(ID_SAVE_RETRY), ID_SAVE_RETRY)),
+                        ),
+                    };
+                    let cancel_id = Self::dialog_cancel_id(kind);
+                    widgets::dialog(
+                        &mut paint,
+                        Rect::new(0.0, 0.0, w, h),
+                        reveal,
+                        &widgets::Dialog {
+                            title,
+                            body: &body,
+                            confirm: (self.visual(ok_id), self.visual(cancel_id)),
+                            ids: (ok_id, cancel_id),
+                            danger,
+                            extra,
+                            confirm_label,
+                        },
+                    );
                 }
-                let body = format!(
-                    "发现新版本 {}，当前 {}。是否下载并安装更新？\n{}",
-                    self.update_tag, self.version, excerpt
-                );
-                widgets::dialog(
-                    &mut paint,
-                    Rect::new(0.0, 0.0, w, h),
-                    dialog_reveal,
-                    &widgets::Dialog {
-                        title: "发现新版本",
-                        body: &body,
-                        confirm: (self.visual(ID_UPDATE_OK), self.visual(ID_UPDATE_CANCEL)),
-                        ids: (ID_UPDATE_OK, ID_UPDATE_CANCEL),
-                        danger: false,
-                    },
-                );
             }
         }
         self.hits = hits;
@@ -1517,14 +1473,8 @@ impl Scene for Shell {
                 let title = wide("电量托盘");
                 let owner = HWND(self.hwnd as *mut core::ffi::c_void);
                 // SAFETY: both strings outlive the call. The dialog is owned by this window.
-                let answer = unsafe {
-                    MessageBoxW(
-                        owner,
-                        PCWSTR(text.as_ptr()),
-                        PCWSTR(title.as_ptr()),
-                        MB_YESNO | MB_ICONQUESTION,
-                    )
-                };
+                let answer =
+                    unsafe { MessageBoxW(owner, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_YESNO | MB_ICONQUESTION) };
                 if answer.0 != 6 {
                     return;
                 }
@@ -1533,6 +1483,8 @@ impl Scene for Shell {
                 self.loaded_focus = "\u{0}".to_owned();
                 self.show_page("devices");
             }
+            // Resolved in poll_job (save gate) or the dialog arms, never here.
+            Pending::SaveAfterTest(_) => {}
             Pending::None => {}
             Pending::ReplaceExe(path) => self.replace_executable(&path),
         }
@@ -1549,25 +1501,12 @@ fn draw_fit(target: &ID2D1HwndRenderTarget, path: &str, dest: Rect, px: u32) {
 }
 
 /// Loads and uploads the icon once, then reports its pixel size from the cache.
-fn ensure_image(
-    target: &ID2D1HwndRenderTarget,
-    key: u64,
-    path: &str,
-    px: u32,
-) -> Option<(u32, u32)> {
+fn ensure_image(target: &ID2D1HwndRenderTarget, key: u64, path: &str, px: u32) -> Option<(u32, u32)> {
     if let Some(size) = paint::image_size(key) {
         return Some(size);
     }
     let image = crate::icon::custom_glyph_rgba(std::path::Path::new(path), px).ok()?;
-    paint::image(
-        target,
-        key,
-        image.as_raw(),
-        image.width(),
-        image.height(),
-        Rect::new(-8.0, -8.0, 2.0, 2.0),
-        1.0,
-    );
+    paint::image(target, key, image.as_raw(), image.width(), image.height(), Rect::new(-8.0, -8.0, 2.0, 2.0), 1.0);
     paint::image_size(key).or(Some((image.width(), image.height())))
 }
 
@@ -1592,13 +1531,7 @@ fn centered_column(card: Rect, max: f32) -> (f32, f32) {
 fn footer_width(items: &[(&str, u32, Role)]) -> f32 {
     items
         .iter()
-        .map(|(label, _, _)| {
-            if label.chars().count() > 2 {
-                84.0
-            } else {
-                72.0
-            }
-        })
+        .map(|(label, _, _)| if label.chars().count() > 2 { 84.0 } else { 72.0 })
         .sum::<f32>()
         + 8.0 * items.len().saturating_sub(1) as f32
 }
@@ -1682,6 +1615,29 @@ const ICON_KINDS: [(&str, &str); 5] = [
     ("custom", "图片"),
 ];
 
+/// Short alias for the paint context, keeps page signatures on one line.
+pub(super) type P<'a> = widgets::Paint<'a>;
+
+/// One-line click hot region.
+pub(super) fn hit(paint: &mut widgets::Paint<'_>, rect: Rect, id: u32) {
+    paint.hits.push(Hot { id, rect, disabled: false, kind: HotKind::Click });
+}
+
+/// One-line settings switch row: label, hint and the pill switch at the right edge.
+pub(super) fn switch_row(shell: &mut Shell, paint: &mut P<'_>, row: Rect, title: &str, hint: &str, id: u32, on: bool) {
+    widgets::setting_switch_row(paint, row, title, hint, shell.switch_knob(id, on), shell.visual(id), Some(id));
+}
+
+/// One-line button: visual and hit id resolved from the id.
+pub(super) fn btn(paint: &mut widgets::Paint<'_>, shell: &Shell, rect: Rect, label: &str, role: Role, id: u32) {
+    widgets::button(paint, rect, label, role, shell.visual(id), Some(id));
+}
+
+/// One-line text field: caret, visual and hit id resolved from the id.
+pub(super) fn field(paint: &mut widgets::Paint<'_>, shell: &Shell, rect: Rect, text: &str, label: &str, id: u32) {
+    widgets::text_field(paint, rect, text, label, caret_for(shell, id), shell.visual(id), Some(id));
+}
+
 fn caret_for(shell: &Shell, id: u32) -> Option<usize> {
     if shell.focus_field == id {
         Some(shell.caret)
@@ -1721,11 +1677,7 @@ fn glyph_of(kind: &str) -> Glyph {
 }
 
 fn text_of(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned()
+    value.get(key).and_then(Value::as_str).unwrap_or("").to_owned()
 }
 
 fn parse_u64(text: &str) -> Option<u64> {
@@ -1739,10 +1691,7 @@ fn one(key: &str, value: Value) -> Map<String, Value> {
 }
 
 fn args(pairs: &[(&str, Value)]) -> Map<String, Value> {
-    pairs
-        .iter()
-        .map(|(key, value)| ((*key).to_owned(), value.clone()))
-        .collect()
+    pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect()
 }
 
 fn candidate_from(value: &Value) -> Candidate {
@@ -1750,8 +1699,8 @@ fn candidate_from(value: &Value) -> Candidate {
         name: text_of(value, "name"),
         vid: value.get("vid").and_then(Value::as_u64).unwrap_or(0) as u16,
         pid: value.get("pid").and_then(Value::as_u64).unwrap_or(0) as u16,
-        seed: text_of(value, "seed"),
         evidence: text_of(value, "evidence"),
+        auto: value.get("auto").and_then(Value::as_bool).unwrap_or(false),
     }
 }
 
@@ -1764,24 +1713,11 @@ fn paint_caption(raw: isize, bg: [u8; 3], ink: [u8; 3]) {
     let text = COLORREF(u32::from(ink[2]) << 16 | u32::from(ink[1]) << 8 | u32::from(ink[0]));
     // SAFETY: both colors outlive the call. 35 and 36 are DWMWA_CAPTION_COLOR and DWMWA_TEXT_COLOR.
     unsafe {
-        let _bar = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(35),
-            &caption as *const COLORREF as *const core::ffi::c_void,
-            4,
-        );
-        let _ink = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(36),
-            &text as *const COLORREF as *const core::ffi::c_void,
-            4,
-        );
-        let _border = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(34),
-            &caption as *const COLORREF as *const core::ffi::c_void,
-            4,
-        );
+        let _bar =
+            DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(35), &caption as *const COLORREF as *const core::ffi::c_void, 4);
+        let _ink = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(36), &text as *const COLORREF as *const core::ffi::c_void, 4);
+        let _border =
+            DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(34), &caption as *const COLORREF as *const core::ffi::c_void, 4);
     }
 }
 
@@ -1801,11 +1737,7 @@ fn ctrl_down() -> bool {
 fn load_theme(path: &std::path::Path) -> (ThemeMode, [u8; 3]) {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    let mode = match value
-        .get("theme")
-        .and_then(Value::as_str)
-        .unwrap_or("system")
-    {
+    let mode = match value.get("theme").and_then(Value::as_str).unwrap_or("system") {
         "light" => ThemeMode::Light,
         "dark" => ThemeMode::Dark,
         _ => ThemeMode::System,
@@ -1817,11 +1749,7 @@ fn load_theme(path: &std::path::Path) -> (ThemeMode, [u8; 3]) {
             let r = items.first().and_then(Value::as_u64)?;
             let g = items.get(1).and_then(Value::as_u64)?;
             let b = items.get(2).and_then(Value::as_u64)?;
-            Some([
-                u8::try_from(r).ok()?,
-                u8::try_from(g).ok()?,
-                u8::try_from(b).ok()?,
-            ])
+            Some([u8::try_from(r).ok()?, u8::try_from(g).ok()?, u8::try_from(b).ok()?])
         })
         .unwrap_or(ACCENTS[0].0);
     (mode, accent)
@@ -1922,14 +1850,9 @@ impl Shell {
         }
         if probe.warmup_left > 0 {
             probe.warmup_left -= 1;
-            probe.samples.push(ningora::hitch::Presented {
-                t_us,
-                top,
-                bottom,
-                light,
-                round: 0,
-                segment: 0,
-            });
+            probe
+                .samples
+                .push(ningora::hitch::Presented { t_us, top, bottom, light, round: 0, segment: 0 });
             if probe.warmup_left == 0 {
                 return ProbeAction::NavDown;
             }
@@ -1942,23 +1865,14 @@ impl Shell {
         }
         let segment = probe.segment;
         let round = probe.round;
-        probe.samples.push(ningora::hitch::Presented {
-            t_us,
-            top,
-            bottom,
-            light,
-            round,
-            segment,
-        });
+        probe
+            .samples
+            .push(ningora::hitch::Presented { t_us, top, bottom, light, round, segment });
         probe.seg_index = probe.seg_index.saturating_add(1);
         if probe.inject && round == 0 && segment == 1 && probe.seg_index == 4 {
             std::thread::sleep(Duration::from_millis(40));
         }
-        let settled = if segment == 3 {
-            theme_done
-        } else {
-            marker_settled
-        };
+        let settled = if segment == 3 { theme_done } else { marker_settled };
         if settled {
             probe.settle_frames = probe.settle_frames.saturating_add(1);
         } else {
@@ -2002,11 +1916,7 @@ impl Shell {
             }
             ProbeAction::Theme => {
                 let light = self.theme.wants_light();
-                self.theme.mode = if light {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
+                self.theme.mode = if light { ThemeMode::Dark } else { ThemeMode::Light };
                 self.theme.sync(&mut self.anim);
                 if let Some(probe) = self.probe.as_mut() {
                     probe.arm = Some(3);
@@ -2101,14 +2011,8 @@ mod tests {
         assert_eq!(summary_line(7, 0, true), "第 7 次发布 · 快照已过期");
         let now = chrono::Local::now().timestamp_millis();
         assert_eq!(summary_line(3, now, false), "第 3 次发布 · 刚刚");
-        assert_eq!(
-            summary_line(3, now - 42_000, false),
-            "第 3 次发布 · 42 秒前"
-        );
-        assert_eq!(
-            summary_line(3, now - 5 * 60_000, false),
-            "第 3 次发布 · 5 分钟前"
-        );
+        assert_eq!(summary_line(3, now - 42_000, false), "第 3 次发布 · 42 秒前");
+        assert_eq!(summary_line(3, now - 5 * 60_000, false), "第 3 次发布 · 5 分钟前");
         // A clock that went backwards must clamp to zero instead of a huge age.
         assert_eq!(summary_line(3, now + 10_000, false), "第 3 次发布 · 刚刚");
     }
@@ -2117,8 +2021,6 @@ mod tests {
     fn icon_kinds_have_labels_and_start_with_the_tray_glyphs() {
         assert_eq!(ICON_KINDS[0].0, "mouse");
         assert_eq!(ICON_KINDS[4].0, "custom");
-        assert!(ICON_KINDS
-            .iter()
-            .all(|(id, label)| !id.is_empty() && !label.is_empty()));
+        assert!(ICON_KINDS.iter().all(|(id, label)| !id.is_empty() && !label.is_empty()));
     }
 }

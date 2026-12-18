@@ -12,12 +12,7 @@ use std::path::PathBuf;
 fn bases() -> Vec<PathBuf> {
     let mut bases = vec![std::env::temp_dir()];
     if let Ok(executable) = std::env::current_exe() {
-        bases.extend(
-            executable
-                .ancestors()
-                .skip(1)
-                .map(|current| current.join("test-tmp")),
-        );
+        bases.extend(executable.ancestors().skip(1).map(|current| current.join("test-tmp")));
     }
     if let Ok(current) = std::env::current_dir() {
         bases.push(current.join("target").join("test-tmp"));
@@ -30,11 +25,8 @@ fn bases() -> Vec<PathBuf> {
 pub fn temp_dir() -> io::Result<tempfile::TempDir> {
     let mut failures = Vec::new();
     for base in bases() {
-        let prepared = std::fs::create_dir_all(&base).and_then(|()| {
-            tempfile::Builder::new()
-                .prefix("battery-tray-")
-                .tempdir_in(&base)
-        });
+        let prepared =
+            std::fs::create_dir_all(&base).and_then(|()| tempfile::Builder::new().prefix("battery-tray-").tempdir_in(&base));
         match prepared {
             Ok(directory) => return Ok(directory),
             Err(error) => failures.push(format!("{}: {error}", base.display())),
@@ -42,10 +34,6 @@ pub fn temp_dir() -> io::Result<tempfile::TempDir> {
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        format!(
-            "no writable temporary directory ({} candidates tried: {})",
-            failures.len(),
-            failures.join("; ")
-        ),
+        format!("no writable temporary directory ({} candidates tried: {})", failures.len(), failures.join("; ")),
     ))
 }

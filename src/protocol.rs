@@ -1,3 +1,8 @@
+//! Reading/status value types and low-level protocol helpers.
+//!
+//! Defines `Reading`/`ReadingStatus`, hex parsing/dumping for CLI and scans,
+//! and generic response decoding (`decode_generic_response`). Per-protocol
+//! exchange/event sequences are executed in `battery`.
 use crate::error::{BatteryTrayError, Result};
 use crate::profiles::DeviceProfile;
 use chrono::Local;
@@ -53,12 +58,7 @@ pub struct Reading {
 
 impl Reading {
     /// Creates a reading with the current local time and empty details.
-    pub fn new(
-        profile: &DeviceProfile,
-        percent: Option<u8>,
-        status: ReadingStatus,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn new(profile: &DeviceProfile, percent: Option<u8>, status: ReadingStatus, message: impl Into<String>) -> Self {
         Self {
             key: profile.key.clone(),
             name: profile.name.clone(),
@@ -92,10 +92,7 @@ impl Reading {
                 if self.source.is_empty() {
                     format!("{}：{percent}%{charging}", self.name)
                 } else {
-                    format!(
-                        "{}：{percent}%{charging}（数据来源：{}）",
-                        self.name, self.source
-                    )
+                    format!("{}：{percent}%{charging}（数据来源：{}）", self.name, self.source)
                 }
             }
         }
@@ -125,12 +122,12 @@ pub fn parse_hex(text: &str) -> Result<Vec<u8>> {
         .as_bytes()
         .chunks_exact(2)
         .map(|pair| {
-            let high = (pair[0] as char).to_digit(16).ok_or_else(|| {
-                BatteryTrayError::Invalid("请求字节包含非十六进制字符".to_owned())
-            })?;
-            let low = (pair[1] as char).to_digit(16).ok_or_else(|| {
-                BatteryTrayError::Invalid("请求字节包含非十六进制字符".to_owned())
-            })?;
+            let high = (pair[0] as char)
+                .to_digit(16)
+                .ok_or_else(|| BatteryTrayError::Invalid("请求字节包含非十六进制字符".to_owned()))?;
+            let low = (pair[1] as char)
+                .to_digit(16)
+                .ok_or_else(|| BatteryTrayError::Invalid("请求字节包含非十六进制字符".to_owned()))?;
             Ok(((high << 4) | low) as u8)
         })
         .collect()
@@ -138,10 +135,7 @@ pub fn parse_hex(text: &str) -> Result<Vec<u8>> {
 
 /// Converts bytes to uppercase diagnostic hex.
 pub fn hex_dump(data: &[u8]) -> String {
-    data.iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    data.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ")
 }
 
 /// Decodes a generic custom-HID response according to configured offsets.
@@ -150,9 +144,7 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
     let source = format!("HID {}", profile.protocol);
     let mut reading = Reading::new(profile, None, ReadingStatus::Error, "");
     reading.source = source;
-    reading
-        .detail
-        .insert("raw".to_owned(), Value::from(hex_dump(response)));
+    reading.detail.insert("raw".to_owned(), Value::from(hex_dump(response)));
     reading
         .detail
         .insert("protocol".to_owned(), Value::from(profile.protocol.clone()));
@@ -163,18 +155,12 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
         .max(cfg.online_offset)
         .max(cfg.charging_offset);
     if max_offset < 0 || response.len() <= max_offset as usize {
-        reading.message = format!(
-            "响应长度不足（需要至少 {} 字节，实际 {}）",
-            max_offset + 1,
-            response.len()
-        );
+        reading.message = format!("响应长度不足（需要至少 {} 字节，实际 {}）", max_offset + 1, response.len());
         return reading;
     }
     if cfg.online_offset >= 0 && cfg.online_equals >= 0 {
         let online = response[cfg.online_offset as usize] == cfg.online_equals as u8;
-        reading
-            .detail
-            .insert("online".to_owned(), Value::from(online));
+        reading.detail.insert("online".to_owned(), Value::from(online));
         if !online {
             reading.status = ReadingStatus::Offline;
             reading.message = "设备未连接或不在线".to_owned();
@@ -183,9 +169,7 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
     }
     if cfg.valid_offset >= 0 && cfg.valid_equals >= 0 {
         let valid = response[cfg.valid_offset as usize] == cfg.valid_equals as u8;
-        reading
-            .detail
-            .insert("valid".to_owned(), Value::from(valid));
+        reading.detail.insert("valid".to_owned(), Value::from(valid));
         if !valid {
             reading.status = ReadingStatus::Offline;
             reading.message = "设备尚未返回有效电量".to_owned();
@@ -204,11 +188,7 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
     } else {
         u16::from(response[offset])
     };
-    let masked = if cfg.battery_mask == 0 {
-        raw
-    } else {
-        raw & cfg.battery_mask
-    };
+    let masked = if cfg.battery_mask == 0 { raw } else { raw & cfg.battery_mask };
     let value = masked >> cfg.battery_shift.min(15);
     let scaled = f64::from(value) * cfg.battery_scale + f64::from(cfg.battery_adjust);
     if !scaled.is_finite() {
@@ -216,13 +196,10 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
         return reading;
     }
     let percent = scaled.round() as i32;
+    reading.detail.insert("battery_raw".to_owned(), Value::from(value));
     reading
         .detail
-        .insert("battery_raw".to_owned(), Value::from(value));
-    reading.detail.insert(
-        "battery_bytes".to_owned(),
-        Value::from(cfg.battery_bytes.max(1)),
-    );
+        .insert("battery_bytes".to_owned(), Value::from(cfg.battery_bytes.max(1)));
     reading
         .detail
         .insert("battery_offset".to_owned(), Value::from(cfg.battery_offset));
@@ -235,9 +212,7 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
     if cfg.charging_offset >= 0 && cfg.charging_mask > 0 {
         let value = response[cfg.charging_offset as usize];
         let charging = (value & cfg.charging_mask) == cfg.charging_equals;
-        reading
-            .detail
-            .insert("charging".to_owned(), Value::from(charging));
+        reading.detail.insert("charging".to_owned(), Value::from(charging));
         if charging {
             reading.status = ReadingStatus::Charging;
         }
@@ -312,10 +287,7 @@ mod tests {
 
     #[test]
     fn hex_parser_accepts_separators_and_rejects_bad_input() {
-        assert_eq!(
-            parse_hex("0x4B, 80;27_00").unwrap_or_default(),
-            [0x4B, 0x80, 0x27, 0]
-        );
+        assert_eq!(parse_hex("0x4B, 80;27_00").unwrap_or_default(), [0x4B, 0x80, 0x27, 0]);
         assert!(parse_hex("ABC").is_err());
         assert!(parse_hex("GG").is_err());
         assert_eq!(parse_hex(" ").unwrap_or_default(), Vec::<u8>::new());

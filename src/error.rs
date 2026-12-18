@@ -1,3 +1,4 @@
+//! Shared error type for configuration, device I/O and Windows integration.
 use thiserror::Error;
 
 /// Errors produced by configuration, device I/O and Windows integration.

@@ -1,3 +1,9 @@
+//! Tray icon bitmaps: built-in glyphs, uploaded image files (PNG/ICO/BMP/SVG)
+//! and battery-percentage colour/overlay rendering.
+//!
+//! Pure RGBA/ICO encoding plus a scaled-image cache; window/tray icon handles
+//! are created and updated in `platform::tray`. Built-in device silhouettes
+//! come from `ningora::glyph`.
 use crate::error::{BatteryTrayError, Result};
 use image::codecs::ico::IcoEncoder;
 use image::imageops::FilterType;
@@ -42,29 +48,19 @@ fn check_dimensions(width: u32, height: u32) -> Result<()> {
         return Err(BatteryTrayError::Invalid("图片尺寸无效".to_owned()));
     }
     if width > MAX_DIMENSION || height > MAX_DIMENSION {
-        return Err(BatteryTrayError::Invalid(format!(
-            "图片单边不能超过 {MAX_DIMENSION} 像素"
-        )));
+        return Err(BatteryTrayError::Invalid(format!("图片单边不能超过 {MAX_DIMENSION} 像素")));
     }
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(BatteryTrayError::Invalid(format!(
-            "图片像素总数不能超过 {MAX_PIXELS}"
-        )));
+        return Err(BatteryTrayError::Invalid(format!("图片像素总数不能超过 {MAX_PIXELS}")));
     }
     Ok(())
 }
 
 /// Validates format, size and decodability of a custom PNG/ICO/BMP/SVG image.
 pub fn validate_image_file(path: &Path) -> Result<()> {
-    let extension = path
-        .extension()
-        .and_then(|item| item.to_str())
-        .unwrap_or("")
-        .to_lowercase();
+    let extension = path.extension().and_then(|item| item.to_str()).unwrap_or("").to_lowercase();
     if !matches!(extension.as_str(), "png" | "ico" | "bmp" | "svg") {
-        return Err(BatteryTrayError::Invalid(
-            "图标必须是 PNG / ICO / BMP / SVG".to_owned(),
-        ));
+        return Err(BatteryTrayError::Invalid("图标必须是 PNG / ICO / BMP / SVG".to_owned()));
     }
     // One validation path: `load_image` also enforces size and decode limits,
     // so a file replaced after this check cannot cause a huge allocation.
@@ -77,10 +73,7 @@ fn load_image(path: &Path) -> Result<RgbaImage> {
         return Err(BatteryTrayError::Invalid("图片文件为空".to_owned()));
     }
     if metadata.len() > MAX_FILE_BYTES {
-        return Err(BatteryTrayError::Invalid(format!(
-            "图片文件不能超过 {} MiB",
-            MAX_FILE_BYTES / (1024 * 1024)
-        )));
+        return Err(BatteryTrayError::Invalid(format!("图片文件不能超过 {} MiB", MAX_FILE_BYTES / (1024 * 1024))));
     }
     let bytes = fs::read(path)?;
     let is_svg = path
@@ -136,11 +129,7 @@ fn load_svg(bytes: &[u8]) -> Result<RgbaImage> {
     let source = tree.size();
     let source_width = source.width();
     let source_height = source.height();
-    if !source_width.is_finite()
-        || !source_height.is_finite()
-        || source_width <= 0.0
-        || source_height <= 0.0
-    {
+    if !source_width.is_finite() || !source_height.is_finite() || source_width <= 0.0 || source_height <= 0.0 {
         return Err(BatteryTrayError::Invalid("SVG 尺寸无效".to_owned()));
     }
     let long_side = f64::from(source_width.max(source_height));
@@ -153,8 +142,8 @@ fn load_svg(bytes: &[u8]) -> Result<RgbaImage> {
     let height = (f64::from(source_height) * scale).floor().max(1.0) as u32;
     check_dimensions(width, height)?;
 
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
-        .ok_or_else(|| BatteryTrayError::Invalid("SVG 无法生成位图".to_owned()))?;
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(width, height).ok_or_else(|| BatteryTrayError::Invalid("SVG 无法生成位图".to_owned()))?;
     let transform = resvg::tiny_skia::Transform::from_scale(scale as f32, scale as f32);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
@@ -171,8 +160,7 @@ fn load_svg(bytes: &[u8]) -> Result<RgbaImage> {
             }
         }
     }
-    RgbaImage::from_raw(width, height, rgba)
-        .ok_or_else(|| BatteryTrayError::Invalid("SVG 无法生成位图".to_owned()))
+    RgbaImage::from_raw(width, height, rgba).ok_or_else(|| BatteryTrayError::Invalid("SVG 无法生成位图".to_owned()))
 }
 
 fn overlay(canvas: &mut RgbaImage, coverage: &Coverage, color: [u8; 3], opacity: f64) {
@@ -191,21 +179,15 @@ fn overlay(canvas: &mut RgbaImage, coverage: &Coverage, color: [u8; 3], opacity:
             let source_weight = source_alpha / output_alpha;
             let destination_weight = destination_alpha * (1.0 - source_alpha) / output_alpha;
             for channel in 0..3 {
-                pixel[channel] = (f64::from(color[channel]) * source_weight
-                    + f64::from(pixel[channel]) * destination_weight)
-                    .round() as u8;
+                pixel[channel] =
+                    (f64::from(color[channel]) * source_weight + f64::from(pixel[channel]) * destination_weight).round() as u8;
             }
             pixel[3] = (output_alpha * 255.0).round() as u8;
         }
     }
 }
 
-fn battery_layers(
-    size: usize,
-    percent: Option<u8>,
-    charging: bool,
-    light: bool,
-) -> (Coverage, Coverage, Option<Coverage>) {
+fn battery_layers(size: usize, percent: Option<u8>, charging: bool, light: bool) -> (Coverage, Coverage, Option<Coverage>) {
     let scale = 4;
     let bar_height = (size as f64 * 0.16).max(2.2);
     let bar_bottom = size as f64 - (size as f64 * 0.02).max(0.4);
@@ -226,10 +208,7 @@ fn battery_layers(
             (0.86, 0.42),
             (0.55, 0.42),
         ];
-        let points: Vec<_> = base
-            .iter()
-            .map(|(x, y)| (bolt_left + x * width, top + y * height))
-            .collect();
+        let points: Vec<_> = base.iter().map(|(x, y)| (bolt_left + x * width, top + y * height)).collect();
         mask.polygon(&points);
         right = right.min(bolt_left + width * 0.35);
         Some(mask)
@@ -237,14 +216,7 @@ fn battery_layers(
         None
     };
     let mut track = Coverage::new(size, scale);
-    track.rounded_rect(
-        (left + right) / 2.0,
-        (bar_top + bar_bottom) / 2.0,
-        right - left,
-        bar_height,
-        bar_height / 2.0,
-        false,
-    );
+    track.rounded_rect((left + right) / 2.0, (bar_top + bar_bottom) / 2.0, right - left, bar_height, bar_height / 2.0, false);
     let mut fill = Coverage::new(size, scale);
     if let Some(percent) = percent {
         let width = ((right - left) * f64::from(percent) / 100.0)
@@ -264,13 +236,7 @@ fn battery_layers(
 }
 
 /// Renders a built-in device silhouette and battery bar to RGBA pixels.
-pub fn device_icon_rgba(
-    kind: &str,
-    percent: Option<u8>,
-    size: u32,
-    charging: bool,
-    light_taskbar: bool,
-) -> RgbaImage {
+pub fn device_icon_rgba(kind: &str, percent: Option<u8>, size: u32, charging: bool, light_taskbar: bool) -> RgbaImage {
     let size = size.clamp(8, 256) as usize;
     let scale = 4;
     let mut shape = Coverage::new(size, scale);
@@ -290,11 +256,7 @@ pub fn device_icon_rgba(
     } else {
         [128, 132, 138]
     };
-    let track_color = if light_taskbar {
-        [24, 26, 30]
-    } else {
-        [255, 255, 255]
-    };
+    let track_color = if light_taskbar { [24, 26, 30] } else { [255, 255, 255] };
     let mut canvas = RgbaImage::from_pixel(size as u32, size as u32, Rgba([0, 0, 0, 0]));
     overlay(&mut canvas, &track, track_color, 0.34);
     if percent.is_some() {
@@ -363,8 +325,8 @@ fn scaled_icon(path: &Path, size: u32, reserve_bar: bool) -> Result<(Arc<RgbaIma
     let width_ratio = if reserve_bar { 0.86 } else { 0.92 };
     let available_height = (size as f64 * height_ratio).max(4.0) as u32;
     let available_width = (size as f64 * width_ratio).max(4.0) as u32;
-    let ratio = (f64::from(available_width) / f64::from(source.width()))
-        .min(f64::from(available_height) / f64::from(source.height()));
+    let ratio =
+        (f64::from(available_width) / f64::from(source.width())).min(f64::from(available_height) / f64::from(source.height()));
     let width = ((source.width() as f64 * ratio).round() as u32).max(1);
     let height = ((source.height() as f64 * ratio).round() as u32).max(1);
     let image = Arc::new(
@@ -385,15 +347,7 @@ fn scaled_icon(path: &Path, size: u32, reserve_bar: bool) -> Result<(Arc<RgbaIma
     if cache.len() >= SCALED_ICON_LIMIT {
         cache.clear();
     }
-    cache.insert(
-        key,
-        ScaledIcon {
-            signature,
-            image: Arc::clone(&image),
-            offset_x,
-            offset_y,
-        },
-    );
+    cache.insert(key, ScaledIcon { signature, image: Arc::clone(&image), offset_x, offset_y });
     Ok((image, offset_x, offset_y))
 }
 
@@ -410,28 +364,14 @@ pub fn custom_glyph_rgba(path: &Path, size: u32) -> Result<RgbaImage> {
 }
 
 /// Renders a custom image with the same battery bar; missing images use `device`.
-pub fn custom_icon_rgba(
-    path: &Path,
-    percent: Option<u8>,
-    size: u32,
-    charging: bool,
-    light_taskbar: bool,
-) -> Result<RgbaImage> {
+pub fn custom_icon_rgba(path: &Path, percent: Option<u8>, size: u32, charging: bool, light_taskbar: bool) -> Result<RgbaImage> {
     let size = size.clamp(8, 256);
     let (resized, offset_x, offset_y) = scaled_icon(path, size, true)?;
     let mut canvas = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
     image::imageops::overlay(&mut canvas, resized.as_ref(), offset_x, offset_y);
     let (track, fill, bolt) = battery_layers(size as usize, percent, charging, light_taskbar);
-    let track_color = if light_taskbar {
-        [24, 26, 30]
-    } else {
-        [255, 255, 255]
-    };
-    let glyph = if light_taskbar {
-        [56, 60, 68]
-    } else {
-        [226, 230, 236]
-    };
+    let track_color = if light_taskbar { [24, 26, 30] } else { [255, 255, 255] };
+    let glyph = if light_taskbar { [56, 60, 68] } else { [226, 230, 236] };
     overlay(&mut canvas, &track, track_color, 0.34);
     if percent.is_some() {
         overlay(&mut canvas, &fill, percent_color(percent), 1.0);
@@ -445,12 +385,7 @@ pub fn custom_icon_rgba(
 /// Encodes RGBA pixels as an in-memory ICO accepted by native Windows GUI.
 pub fn icon_bytes(image: &RgbaImage) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    IcoEncoder::new(&mut bytes).write_image(
-        image.as_raw(),
-        image.width(),
-        image.height(),
-        image::ColorType::Rgba8.into(),
-    )?;
+    IcoEncoder::new(&mut bytes).write_image(image.as_raw(), image.width(), image.height(), image::ColorType::Rgba8.into())?;
     Ok(bytes)
 }
 
@@ -522,7 +457,8 @@ mod tests {
         assert!(icon_bytes(&rendered).is_ok());
     }
 
-    const RED_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#dc1e28"/></svg>"##;
+    const RED_SVG: &str =
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#dc1e28"/></svg>"##;
 
     #[test]
     fn svg_icon_is_validated_rasterized_and_encoded() {
@@ -571,10 +507,7 @@ mod tests {
         let replaced = custom_icon_rgba(&path, Some(70), 32, false, false);
         assert!(replaced.is_ok(), "render after edit failed: {replaced:?}");
         let replaced = replaced.unwrap_or_else(|_| RgbaImage::new(0, 0));
-        assert!(
-            replaced.pixels().any(|pixel| pixel.0 == [30, 200, 60, 255]),
-            "cache kept the replaced icon"
-        );
+        assert!(replaced.pixels().any(|pixel| pixel.0 == [30, 200, 60, 255]), "cache kept the replaced icon");
     }
 
     #[test]

@@ -1,3 +1,8 @@
+//! Consecutive-failure tracking for automatic reads.
+//!
+//! Polling never stops; `FailurePolicy` only records per-device streaks and
+//! reports when a streak first reaches the threshold so diagnostics can log
+//! the milestone once.
 use std::collections::HashMap;
 
 /// Number of consecutive failures after which the log notes a device once.
@@ -21,10 +26,7 @@ impl Default for FailurePolicy {
 impl FailurePolicy {
     /// Creates a tracker with a threshold of at least one.
     pub fn new(max_failures: u32) -> Self {
-        Self {
-            max_failures: max_failures.max(1),
-            streaks: HashMap::new(),
-        }
+        Self { max_failures: max_failures.max(1), streaks: HashMap::new() }
     }
 
     /// Resets every failure counter.

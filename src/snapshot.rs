@@ -89,9 +89,7 @@ pub fn load(directory: &Path) -> Option<Snapshot> {
     }) {
         return hit;
     }
-    let value = fs::read(&file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let value = fs::read(&file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
     SNAPSHOT_CACHE.with(|slot| *slot.borrow_mut() = Some((signature, value.clone())));
     value
 }
@@ -148,10 +146,7 @@ mod tests {
     use crate::protocol::ReadingStatus;
 
     fn sample(sequence: u64) -> Snapshot {
-        let profile = sample_profiles()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| unreachable!());
+        let profile = sample_profiles().into_iter().next().unwrap_or_else(|| unreachable!());
         Snapshot {
             sequence,
             published_ms: Local::now().timestamp_millis(),

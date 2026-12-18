@@ -1,3 +1,10 @@
+//! Device profile model, validation and persistence.
+//!
+//! `DeviceProfile` holds identity, HID match rules, protocol kind and the
+//! request/response JSON schema. This module normalizes raw JSON, validates
+//! profiles and the full list, loads/saves `devices` through `ConfigStore`
+//! (with icon materialization), exports protocol documents, and owns the
+//! AI prompt template (`make_ai_prompt*`).
 use crate::config::ConfigStore;
 use crate::error::{BatteryTrayError, Result};
 use serde::Serialize;
@@ -17,18 +24,25 @@ fn default_low_percent() -> u8 {
 /// Maximum number of configured devices.
 pub const MAX_PROFILES: usize = 32;
 /// Supported protocol identifiers.
-pub const SUPPORTED_PROTOCOLS: &[&str] = &["hid_feature", "hid_output_input"];
+pub const SUPPORTED_PROTOCOLS: &[&str] = &["hid_feature", "hid_output_input", "hid_event", "hid_exchange"];
 /// Generic protocol identifiers.
-pub const CUSTOM_PROTOCOLS: &[&str] = &["hid_feature", "hid_output_input"];
+pub const CUSTOM_PROTOCOLS: &[&str] = SUPPORTED_PROTOCOLS;
+/// Composable HID exchange write modes.
+pub const EXCHANGE_WRITE_MODES: &[&str] = &["none", "feature", "output"];
+/// Composable HID exchange read modes.
+pub const EXCHANGE_READ_MODES: &[&str] = &["feature", "input", "both"];
+/// Upper bound for composable exchange attempts.
+pub const MAX_EXCHANGE_ATTEMPTS: u8 = 5;
+
+fn is_one(value: &u8) -> bool {
+    *value == 1
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
 /// Supported icon identifiers.
-pub const ICON_KINDS: &[&str] = &[
-    "mouse",
-    "keyboard",
-    "headphone",
-    "gamepad",
-    "device",
-    "custom",
-];
+pub const ICON_KINDS: &[&str] = &["mouse", "keyboard", "headphone", "gamepad", "device", "custom"];
 
 /// HID interface matching rules.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -85,6 +99,18 @@ pub struct RequestConfig {
     /// Optional built-in protocol command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cmd: Option<u8>,
+    /// `hid_exchange` write channel: `none`, `feature` or `output`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub write: String,
+    /// `hid_exchange` read channel: `feature`, `input` or `both`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub read: String,
+    /// `hid_exchange` rounds; omitted legacy fields keep the old single round.
+    #[serde(skip_serializing_if = "is_one")]
+    pub attempts: u8,
+    /// `hid_exchange` delay between rounds, in milliseconds.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub interval_ms: u32,
 }
 
 impl Default for RequestConfig {
@@ -96,6 +122,10 @@ impl Default for RequestConfig {
             feature_len: 0,
             read_len: 0,
             cmd: None,
+            write: String::new(),
+            read: String::new(),
+            attempts: 1,
+            interval_ms: 0,
         }
     }
 }
@@ -243,10 +273,7 @@ fn parse_int(value: &Value) -> Option<i64> {
 }
 
 fn integer(map: &Map<String, Value>, key: &str, default: i64, low: i64, high: i64) -> i64 {
-    map.get(key)
-        .and_then(parse_int)
-        .unwrap_or(default)
-        .clamp(low, high)
+    map.get(key).and_then(parse_int).unwrap_or(default).clamp(low, high)
 }
 
 fn optional_integer(map: &Map<String, Value>, key: &str) -> Option<i64> {
@@ -267,11 +294,7 @@ fn float(map: &Map<String, Value>, key: &str, default: f64) -> f64 {
 }
 
 fn text(map: &Map<String, Value>, key: &str, default: &str) -> String {
-    map.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or(default)
-        .trim()
-        .to_owned()
+    map.get(key).and_then(Value::as_str).unwrap_or(default).trim().to_owned()
 }
 
 fn boolean(map: &Map<String, Value>, key: &str, default: bool) -> bool {
@@ -300,34 +323,19 @@ fn absolute_path(text: &str) -> String {
 
 /// Sample devices for unit tests only.
 ///
-/// The shipped application has no built-in devices: a fresh install starts
-/// with an empty list and the user adds their own through the wizard. These
-/// use made-up identifiers so no real hardware details end up in the repo.
+/// These use made-up identifiers. Real built-in templates live in
+/// [`crate::builtin`] and are added separately when matching hardware is
+/// present.
 #[cfg(test)]
 pub(crate) fn sample_profiles() -> Vec<DeviceProfile> {
     let mut mouse = custom_profile("mouse", "测试鼠标", 1);
     mouse.protocol = "hid_feature".to_owned();
     mouse.icon = "mouse".to_owned();
-    mouse.match_ = MatchConfig {
-        vid: 0x1234,
-        pid: 0x5678,
-        usage_page: Some(0xFFFF),
-        usage: Some(0x0002),
-        ..MatchConfig::default()
-    };
-    mouse.request = RequestConfig {
-        bytes_hex: "00 F7".to_owned(),
-        settle_ms: 50,
-        timeout_ms: 1000,
-        ..RequestConfig::default()
-    };
-    mouse.response = ResponseConfig {
-        battery_offset: 3,
-        online_offset: 5,
-        online_equals: 0,
-        report_id: 0,
-        ..ResponseConfig::default()
-    };
+    mouse.match_ =
+        MatchConfig { vid: 0x1234, pid: 0x5678, usage_page: Some(0xFFFF), usage: Some(0x0002), ..MatchConfig::default() };
+    mouse.request = RequestConfig { bytes_hex: "00 F7".to_owned(), settle_ms: 50, timeout_ms: 1000, ..RequestConfig::default() };
+    mouse.response =
+        ResponseConfig { battery_offset: 3, online_offset: 5, online_equals: 0, report_id: 0, ..ResponseConfig::default() };
     let mut headphone = custom_profile("headphone", "测试耳机", 2);
     headphone.protocol = "hid_output_input".to_owned();
     headphone.icon = "headphone".to_owned();
@@ -340,19 +348,10 @@ pub(crate) fn sample_profiles() -> Vec<DeviceProfile> {
         output_len: 64,
         ..MatchConfig::default()
     };
-    headphone.request = RequestConfig {
-        bytes_hex: "4B 80 27 00".to_owned(),
-        settle_ms: 20,
-        timeout_ms: 1200,
-        ..RequestConfig::default()
-    };
-    headphone.response = ResponseConfig {
-        battery_offset: 9,
-        valid_offset: 8,
-        valid_equals: 1,
-        report_id: 0x4B,
-        ..ResponseConfig::default()
-    };
+    headphone.request =
+        RequestConfig { bytes_hex: "4B 80 27 00".to_owned(), settle_ms: 20, timeout_ms: 1200, ..RequestConfig::default() };
+    headphone.response =
+        ResponseConfig { battery_offset: 9, valid_offset: 8, valid_equals: 1, report_id: 0x4B, ..ResponseConfig::default() };
     vec![mouse, headphone]
 }
 
@@ -395,10 +394,7 @@ fn normalize_match(raw: Option<&Map<String, Value>>, base: &MatchConfig) -> Matc
             .filter(|value| (0..=0xFFFF).contains(value))
             .map(|value| value as u16),
         interface_number: integer(&data, "interface_number", -1, -1, 255) as i16,
-        product_contains: text(&data, "product_contains", "")
-            .chars()
-            .take(80)
-            .collect(),
+        product_contains: text(&data, "product_contains", "").chars().take(80).collect(),
         input_len: integer(&data, "input_len", 0, 0, 4096) as u16,
         output_len: integer(&data, "output_len", 0, 0, 4096) as u16,
         feature_len: integer(&data, "feature_len", 0, 0, 4096) as u16,
@@ -420,6 +416,10 @@ fn normalize_request(raw: Option<&Map<String, Value>>, base: &RequestConfig) -> 
         feature_len: integer(&data, "feature_len", 0, 0, 4096) as u16,
         read_len: integer(&data, "read_len", 0, 0, 4096) as u16,
         cmd: optional_integer(&data, "cmd").map(|value| value.clamp(0, 255) as u8),
+        write: text(&data, "write", ""),
+        read: text(&data, "read", ""),
+        attempts: integer(&data, "attempts", 1, 1, i64::from(MAX_EXCHANGE_ATTEMPTS)) as u8,
+        interval_ms: integer(&data, "interval_ms", 0, 0, 5000) as u32,
     }
 }
 
@@ -520,14 +520,8 @@ pub fn normalize_profile(raw: &Value, key: Option<&str>, uid: Option<u32>) -> De
         tray_icon_path: absolute_path(&text(&data, "tray_icon_path", "")),
         low_percent: integer(&data, "low_percent", 20, 0, 100) as u8,
         match_: normalize_match(data.get("match").and_then(Value::as_object), &base.match_),
-        request: normalize_request(
-            data.get("request").and_then(Value::as_object),
-            &base.request,
-        ),
-        response: normalize_response(
-            data.get("response").and_then(Value::as_object),
-            &base.response,
-        ),
+        request: normalize_request(data.get("request").and_then(Value::as_object), &base.request),
+        response: normalize_response(data.get("response").and_then(Value::as_object), &base.response),
         extra,
     }
 }
@@ -545,11 +539,7 @@ fn new_key(name: &str, used: &HashSet<String>) -> String {
         }
     }
     let base = slug.trim_matches('_').chars().take(32).collect::<String>();
-    let base = if base.is_empty() {
-        "device".to_owned()
-    } else {
-        base
-    };
+    let base = if base.is_empty() { "device".to_owned() } else { base };
     let mut candidate = base.clone();
     let mut index = 2_u32;
     while used.contains(&candidate) {
@@ -568,11 +558,7 @@ pub fn normalize_profiles(raw: &[Value]) -> Vec<DeviceProfile> {
         let Some(object) = value.as_object() else {
             continue;
         };
-        let raw_key = object
-            .get("key")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
+        let raw_key = object.get("key").and_then(Value::as_str).unwrap_or("").trim();
         let name = object.get("name").and_then(Value::as_str).unwrap_or("");
         let key = if !raw_key.is_empty() && !used_keys.contains(raw_key) {
             raw_key.to_owned()
@@ -584,21 +570,13 @@ pub fn normalize_profiles(raw: &[Value]) -> Vec<DeviceProfile> {
             .and_then(parse_int)
             .filter(|uid| *uid >= 1)
             .map(|uid| uid as u32);
-        let mut next_uid = used_uids
-            .iter()
-            .max()
-            .copied()
-            .unwrap_or_default()
-            .saturating_add(1)
-            .max(1);
-        let uid = requested_uid
-            .filter(|uid| !used_uids.contains(uid))
-            .unwrap_or_else(|| {
-                while used_uids.contains(&next_uid) {
-                    next_uid = next_uid.saturating_add(1);
-                }
-                next_uid
-            });
+        let mut next_uid = used_uids.iter().max().copied().unwrap_or_default().saturating_add(1).max(1);
+        let uid = requested_uid.filter(|uid| !used_uids.contains(uid)).unwrap_or_else(|| {
+            while used_uids.contains(&next_uid) {
+                next_uid = next_uid.saturating_add(1);
+            }
+            next_uid
+        });
         let profile = normalize_profile(value, Some(&key), Some(uid));
         used_keys.insert(profile.key.clone());
         used_uids.insert(profile.uid);
@@ -622,7 +600,9 @@ fn profile_cache() -> &'static Mutex<HashMap<PathBuf, ProfileCacheEntry>> {
 /// Loads the configured devices.
 ///
 /// A missing, empty or malformed `devices` array means the user has no
-/// devices. Nothing is injected: deleting every device must stay deleted.
+/// devices. Loading itself injects nothing; built-in templates are added by
+/// [`crate::builtin`] only when their hardware is present. Deleting every
+/// device therefore stays deleted.
 ///
 /// The normalized list is cached per file: a single refresh tick loads the
 /// configuration several times (choosing devices, publishing the snapshot,
@@ -644,38 +624,22 @@ pub fn load_profiles(store: &ConfigStore) -> Vec<DeviceProfile> {
     let config = store.load();
     if let Some(version) = config.get("devices_version").and_then(Value::as_u64) {
         if version > DEVICES_VERSION {
-            crate::diag_warn!(
-                "配置 devices_version={version} 高于本程序的 {DEVICES_VERSION}，仍按当前规则读取，未知字段会保留"
-            );
+            crate::diag_warn!("配置 devices_version={version} 高于本程序的 {DEVICES_VERSION}，仍按当前规则读取，未知字段会保留");
         }
     }
-    let raw = config
-        .get("devices")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let raw = config.get("devices").and_then(Value::as_array).cloned().unwrap_or_default();
     let profiles = normalize_profiles(&raw);
     let mut cache = match profile_cache().lock() {
         Ok(cache) => cache,
         Err(poisoned) => poisoned.into_inner(),
     };
-    cache.insert(
-        path,
-        ProfileCacheEntry {
-            signature,
-            profiles: profiles.clone(),
-        },
-    );
+    cache.insert(path, ProfileCacheEntry { signature, profiles: profiles.clone() });
     profiles
 }
 
 /// Returns only devices enabled for querying.
 pub fn enabled_profiles(profiles: &[DeviceProfile]) -> Vec<DeviceProfile> {
-    profiles
-        .iter()
-        .filter(|item| item.enabled)
-        .cloned()
-        .collect()
+    profiles.iter().filter(|item| item.enabled).cloned().collect()
 }
 
 /// Returns devices that are enabled and visible in the notification area.
@@ -715,9 +679,29 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
             errors.push(format!("{name} 的图标无法读取：{error}"));
         }
     }
+    if profile.protocol == "hid_exchange" {
+        if !EXCHANGE_WRITE_MODES.contains(&profile.request.write.as_str()) {
+            errors.push(format!("{name} 的 request.write 必须是 none、feature 或 output"));
+        }
+        if !EXCHANGE_READ_MODES.contains(&profile.request.read.as_str()) {
+            errors.push(format!("{name} 的 request.read 必须是 feature、input 或 both"));
+        }
+        if profile.request.attempts == 0 || profile.request.attempts > MAX_EXCHANGE_ATTEMPTS {
+            errors.push(format!("{name} 的 request.attempts 必须在 1..={MAX_EXCHANGE_ATTEMPTS}"));
+        }
+    }
     if CUSTOM_PROTOCOLS.contains(&profile.protocol.as_str()) {
+        let exchange_without_write =
+            profile.protocol == "hid_exchange" && profile.request.write == "none" && !profile.request.bytes_hex.trim().is_empty();
+        if exchange_without_write {
+            errors.push(format!("{name} 的 request.write 为 none 时 bytes_hex 必须留空"));
+        }
+        let allows_empty =
+            profile.protocol == "hid_event" || (profile.protocol == "hid_exchange" && profile.request.write == "none");
         match crate::protocol::parse_hex(&profile.request.bytes_hex) {
-            Ok(payload) if payload.is_empty() => errors.push(format!("{name} 缺少请求字节")),
+            Ok(payload) if payload.is_empty() && !allows_empty => {
+                errors.push(format!("{name} 缺少请求字节"));
+            }
             Ok(payload) if payload.len() > 4096 => errors.push(format!("{name} 的请求字节过长")),
             Ok(_) => {}
             Err(error) => errors.push(format!("{name}：{error}")),
@@ -725,21 +709,17 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
         if profile.response.battery_scale == 0.0 || !profile.response.battery_scale.is_finite() {
             errors.push(format!("{name} 的 battery_scale 不能为 0"));
         }
-        let max_offset = (profile.response.battery_offset
-            + i32::from(profile.response.battery_bytes.max(1))
-            - 1)
-        .max(profile.response.valid_offset)
-        .max(profile.response.online_offset)
-        .max(profile.response.charging_offset);
+        let max_offset = (profile.response.battery_offset + i32::from(profile.response.battery_bytes.max(1)) - 1)
+            .max(profile.response.valid_offset)
+            .max(profile.response.online_offset)
+            .max(profile.response.charging_offset);
         let match_len = profile
             .match_
             .input_len
             .max(profile.match_.output_len)
             .max(profile.match_.feature_len) as i32;
         if match_len > 0 && max_offset >= match_len {
-            errors.push(format!(
-                "{name} 的响应偏移 {max_offset} 超出接口长度 {match_len}"
-            ));
+            errors.push(format!("{name} 的响应偏移 {max_offset} 超出接口长度 {match_len}"));
         }
     }
     errors
@@ -774,10 +754,7 @@ fn materialize_icons(store: &ConfigStore, profiles: &mut [DeviceProfile]) -> Res
         crate::icon::validate_image_file(&source)?;
         let bytes = fs::read(&source)?;
         let digest = Sha256::digest(&bytes);
-        let digest_short = digest[..6]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let digest_short = digest[..6].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         let safe_key: String = profile
             .key
             .chars()
@@ -828,10 +805,7 @@ pub fn protocol_document(profile: &DeviceProfile) -> Result<Value> {
 /// A stored `devices_version` newer than [`DEVICES_VERSION`] is left untouched.
 /// This build has no migration for that schema, so writing `1` back would hide
 /// fields a newer program still needs.
-pub fn save_profiles(
-    store: &ConfigStore,
-    profiles: &[DeviceProfile],
-) -> Result<Vec<DeviceProfile>> {
+pub fn save_profiles(store: &ConfigStore, profiles: &[DeviceProfile]) -> Result<Vec<DeviceProfile>> {
     if let Some(version) = store.load().get("devices_version").and_then(Value::as_u64) {
         if version > DEVICES_VERSION {
             return Err(BatteryTrayError::Invalid(format!(
@@ -839,10 +813,7 @@ pub fn save_profiles(
             )));
         }
     }
-    let raw = profiles
-        .iter()
-        .map(DeviceProfile::to_value)
-        .collect::<Result<Vec<_>>>()?;
+    let raw = profiles.iter().map(DeviceProfile::to_value).collect::<Result<Vec<_>>>()?;
     let mut normalized = normalize_profiles(&raw);
     let errors = validate_profiles(&normalized);
     if !errors.is_empty() {
@@ -853,10 +824,7 @@ pub fn save_profiles(
     if !errors.is_empty() {
         return Err(BatteryTrayError::Invalid(errors.join("；")));
     }
-    let devices = normalized
-        .iter()
-        .map(DeviceProfile::to_value)
-        .collect::<Result<Vec<_>>>()?;
+    let devices = normalized.iter().map(DeviceProfile::to_value).collect::<Result<Vec<_>>>()?;
     store.update([
         ("devices".to_owned(), Value::Array(devices)),
         ("devices_version".to_owned(), Value::from(DEVICES_VERSION)),
@@ -874,7 +842,7 @@ pub fn save_profiles(
 /// `{device_block}` carries the evidence for the device the user selected.
 const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议分析助手。任务：为「电量托盘 BatteryTray」的新增向导生成一份可粘贴的只读电量查询协议 JSON。
 
-用户会把你的输出粘贴回向导，点「读取并导入」。程序会按这份协议在实机上发一次查询。读到 0–100 还不够：用户必须确认数字和设备上看到的一样，才会进入保存。保存时只合并 protocol、match、request、response。protocol 只能是 hid_feature 或 hid_output_input。不会采用你给出的名称、图标或其他字段。不要自己写配置，不要执行 --apply-profile，不要让用户打开第三方网页。
+用户会把你的输出粘贴回向导，点「读取并导入」。程序会按这份协议在实机上读取。读到 0–100 还不够：用户必须确认数字和设备上看到的一样，才会进入保存。保存时只合并 protocol、match、request、response。protocol 只能是 hid_feature、hid_output_input、hid_event 或 hid_exchange。不会采用你给出的名称、图标或其他字段。不要自己写配置，不要执行 --apply-profile，不要让用户打开第三方网页。
 
 【目标设备与程序】
 - 目标设备：{name}
@@ -889,9 +857,9 @@ const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议�
 - {interface_lock}
 
 【硬性约束】
-1. 只做只读电量查询；严禁固件升级、恢复出厂、配对清除、重启设备、写存储类命令。
+1. 只做只读电量查询；严禁固件升级、恢复出厂、配对清除、重启设备、写存储类命令。优先 hid_exchange 的 write="none"（不发送任何报文）；只有证据表明设备必须接收查询报文时，才允许最小必要的 Feature 或 Output 查询，绝不能猜测或穷举写入命令。
 2. 不支持串口、私有 IOCTL。
-3. 不得伪造描述符、请求响应或实测结果。证据不足时列出缺少项，不要输出 JSON。
+3. 不得伪造 HID 解析结果、请求响应或实测结果。证据不足时列出缺少项，不要输出 JSON。
 4. 无法确认的字段一律填 -1 或 0，绝不猜测。
 5. 所有响应偏移一律相对「完整响应」，即包含 Report ID 字节。
 6. 字段必须与下方模板一致，不要添加模板里没有的字段。
@@ -900,14 +868,23 @@ const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议�
 【取证】
 1. 上方已经给出用户选中的设备。如果型号、连接方式（2.4G 接收器 / 有线）仍不清楚，先问，不要凭名称猜测。
 2. 接口已经由向导选定，见上方锁定说明。不要另选 MI，除非上一轮失败说明这个接口没有电量报告。
-3. 如果上方给出了官方驱动地址（网址或本地路径），优先从那里逆向查询命令、Report ID、报文长度、电量偏移、充电标志。逆向结论必须标明依据：文件名、函数或字节序列。地址没填时，改用接口证据和实机试读，不要因此拒绝分析。
-4. 没有官方材料时，先给一个查询候选，立刻用【用程序验证】实机试读，再按结果文件改偏移。设备休眠时不回应，请用户先唤醒再读，不要据此断定协议不支持。
-5. 充电标志需要插线前后两组响应才能确认。确认不了就不要启用充电判断。
-6. 证据不足时先列出缺少项，不要输出 JSON。
+3. 向导已经通过 Windows 原生 HID 解析器查看各接口，并在本地合成缓冲区中推算标准字段的位偏移（不会向设备发送探测报告）。如果证据里有「自动识别」的 HID 标准 Battery Strength（Usage Page 0x06 / Usage 0x20，逻辑范围 0–100），优先原样试读它给出的只读候选；其中的报告类型、Report ID、位偏移、位宽和范围来自系统 HID 解析结果，不要凭空改电池偏移。只有实机结果说明候选不适用时，才依据新的证据调整。
+4. 如果上方给出了官方驱动地址（网址或本地路径），优先从那里逆向查询命令、Report ID、报文长度、电量偏移、充电标志。逆向结论必须标明依据：文件名、函数或字节序列。地址没填时，改用接口证据和实机试读，不要因此拒绝分析。
+5. 没有官方材料时，优先从只读 Feature 或 Input 候选开始，立刻用【用程序验证】实机试读，再按结果文件改偏移。只有明确证据表明必须写查询时，才给 Feature/Output 写入候选。设备休眠时不回应，请用户先唤醒再读，不要据此断定协议不支持。
+6. 充电标志需要插线前后两组响应才能确认。确认不了就不要启用充电判断。
+7. 证据不足时先列出缺少项，不要输出 JSON。
 
 【协议与字段】
-- hid_feature：先 SetFeature 发查询，再 GetFeature 读响应。
-- hid_output_input：写 Output 后在超时内读 Input。
+- hid_feature：旧预设，行为不变。先 SetFeature 发查询，再 GetFeature 读响应；bytes_hex 不能为空。
+- hid_output_input：旧预设，行为不变。写 Output 后在超时内读 Input。
+- hid_event：旧预设，行为不变。电量靠设备主动推送的事件报告；request 可留空（纯监听）或填 Output 握手报文，读 Input 时按 response.report_id 过滤。
+- hid_exchange：组合式 HID 传输，适用于旧预设表达不了的新组合（只读 Feature、读前后重试、Output 写后读 Feature、Feature 失败再听 Input 等）。
+  - request.write 只能是 none、feature、output；request.read 只能是 feature、input、both。
+  - write="none"：不发送任何报文，bytes_hex 必须为空。read=feature 直接 GetFeature；read=input 只监听 Input；read=both 先试 Feature，没有电量再监听 Input。优先使用这种只读方式。
+  - write=feature：每轮先 SetFeature 写 bytes_hex；write=output：每轮先写 Output。写后等 settle_ms，再按 read 从 Feature、Input 或两者读取。只有有依据必须发查询时才用，不要猜写命令。
+  - read=feature 或 both：GetFeature 用 response.report_id 作为 Report ID；read=input 或 both：每轮在 timeout_ms 内等待并过滤 Input 报告。
+  - request.attempts：1–5 轮，默认 1；request.interval_ms：0–5000 毫秒，默认 0。不要为碰运气盲目加轮数。
+  - 返回旧三种协议时，新字段可以省略或保留模板默认值（write/read 留空、attempts=1、interval_ms=0）；它们不会改变旧协议行为。不要给已有设备无故切换 protocol。
 - request.bytes_hex：完整发送报文，首字节为 Report ID；无 Report ID 填 00。
 - request.feature_len / request.read_len：完整报文长度（含 Report ID）；未知填 0。
 - response.report_id：只接受指定 Report ID；-1 表示不限制。
@@ -919,6 +896,7 @@ const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议�
 - 匹配优先级：interface_number 精确 > usage_page/usage > input/output/feature_len > product_contains > vid/pid。多候选时列出候选，由用户选择，不要猜一个写进 JSON。
 - product_contains 留空。不要把产品全名写进去，全名匹配会在改名或驱动改字符串后失配。
 - 模板里的空报文和 -1 不是协议，不要照抄成查询命令或电量偏移。
+- 模板里的 write/read/attempts/interval_ms 是 hid_exchange 的字段；若选旧三种协议，按上一条留默认值即可。
 
 【用程序验证】
 1. 把候选 JSON 存成文件，执行（--expect 填用户看到的整数，不要百分号）：
@@ -936,13 +914,14 @@ const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议�
 
 【JSON 模板】
 {
-  "name": "设备名称", "key": "device_key", "protocol": "hid_feature",
+  "name": "设备名称", "key": "device_key", "protocol": "hid_exchange",
   "enabled": true, "show_in_tray": true, "icon": "device",
   "match": {"vid": 0, "pid": 0, "usage_page": null, "usage": null,
     "interface_number": -1, "product_contains": "", "input_len": 0,
     "output_len": 0, "feature_len": 0},
   "request": {"bytes_hex": "", "settle_ms": 50,
-    "timeout_ms": 1000, "feature_len": 0, "read_len": 0},
+    "timeout_ms": 1000, "feature_len": 0, "read_len": 0,
+    "write": "none", "read": "feature", "attempts": 1, "interval_ms": 0},
   "response": {"battery_offset": -1, "battery_bytes": 1, "battery_endian": "le",
     "battery_mask": 0, "battery_shift": 0, "battery_scale": 1, "battery_adjust": 0,
     "valid_offset": -1, "valid_equals": -1, "online_offset": -1,
@@ -964,17 +943,9 @@ pub fn make_ai_prompt_with(profile: &DeviceProfile, evidence: &str) -> String {
 ///
 /// `expected_percent` is the number the user typed before copying. An empty
 /// value is stated as missing so the model does not invent one.
-pub fn make_ai_prompt_for(
-    profile: &DeviceProfile,
-    evidence: &str,
-    expected_percent: &str,
-    driver_source: &str,
-) -> String {
+pub fn make_ai_prompt_for(profile: &DeviceProfile, evidence: &str, expected_percent: &str, driver_source: &str) -> String {
     let vid_pid = if profile.match_.vid > 0 && profile.match_.pid > 0 {
-        format!(
-            "VID=0x{:04X}, PID=0x{:04X}",
-            profile.match_.vid, profile.match_.pid
-        )
+        format!("VID=0x{:04X}, PID=0x{:04X}", profile.match_.vid, profile.match_.pid)
     } else {
         "未知，请先确认设备型号与 VID/PID".to_owned()
     };
@@ -989,8 +960,7 @@ pub fn make_ai_prompt_for(
             profile.match_.interface_number, profile.protocol
         )
     } else {
-        "向导还没有选定接口。先根据接口列表选定一个 MI，写进 interface_number，不要留 -1。"
-            .to_owned()
+        "向导还没有选定接口。先根据接口列表选定一个 MI，写进 interface_number，不要留 -1。".to_owned()
     };
     let expected = if expected_percent.trim().is_empty() {
         "用户还没填".to_owned()
@@ -1000,10 +970,7 @@ pub fn make_ai_prompt_for(
     let driver = if driver_source.trim().is_empty() {
         "用户还没填。可以继续分析，但有官方驱动时请优先逆向。".to_owned()
     } else {
-        format!(
-            "{}。这是用户提供的网址或本地路径，优先从这里逆向协议。",
-            driver_source.trim()
-        )
+        format!("{}。这是用户提供的网址或本地路径，优先从这里逆向协议。", driver_source.trim())
     };
     let program_path = std::env::current_exe()
         .map(|path| path.display().to_string())
@@ -1055,10 +1022,7 @@ mod tests {
     fn save_preserves_unrelated_configuration() {
         let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
-        let Some(store) = temporary
-            .ok()
-            .map(|dir| ConfigStore::new(dir.path().join("BatteryTray")))
-        else {
+        let Some(store) = temporary.ok().map(|dir| ConfigStore::new(dir.path().join("BatteryTray"))) else {
             return;
         };
         assert!(store.set_interval(300).is_ok());
@@ -1072,27 +1036,18 @@ mod tests {
     fn save_refuses_a_newer_devices_version() {
         let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
-        let Some(store) = temporary
-            .ok()
-            .map(|dir| ConfigStore::new(dir.path().join("BatteryTray")))
-        else {
+        let Some(store) = temporary.ok().map(|dir| ConfigStore::new(dir.path().join("BatteryTray"))) else {
             return;
         };
         let saved = save_profiles(&store, &sample_profiles());
         assert!(saved.is_ok(), "save failed: {saved:?}");
         assert!(store
-            .update([(
-                "devices_version".to_owned(),
-                Value::from(DEVICES_VERSION + 1),
-            )])
+            .update([("devices_version".to_owned(), Value::from(DEVICES_VERSION + 1),)])
             .is_ok());
         let refused = save_profiles(&store, &sample_profiles());
         assert!(refused.is_err(), "newer schema was overwritten");
         assert_eq!(load_profiles(&store).len(), 2);
-        assert_eq!(
-            store.load().get("devices_version").and_then(Value::as_u64),
-            Some(DEVICES_VERSION + 1)
-        );
+        assert_eq!(store.load().get("devices_version").and_then(Value::as_u64), Some(DEVICES_VERSION + 1));
     }
 
     #[test]
@@ -1106,10 +1061,7 @@ mod tests {
         let Some(object) = document.as_object() else {
             return;
         };
-        assert_eq!(
-            object.get("protocol").and_then(Value::as_str),
-            Some("hid_output_input")
-        );
+        assert_eq!(object.get("protocol").and_then(Value::as_str), Some("hid_output_input"));
         assert!(object.contains_key("match"));
         assert!(object.contains_key("request"));
         assert!(object.contains_key("response"));
@@ -1123,10 +1075,7 @@ mod tests {
     fn cached_devices_notice_external_edits() {
         let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
-        let Some(store) = temporary
-            .ok()
-            .map(|dir| ConfigStore::new(dir.path().join("BatteryTray")))
-        else {
+        let Some(store) = temporary.ok().map(|dir| ConfigStore::new(dir.path().join("BatteryTray"))) else {
             return;
         };
         let saved = save_profiles(&store, &sample_profiles());
@@ -1137,36 +1086,23 @@ mod tests {
         let mut config = store.load();
         config.insert("devices".to_owned(), Value::Array(Vec::new()));
         assert!(store.save(config).is_ok());
-        assert!(
-            load_profiles(&store).is_empty(),
-            "cache served the previous device list"
-        );
+        assert!(load_profiles(&store).is_empty(), "cache served the previous device list");
     }
 
     #[test]
     fn empty_configuration_stays_empty() {
         let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
-        let Some(store) = temporary
-            .ok()
-            .map(|dir| ConfigStore::new(dir.path().join("BatteryTray")))
-        else {
+        let Some(store) = temporary.ok().map(|dir| ConfigStore::new(dir.path().join("BatteryTray"))) else {
             return;
         };
         // A fresh install has no config file, and no devices to show.
-        assert!(
-            load_profiles(&store).is_empty(),
-            "fresh install has devices"
-        );
+        assert!(load_profiles(&store).is_empty(), "fresh install has devices");
         // Deleting every device must persist instead of restoring built-ins.
         assert!(save_profiles(&store, &[]).is_ok());
         assert!(load_profiles(&store).is_empty(), "empty devices array grew");
         // Field defaults must not depend on the key any more.
-        let blank = normalize_profile(
-            &serde_json::json!({"key": "mouse", "name": "同名设备"}),
-            None,
-            None,
-        );
+        let blank = normalize_profile(&serde_json::json!({"key": "mouse", "name": "同名设备"}), None, None);
         assert_eq!(blank.match_.vid, 0);
         assert_eq!(blank.protocol, "hid_feature");
     }
@@ -1185,6 +1121,93 @@ mod tests {
     }
 
     #[test]
+    fn event_protocol_accepts_empty_handshake_but_others_do_not() {
+        let mut profile = custom_profile("event", "测试事件设备", 1);
+        profile.match_.vid = 0x1234;
+        profile.match_.pid = 0x5678;
+        profile.protocol = "hid_event".to_owned();
+        profile.request.bytes_hex.clear();
+        profile.response.battery_offset = 1;
+        assert!(validate_profile(&profile).is_empty());
+        for protocol in ["hid_output_input", "hid_feature"] {
+            profile.protocol = protocol.to_owned();
+            assert!(
+                validate_profile(&profile).iter().any(|error| error.contains("缺少请求字节")),
+                "{protocol} must still require a request"
+            );
+        }
+    }
+
+    #[test]
+    fn exchange_validates_modes_attempts_and_read_only_payload() {
+        let mut profile = custom_profile("exchange", "测试组合设备", 1);
+        profile.match_.vid = 0x1234;
+        profile.match_.pid = 0x5678;
+        profile.protocol = "hid_exchange".to_owned();
+        profile.request.write = "none".to_owned();
+        profile.request.read = "feature".to_owned();
+        profile.request.bytes_hex.clear();
+        profile.response.battery_offset = 1;
+        assert!(validate_profile(&profile).is_empty());
+
+        profile.request.bytes_hex = "00".to_owned();
+        assert!(validate_profile(&profile).iter().any(|error| error.contains("必须留空")));
+        profile.request.bytes_hex.clear();
+
+        profile.request.read = "unknown".to_owned();
+        assert!(validate_profile(&profile).iter().any(|error| error.contains("request.read")));
+        profile.request.read = "both".to_owned();
+        profile.request.write = "unknown".to_owned();
+        assert!(validate_profile(&profile).iter().any(|error| error.contains("request.write")));
+
+        profile.request.write = "feature".to_owned();
+        assert!(validate_profile(&profile).iter().any(|error| error.contains("缺少请求字节")));
+        profile.request.bytes_hex = "03 12".to_owned();
+        assert!(validate_profile(&profile).is_empty());
+        profile.request.attempts = MAX_EXCHANGE_ATTEMPTS + 1;
+        assert!(validate_profile(&profile)
+            .iter()
+            .any(|error| error.contains("request.attempts")));
+    }
+
+    #[test]
+    fn exchange_fields_are_normalized_and_legacy_json_keeps_old_behavior() {
+        let raw = serde_json::json!({
+            "key": "exchange", "name": "测试组合设备",
+            "match": {"vid": 1, "pid": 2}, "protocol": "hid_exchange",
+            "request": {"bytes_hex": "03", "write": "output", "read": "both",
+                "attempts": 99, "interval_ms": 99999},
+            "response": {"battery_offset": 1}
+        });
+        let normalized = normalize_profile(&raw, None, None);
+        assert_eq!(normalized.request.attempts, MAX_EXCHANGE_ATTEMPTS);
+        assert_eq!(normalized.request.interval_ms, 5000);
+        assert_eq!(normalized.request.write, "output");
+        assert_eq!(normalized.request.read, "both");
+
+        let legacy = serde_json::json!({
+            "key": "legacy", "name": "旧设备",
+            "match": {"vid": 1, "pid": 2}, "protocol": "hid_feature",
+            "request": {"bytes_hex": "01 02", "settle_ms": 20, "timeout_ms": 1000},
+            "response": {"battery_offset": 1}
+        });
+        let old = normalize_profile(&legacy, None, None);
+        assert_eq!(old.protocol, "hid_feature");
+        assert!(old.request.write.is_empty());
+        assert!(old.request.read.is_empty());
+        assert_eq!(old.request.attempts, 1);
+        assert_eq!(old.request.interval_ms, 0);
+        assert!(validate_profile(&old).is_empty());
+        let serialized = old.to_value();
+        assert!(serialized.is_ok());
+        if let Ok(value) = serialized {
+            let request = value.get("request");
+            assert!(request.and_then(|section| section.get("write")).is_none());
+            assert!(request.and_then(|section| section.get("read")).is_none());
+        }
+    }
+
+    #[test]
     fn prompt_contains_protocol_contract() {
         let prompt = make_ai_prompt(&sample_profiles()[0]);
         for token in [
@@ -1197,19 +1220,20 @@ mod tests {
             "--try-protocol",
             ".result.json",
             ".exe",
+            "hid_exchange",
+            "request.write",
+            "request.read",
+            "attempts",
+            "\"write\": \"none\"",
+            "自动识别",
+            "不发送任何报文",
         ] {
             assert!(prompt.contains(token), "missing {token}");
         }
-        assert!(
-            !prompt.contains("{program_path}") && !prompt.contains("{vid_pid}"),
-            "placeholder unresolved"
-        );
+        assert!(!prompt.contains("{program_path}") && !prompt.contains("{vid_pid}"), "placeholder unresolved");
         assert!(!prompt.contains("charging_shift"), "prompt invents a field");
         assert!(!prompt.contains("tool.pudiu.com"), "prompt points off-app");
-        assert!(
-            !prompt.contains("--dry-run"),
-            "prompt must not drive CLI writes"
-        );
+        assert!(!prompt.contains("--dry-run"), "prompt must not drive CLI writes");
         // No machine-specific paths or menu entries that no longer exist.
         assert!(!prompt.contains("C:/Users/"));
         assert!(!prompt.contains("调试版"));
@@ -1217,27 +1241,12 @@ mod tests {
         assert!(!prompt.contains("【接口证据】"));
         assert!(!prompt.contains("--catalog"));
         assert!(!prompt.contains("battery-tray-cli"));
-        assert!(
-            !prompt.contains("00 F7 00"),
-            "template teaches a fake request"
-        );
-        assert!(
-            !prompt.contains("\"battery_offset\": 3"),
-            "template teaches a fake offset"
-        );
-        assert!(
-            !prompt.contains("--send"),
-            "prompt must not send the user to the CLI"
-        );
+        assert!(!prompt.contains("00 F7 00"), "template teaches a fake request");
+        assert!(!prompt.contains("\"battery_offset\": 3"), "template teaches a fake offset");
+        assert!(!prompt.contains("--send"), "prompt must not send the user to the CLI");
         assert!(prompt.contains("不要照抄"), "missing copy warning");
-        assert!(
-            prompt.contains("用户还没填"),
-            "missing expected-percent slot"
-        );
-        assert!(
-            !prompt.contains("{interface_lock}") && !prompt.contains("{expected_percent}"),
-            "placeholder unresolved"
-        );
+        assert!(prompt.contains("用户还没填"), "missing expected-percent slot");
+        assert!(!prompt.contains("{interface_lock}") && !prompt.contains("{expected_percent}"), "placeholder unresolved");
     }
 
     #[test]

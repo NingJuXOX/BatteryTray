@@ -1,3 +1,10 @@
+//! Resident tray process.
+//!
+//! `run` starts the native notification-area loop. `TrayState` owns icon
+//! slots, debounces refresh requests, collects results from read workers,
+//! publishes snapshots, syncs configuration changes, and raises low-battery,
+//! connect and removal notifications; `TraySlot` builds and updates each
+//! percentage icon.
 #![allow(deprecated)]
 
 use crate::battery::{BatteryReader, HidInterface, SharedReadingCache};
@@ -5,12 +12,10 @@ use crate::config::{ConfigStore, INTERVAL_CHOICES};
 use crate::error::{BatteryTrayError, Result};
 use crate::icon::{custom_icon_rgba, device_icon_rgba, icon_bytes};
 use crate::platform::hid::WindowsHidBackend;
-use crate::platform::shell::{self, AutostartState};
 use crate::platform::sync::{NamedMutex, TRAY_MUTEX_NAME};
+use crate::platform::system::{self, AutostartState};
 use crate::policy::FailurePolicy;
-use crate::profiles::{
-    custom_profile, enabled_profiles, load_profiles, tray_profiles, DeviceProfile, MAX_PROFILES,
-};
+use crate::profiles::{custom_profile, enabled_profiles, load_profiles, tray_profiles, DeviceProfile, MAX_PROFILES};
 use crate::protocol::{Reading, ReadingStatus};
 use crate::refresh::{compose_tooltip, low_battery_action, LowBattery};
 use crate::snapshot;
@@ -105,11 +110,7 @@ mod tests {
         let usb = interface(r"\\?\hid#vid_374a&pid_a322&mi_02#9&aa0cfae&0&0000");
         let mut rounds = HashMap::new();
 
-        let kept = keep_present_receivers(
-            vec![receiver_device()],
-            std::slice::from_ref(&usb),
-            &mut rounds,
-        );
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&usb), &mut rounds);
         assert_eq!(kept.len(), 1);
 
         // One miss is not proof: a re-enumeration can briefly look empty.
@@ -117,17 +118,9 @@ mod tests {
         assert_eq!(kept.len(), 1, "an empty enumeration must not hide anything");
 
         let other = foreign_interface();
-        let kept = keep_present_receivers(
-            vec![receiver_device()],
-            std::slice::from_ref(&other),
-            &mut rounds,
-        );
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
         assert_eq!(kept.len(), 1, "the first miss is tolerated");
-        let kept = keep_present_receivers(
-            vec![receiver_device()],
-            std::slice::from_ref(&other),
-            &mut rounds,
-        );
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
         assert!(kept.is_empty(), "the second miss removes the icon");
     }
 
@@ -137,17 +130,9 @@ mod tests {
     fn receiver_missing_at_startup_is_hidden_too() {
         let other = foreign_interface();
         let mut rounds = HashMap::new();
-        let kept = keep_present_receivers(
-            vec![receiver_device()],
-            std::slice::from_ref(&other),
-            &mut rounds,
-        );
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
         assert_eq!(kept.len(), 1, "the first miss is tolerated");
-        let kept = keep_present_receivers(
-            vec![receiver_device()],
-            std::slice::from_ref(&other),
-            &mut rounds,
-        );
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
         assert!(kept.is_empty(), "a never-seen device is hidden as well");
     }
 
@@ -155,11 +140,7 @@ mod tests {
     fn remembered_receiver_forgets_removed_devices() {
         let other = foreign_interface();
         let mut rounds = HashMap::new();
-        let kept = keep_present_receivers(
-            vec![receiver_device()],
-            std::slice::from_ref(&other),
-            &mut rounds,
-        );
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
         assert_eq!(kept.len(), 1);
         assert!(rounds.contains_key("mouse"));
 
@@ -211,10 +192,7 @@ pub(crate) fn keep_present_receivers(
         absent_rounds.clear();
         return visible;
     }
-    let configured = visible
-        .iter()
-        .map(|profile| profile.key.clone())
-        .collect::<Vec<_>>();
+    let configured = visible.iter().map(|profile| profile.key.clone()).collect::<Vec<_>>();
     let mut kept = Vec::with_capacity(visible.len());
     for profile in visible {
         if crate::battery::has_matching_interface(&profile, interfaces) {
@@ -250,11 +228,7 @@ fn take_pending(pending: &mut Vec<String>, key: &str) -> bool {
 /// rides on a surviving one; with a single icon it rides on the removed
 /// one and the hide is deferred so the balloon is not torn down with it.
 fn notice_plan(removed: usize, shown: &[bool]) -> (usize, bool) {
-    match shown
-        .iter()
-        .enumerate()
-        .find(|(index, flag)| **flag && *index != removed)
-    {
+    match shown.iter().enumerate().find(|(index, flag)| **flag && *index != removed) {
         Some((index, _)) => (index, false),
         None => (removed, true),
     }
@@ -262,12 +236,13 @@ fn notice_plan(removed: usize, shown: &[bool]) -> (usize, bool) {
 
 /// Starts the native notification-area process.
 pub fn run() -> Result<()> {
-    let instance = NamedMutex::create(TRAY_MUTEX_NAME)
-        .map_err(|error| BatteryTrayError::Shell(format!("创建托盘单实例锁失败：{error}")))?;
+    let instance =
+        NamedMutex::create(TRAY_MUTEX_NAME).map_err(|error| BatteryTrayError::Shell(format!("创建托盘单实例锁失败：{error}")))?;
     if instance.is_none() {
         launch("--panel");
         return Ok(());
     }
+    let store = ConfigStore::from_env();
     // Keep tray and windows on the same DPI awareness path.
     crate::platform::gui::enable_dpi_awareness();
     nwg::init().map_err(|error| BatteryTrayError::Gui(error.to_string()))?;
@@ -287,10 +262,7 @@ pub fn run() -> Result<()> {
         .build(&mut root)
         .map_err(gui_error)?;
     let mut notice = nwg::Notice::default();
-    nwg::Notice::builder()
-        .parent(&root)
-        .build(&mut notice)
-        .map_err(gui_error)?;
+    nwg::Notice::builder().parent(&root).build(&mut notice).map_err(gui_error)?;
     let mut refresh_timer = nwg::Timer::default();
     nwg::Timer::builder()
         .parent(&root)
@@ -325,7 +297,7 @@ pub fn run() -> Result<()> {
         .build(&mut request_timer)
         .map_err(gui_error)?;
     let mut state = TrayState {
-        store: ConfigStore::from_env(),
+        store,
         root,
         notice,
         refresh_timer,
@@ -370,45 +342,40 @@ pub fn run() -> Result<()> {
     {
         let mut state_ref = state.borrow_mut();
         let weak_root = Rc::downgrade(&state);
-        let root_handler =
-            nwg::full_bind_event_handler(&state_ref.root.handle, move |event, data, handle| {
-                if let Some(state) = weak_root.upgrade() {
-                    if let Ok(mut state) = state.try_borrow_mut() {
-                        state.on_event(event, data, handle);
-                    }
+        let root_handler = nwg::full_bind_event_handler(&state_ref.root.handle, move |event, data, handle| {
+            if let Some(state) = weak_root.upgrade() {
+                if let Ok(mut state) = state.try_borrow_mut() {
+                    state.on_event(event, data, handle);
                 }
-            });
+            }
+        });
         state_ref.handlers.push(root_handler);
         let weak_raw = Rc::downgrade(&state);
         // SAFETY: NWG owns the subclass lifetime and unbinds it through the
         // returned handle. The callback only touches Windows messages and the
         // single-threaded UI state behind RefCell.
-        let raw = nwg::bind_raw_event_handler(
-            &state_ref.root.handle,
-            0x10001,
-            move |_hwnd, msg, wparam, _lparam| {
-                let Some(state) = weak_raw.upgrade() else {
-                    return Some(0);
-                };
-                let Ok(mut state) = state.try_borrow_mut() else {
-                    return None;
-                };
-                match msg {
-                    0x0219 if matches!(wparam as u32, 0x0007 | 0x8000 | 0x8004) => {
-                        state.policy.reset();
-                        state.interfaces_dirty.store(true, Ordering::Release);
-                        state.debounce_refresh(600);
-                        Some(0)
-                    }
-                    0x0218 if matches!(wparam as u32, 0x0007 | 0x0012) => {
-                        state.interfaces_dirty.store(true, Ordering::Release);
-                        state.debounce_refresh(1200);
-                        Some(0)
-                    }
-                    _ => None,
+        let raw = nwg::bind_raw_event_handler(&state_ref.root.handle, 0x10001, move |_hwnd, msg, wparam, _lparam| {
+            let Some(state) = weak_raw.upgrade() else {
+                return Some(0);
+            };
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return None;
+            };
+            match msg {
+                0x0219 if matches!(wparam as u32, 0x0007 | 0x8000 | 0x8004) => {
+                    state.policy.reset();
+                    state.interfaces_dirty.store(true, Ordering::Release);
+                    state.debounce_refresh(600);
+                    Some(0)
                 }
-            },
-        )
+                0x0218 if matches!(wparam as u32, 0x0007 | 0x0012) => {
+                    state.interfaces_dirty.store(true, Ordering::Release);
+                    state.debounce_refresh(1200);
+                    Some(0)
+                }
+                _ => None,
+            }
+        })
         .map_err(gui_error)?;
         state_ref.raw_handler = Some(raw);
         state_ref.sync_configuration();
@@ -643,8 +610,7 @@ impl TrayState {
     }
 
     fn apply_interval(&self) {
-        self.refresh_timer
-            .set_interval(self.interval.saturating_mul(1000));
+        self.refresh_timer.set_interval(self.interval.saturating_mul(1000));
         self.refresh_timer.start();
     }
 
@@ -679,10 +645,7 @@ impl TrayState {
         }
         let action = self.action_for(&handle);
         match (event, action) {
-            (
-                nwg::Event::OnMousePress(nwg::MousePressEvent::MousePressLeftUp),
-                Some(Action::Tray(index)),
-            ) => {
+            (nwg::Event::OnMousePress(nwg::MousePressEvent::MousePressLeftUp), Some(Action::Tray(index))) => {
                 launch("--panel");
                 let _ = index;
             }
@@ -695,9 +658,7 @@ impl TrayState {
             (nwg::Event::OnMenuItemSelected, Some(Action::Open)) => launch("--panel"),
             (nwg::Event::OnMenuItemSelected, Some(Action::Refresh)) => self.request_refresh(true),
             (nwg::Event::OnMenuItemSelected, Some(Action::Autostart)) => self.toggle_autostart(),
-            (nwg::Event::OnMenuItemSelected, Some(Action::Interval(seconds))) => {
-                self.set_interval(seconds)
-            }
+            (nwg::Event::OnMenuItemSelected, Some(Action::Interval(seconds))) => self.set_interval(seconds),
             (nwg::Event::OnMenuItemSelected, Some(Action::Exit)) => {
                 self.exit_requested = true;
                 nwg::stop_thread_dispatch();
@@ -720,11 +681,7 @@ impl TrayState {
             if handle == &slot.autostart.handle {
                 return Some(Action::Autostart);
             }
-            if let Some((seconds, _)) = slot
-                .intervals
-                .iter()
-                .find(|(_, item)| handle == &item.handle)
-            {
+            if let Some((seconds, _)) = slot.intervals.iter().find(|(_, item)| handle == &item.handle) {
                 return Some(Action::Interval(*seconds));
             }
             if handle == &slot.exit.handle {
@@ -754,10 +711,7 @@ impl TrayState {
             return;
         }
         let profiles = enabled_profiles(&load_profiles(&self.store));
-        let keys = profiles
-            .iter()
-            .map(|profile| profile.key.clone())
-            .collect::<Vec<_>>();
+        let keys = profiles.iter().map(|profile| profile.key.clone()).collect::<Vec<_>>();
         if keys.is_empty() {
             self.refresh_all_visuals();
             return;
@@ -778,36 +732,30 @@ impl TrayState {
         let sender = self.notice.sender();
         let store = self.store.clone();
         let started = crate::platform::gui::task::spawn(busy, sender, move || {
-            let snapshot = if dirty.swap(false, Ordering::AcqRel)
-                || interfaces
-                    .lock()
-                    .map(|items| items.is_empty())
-                    .unwrap_or(true)
-            {
-                match crate::platform::hid::enumerate_hid() {
-                    Ok(found) => {
-                        if let Ok(mut cache) = interfaces.lock() {
-                            *cache = found.clone();
+            let snapshot =
+                if dirty.swap(false, Ordering::AcqRel) || interfaces.lock().map(|items| items.is_empty()).unwrap_or(true) {
+                    match crate::platform::hid::enumerate_hid() {
+                        Ok(found) => {
+                            if let Ok(mut cache) = interfaces.lock() {
+                                *cache = found.clone();
+                            }
+                            Some(found)
                         }
-                        Some(found)
+                        Err(error) => {
+                            crate::diag_err!("HID 枚举失败：{error}");
+                            None
+                        }
                     }
-                    Err(error) => {
-                        crate::diag_err!("HID 枚举失败：{error}");
-                        None
-                    }
-                }
-            } else {
-                interfaces.lock().ok().map(|items| items.clone())
-            };
-            let mut reader =
-                BatteryReader::with_cache(WindowsHidBackend::new(), store, reading_cache);
+                } else {
+                    interfaces.lock().ok().map(|items| items.clone())
+                };
+            let mut reader = BatteryReader::with_cache(WindowsHidBackend::new(), store, reading_cache);
             let readings = match &snapshot {
                 Some(found) => reader.read_profiles_with_interfaces(&wanted, found),
                 None => wanted
                     .iter()
                     .map(|profile| {
-                        let mut reading =
-                            Reading::new(profile, None, ReadingStatus::Error, "HID 接口枚举失败");
+                        let mut reading = Reading::new(profile, None, ReadingStatus::Error, "HID 接口枚举失败");
                         reading.source = "Windows HID".to_owned();
                         reading
                     })
@@ -855,12 +803,11 @@ impl TrayState {
                 }
             }
         }
-        if result.readings.iter().any(|reading| {
-            matches!(
-                reading.status,
-                ReadingStatus::Error | ReadingStatus::NotFound
-            )
-        }) {
+        if result
+            .readings
+            .iter()
+            .any(|reading| matches!(reading.status, ReadingStatus::Error | ReadingStatus::NotFound))
+        {
             self.interfaces_dirty.store(true, Ordering::Release);
         }
         self.note_transitions(&result.readings);
@@ -884,17 +831,15 @@ impl TrayState {
         let readings = profiles
             .iter()
             .map(|profile| {
-                self.readings.get(&profile.key).cloned().unwrap_or_else(|| {
-                    Reading::new(profile, None, ReadingStatus::Unknown, "等待首次读取")
-                })
+                self.readings
+                    .get(&profile.key)
+                    .cloned()
+                    .unwrap_or_else(|| Reading::new(profile, None, ReadingStatus::Unknown, "等待首次读取"))
             })
             .collect::<Vec<_>>();
         self.sequence = self.sequence.wrapping_add(1);
-        let published = snapshot::Snapshot {
-            sequence: self.sequence,
-            published_ms: chrono::Local::now().timestamp_millis(),
-            readings,
-        };
+        let published =
+            snapshot::Snapshot { sequence: self.sequence, published_ms: chrono::Local::now().timestamp_millis(), readings };
         if let Err(error) = snapshot::publish(self.store.directory(), &published) {
             crate::diag_err!("发布读数快照失败：{error}");
         }
@@ -902,18 +847,13 @@ impl TrayState {
 
     fn sync_configuration(&mut self) -> bool {
         let config = self.store.load();
-        self.notify_enabled = config
-            .get("notify")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(true);
+        self.notify_enabled = config.get("notify").and_then(|value| value.as_bool()).unwrap_or(true);
         self.notify_devices = config
             .get("notify_devices")
             .and_then(|value| value.as_object())
             .map(|map| {
                 map.iter()
-                    .filter_map(|(key, value)| {
-                        value.as_bool().map(|enabled| (key.clone(), enabled))
-                    })
+                    .filter_map(|(key, value)| value.as_bool().map(|enabled| (key.clone(), enabled)))
                     .collect()
             })
             .unwrap_or_default();
@@ -948,12 +888,7 @@ impl TrayState {
         }
         // The icon episode starts only once a device has yielded a readable
         // battery level; enumeration failure leaves everything untouched.
-        if !self
-            .interfaces
-            .lock()
-            .map(|items| items.is_empty())
-            .unwrap_or(true)
-        {
+        if !self.interfaces.lock().map(|items| items.is_empty()).unwrap_or(true) {
             visible.retain(|profile| self.episodes.connected.contains(&profile.key));
         }
         // Comparing the structures avoids serializing every profile just to
@@ -997,18 +932,13 @@ impl TrayState {
         for (index, key) in removals {
             self.notify_slot_removal(index, &key);
         }
-        self.pending_disconnects
-            .retain(|key| removed_keys.contains(key));
+        self.pending_disconnects.retain(|key| removed_keys.contains(key));
         for profile in desired.drain(..) {
             let index = self
                 .slots
                 .iter()
                 .position(|slot| slot.assigned_key.as_deref() == Some(profile.key.as_str()))
-                .or_else(|| {
-                    self.slots
-                        .iter()
-                        .position(|slot| slot.assigned_key.is_none())
-                });
+                .or_else(|| self.slots.iter().position(|slot| slot.assigned_key.is_none()));
             let Some(index) = index else { break };
             let slot = &mut self.slots[index];
             let needs_icon = slot.last_visual.is_none() || slot.profile.as_ref() != Some(&profile);
@@ -1025,7 +955,7 @@ impl TrayState {
         if changed {
             // Registry and COM reads are only needed when the configuration
             // changed; the menu state is reused otherwise.
-            self.autostart = shell::autostart_state();
+            self.autostart = system::autostart_state();
         }
         // Check marks are per-menu-item Win32 calls: with 32 slots and 8 interval
         // choices that is 288 calls every three seconds for values that rarely
@@ -1033,8 +963,7 @@ impl TrayState {
         let menu_state = (self.autostart, self.interval);
         if self.menu_state != Some(menu_state) {
             for slot in &self.slots {
-                slot.autostart
-                    .set_checked(self.autostart == AutostartState::Enabled);
+                slot.autostart.set_checked(self.autostart == AutostartState::Enabled);
                 for (seconds, item) in &slot.intervals {
                     item.set_checked(*seconds == self.interval);
                 }
@@ -1051,22 +980,12 @@ impl TrayState {
     /// more; its tray icon would then only ever show "--". An empty interface
     /// list is left alone: that means enumeration failed, not that every
     /// receiver was removed.
-    fn visible_with_receivers(
-        &mut self,
-        visible: Vec<DeviceProfile>,
-    ) -> (Vec<DeviceProfile>, Vec<String>) {
-        let interfaces = self
-            .interfaces
-            .lock()
-            .map(|items| items.clone())
-            .unwrap_or_default();
+    fn visible_with_receivers(&mut self, visible: Vec<DeviceProfile>) -> (Vec<DeviceProfile>, Vec<String>) {
+        let interfaces = self.interfaces.lock().map(|items| items.clone()).unwrap_or_default();
         let before: Vec<String> = visible.iter().map(|item| item.key.clone()).collect();
         let kept = keep_present_receivers(visible, &interfaces, &mut self.absent_rounds);
         let kept_keys: Vec<String> = kept.iter().map(|item| item.key.clone()).collect();
-        let dropped = before
-            .into_iter()
-            .filter(|key| !kept_keys.contains(key))
-            .collect();
+        let dropped = before.into_iter().filter(|key| !kept_keys.contains(key)).collect();
         (kept, dropped)
     }
 
@@ -1085,14 +1004,13 @@ impl TrayState {
                 }
             };
             let weak = self.weak.clone();
-            let handler =
-                nwg::full_bind_event_handler(&slot.window.handle, move |event, data, handle| {
-                    if let Some(state) = weak.upgrade() {
-                        if let Ok(mut state) = state.try_borrow_mut() {
-                            state.on_event(event, data, handle);
-                        }
+            let handler = nwg::full_bind_event_handler(&slot.window.handle, move |event, data, handle| {
+                if let Some(state) = weak.upgrade() {
+                    if let Ok(mut state) = state.try_borrow_mut() {
+                        state.on_event(event, data, handle);
                     }
-                });
+                }
+            });
             self.handlers.push(handler);
             self.slots.push(slot);
         }
@@ -1179,14 +1097,8 @@ impl TrayState {
             };
             let percent = reading.percent.unwrap_or(0);
             let message = format!("{name} 已接入，电量 {percent}%");
-            self.notifications
-                .push(("设备接入".to_owned(), message.clone()));
-            self.show_slot_message(
-                &key,
-                &message,
-                "设备接入",
-                nwg::TrayNotificationFlags::INFO_ICON,
-            );
+            self.notifications.push(("设备接入".to_owned(), message.clone()));
+            self.show_slot_message(&key, &message, "设备接入", nwg::TrayNotificationFlags::INFO_ICON);
         }
     }
 
@@ -1221,17 +1133,13 @@ impl TrayState {
             })
             .unwrap_or_else(|| "设备".to_owned());
         let message = format!("{name} 已断开");
-        self.notifications
-            .push(("设备断开".to_owned(), message.clone()));
+        self.notifications.push(("设备断开".to_owned(), message.clone()));
         let shown = self.slots.iter().map(|slot| slot.shown).collect::<Vec<_>>();
         let (target, defer) = notice_plan(index, &shown);
         crate::diag!("断开通知已弹：{key} target={target} defer={defer}");
-        self.slots[target].tray.show(
-            &message,
-            Some("设备断开"),
-            Some(nwg::TrayNotificationFlags::INFO_ICON),
-            None,
-        );
+        self.slots[target]
+            .tray
+            .show(&message, Some("设备断开"), Some(nwg::TrayNotificationFlags::INFO_ICON), None);
         if defer {
             // The balloon must outlive the icon delete: hide two syncs later
             // so the notice has time to be read before the icon goes away.
@@ -1241,13 +1149,7 @@ impl TrayState {
         }
     }
 
-    fn show_slot_message(
-        &self,
-        key: &str,
-        message: &str,
-        title: &str,
-        flags: nwg::TrayNotificationFlags,
-    ) {
+    fn show_slot_message(&self, key: &str, message: &str, title: &str, flags: nwg::TrayNotificationFlags) {
         let slot = self
             .slots
             .iter()
@@ -1298,13 +1200,7 @@ impl TrayState {
             let reading = self.readings.get(&key);
             let percent = reading.and_then(|item| item.percent);
             let charging = reading.is_some_and(|item| item.status == ReadingStatus::Charging);
-            let visual = (
-                percent,
-                charging,
-                profile.icon.clone(),
-                profile.icon_path.clone(),
-                light,
-            );
+            let visual = (percent, charging, profile.icon.clone(), profile.icon_path.clone(), light);
             if slot.last_visual.as_ref() != Some(&visual) {
                 if let Some(icon) = make_icon(&profile, percent, charging, light, icon_size) {
                     slot.tray.set_icon(&icon);
@@ -1315,9 +1211,9 @@ impl TrayState {
             let tip = if key == EMPTY_SLOT_KEY {
                 "电量托盘 · 尚未添加设备，右键打开面板点「新增」".to_owned()
             } else {
-                let tooltip_reading = reading.cloned().unwrap_or_else(|| {
-                    Reading::new(&profile, None, ReadingStatus::Unknown, "等待首次读取")
-                });
+                let tooltip_reading = reading
+                    .cloned()
+                    .unwrap_or_else(|| Reading::new(&profile, None, ReadingStatus::Unknown, "等待首次读取"));
                 compose_tooltip(&tooltip_reading)
             };
             // set_tip re-creates a shell tooltip every call; text usually does
@@ -1331,16 +1227,15 @@ impl TrayState {
 
     fn toggle_autostart(&mut self) {
         let enable = self.autostart != AutostartState::Enabled;
-        match shell::set_autostart(enable) {
+        match system::set_autostart(enable) {
             Ok(message) => {
-                self.autostart = shell::autostart_state();
+                self.autostart = system::autostart_state();
                 crate::diag!("{message}");
             }
             Err(error) => crate::diag_err!("设置开机自启失败：{error}"),
         }
         for slot in &self.slots {
-            slot.autostart
-                .set_checked(self.autostart == AutostartState::Enabled);
+            slot.autostart.set_checked(self.autostart == AutostartState::Enabled);
         }
     }
 
@@ -1392,23 +1287,11 @@ enum Action {
     Exit,
 }
 
-fn make_icon(
-    profile: &DeviceProfile,
-    percent: Option<u8>,
-    charging: bool,
-    light: bool,
-    size: u32,
-) -> Option<nwg::Icon> {
+fn make_icon(profile: &DeviceProfile, percent: Option<u8>, charging: bool, light: bool, size: u32) -> Option<nwg::Icon> {
     let kind = profile.tray_kind();
     let image = if kind == "custom" && !profile.tray_image().is_empty() {
-        custom_icon_rgba(
-            Path::new(profile.tray_image()),
-            percent,
-            size,
-            charging,
-            light,
-        )
-        .unwrap_or_else(|_| device_icon_rgba("device", percent, size, charging, light))
+        custom_icon_rgba(Path::new(profile.tray_image()), percent, size, charging, light)
+            .unwrap_or_else(|_| device_icon_rgba("device", percent, size, charging, light))
     } else {
         let kind = if kind == "custom" { "device" } else { kind };
         device_icon_rgba(kind, percent, size, charging, light)

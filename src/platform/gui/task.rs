@@ -25,11 +25,7 @@ impl Drop for BusyGuard {
 /// the UI can re-enable its controls and show an empty result. Returns `false`
 /// when the thread could not be spawned; the busy flag is already cleared in
 /// that case and the caller should report the failure.
-pub fn spawn(
-    busy: Arc<AtomicBool>,
-    sender: nwg::NoticeSender,
-    job: impl FnOnce() + Send + 'static,
-) -> bool {
+pub fn spawn(busy: Arc<AtomicBool>, sender: nwg::NoticeSender, job: impl FnOnce() + Send + 'static) -> bool {
     let reset_on_failure = Arc::clone(&busy);
     let worker = std::thread::Builder::new()
         .name("battery-tray-worker".to_owned())

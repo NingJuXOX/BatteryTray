@@ -1,7 +1,7 @@
-//! Windows-specific HID, shell and native UI integration.
+//! Windows-specific HID, system integration and native UI.
 
 pub mod gui;
 pub mod hid;
-pub mod shell;
 pub mod sync;
+pub mod system;
 pub mod tray;

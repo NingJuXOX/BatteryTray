@@ -5,6 +5,7 @@
 
 pub mod battery;
 pub mod config;
+pub mod descriptor;
 pub mod error;
 pub mod icon;
 pub mod log;

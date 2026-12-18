@@ -2,9 +2,7 @@
 
 mod common;
 
-use battery_tray::battery::{
-    BatteryReader, HidBackend, HidDevice, HidInterface, HidLock, OpenOptions,
-};
+use battery_tray::battery::{BatteryReader, HidBackend, HidDevice, HidInterface, HidLock, OpenOptions};
 use battery_tray::config::ConfigStore;
 use battery_tray::error::Result;
 use battery_tray::profiles::{load_profiles, normalize_profile, save_profiles, DeviceProfile};
@@ -61,15 +59,8 @@ impl HidBackend for FakeBackend {
         }])
     }
 
-    fn open(
-        &mut self,
-        _interface: &HidInterface,
-        _options: OpenOptions,
-    ) -> Result<Box<dyn HidDevice>> {
-        Ok(Box::new(FakeDevice {
-            response: self.response.clone(),
-            inputs: self.inputs.clone().into(),
-        }))
+    fn open(&mut self, _interface: &HidInterface, _options: OpenOptions) -> Result<Box<dyn HidDevice>> {
+        Ok(Box::new(FakeDevice { response: self.response.clone(), inputs: self.inputs.clone().into() }))
     }
 
     fn lock(&mut self, _key: &str, _timeout_ms: u32) -> Result<Option<Box<dyn HidLock>>> {
@@ -77,10 +68,7 @@ impl HidBackend for FakeBackend {
     }
 
     fn duplicate(&self) -> Self {
-        Self {
-            response: self.response.clone(),
-            inputs: self.inputs.clone(),
-        }
+        Self { response: self.response.clone(), inputs: self.inputs.clone() }
     }
 }
 
@@ -144,20 +132,13 @@ fn legacy_config_round_trip_preserves_calibration_and_interval() {
         ],
         "future_field": {"kept": true}
     });
-    std::fs::write(
-        store.path(),
-        serde_json::to_vec_pretty(&legacy).expect("json"),
-    )
-    .expect("legacy config write");
+    std::fs::write(store.path(), serde_json::to_vec_pretty(&legacy).expect("json")).expect("legacy config write");
     let profiles = load_profiles(&store);
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0].name, "旧鼠标");
     assert_eq!(store.load().get("interval"), Some(&Value::from(300)));
     assert!(store.load().get("future_field").is_some());
-    assert_eq!(
-        store.calibration().get("mouse_battery_index"),
-        Some(&Value::from(7))
-    );
+    assert_eq!(store.calibration().get("mouse_battery_index"), Some(&Value::from(7)));
 }
 
 #[test]
@@ -166,19 +147,13 @@ fn saving_devices_does_not_overwrite_calibration() {
     assert!(store
         .update([
             ("interval".to_owned(), Value::from(120)),
-            (
-                "calibration".to_owned(),
-                json!({"mouse_battery_index": 5, "headphone_level_index": 9})
-            ),
+            ("calibration".to_owned(), json!({"mouse_battery_index": 5, "headphone_level_index": 9})),
         ])
         .is_ok());
     let saved = save_profiles(&store, &two_profiles());
     assert!(saved.is_ok(), "save failed: {saved:?}");
     assert_eq!(store.load().get("interval"), Some(&Value::from(120)));
-    assert_eq!(
-        store.calibration().get("mouse_battery_index"),
-        Some(&Value::from(5))
-    );
+    assert_eq!(store.calibration().get("mouse_battery_index"), Some(&Value::from(5)));
     assert_eq!(load_profiles(&store).len(), 2);
 }
 
@@ -191,10 +166,7 @@ fn feature_reader_decodes_charging_percentage() {
     response[2] = 0;
     response[3] = 87;
     response[4] = 1;
-    let backend = FakeBackend {
-        response: Some(response),
-        inputs: Vec::new(),
-    };
+    let backend = FakeBackend { response: Some(response), inputs: Vec::new() };
     let mut reader = BatteryReader::new(backend, store);
     let reading = reader.read_profile(&profile);
     assert_eq!(reading.percent, Some(87));
@@ -213,10 +185,7 @@ fn output_input_reader_skips_unrelated_report_ids() {
     let mut valid = vec![0_u8; 64];
     valid[0] = 0x4B;
     valid[3] = 66;
-    let backend = FakeBackend {
-        response: None,
-        inputs: vec![vec![0_u8; 64], valid],
-    };
+    let backend = FakeBackend { response: None, inputs: vec![vec![0_u8; 64], valid] };
     let mut reader = BatteryReader::new(backend, store);
     let reading = reader.read_profile(&profile);
     assert_eq!(reading.percent, Some(66));
@@ -225,18 +194,12 @@ fn output_input_reader_skips_unrelated_report_ids() {
 
 #[test]
 fn shortcut_creation_round_trips_in_writable_directory() {
-    use battery_tray::platform::shell::{create_shortcut, read_shortcut};
+    use battery_tray::platform::system::{create_shortcut, read_shortcut};
 
     let directory = common::temp_dir().expect("temp directory");
     let target = std::env::current_exe().expect("current executable");
     let link = directory.path().join("BatteryTray Test.lnk");
-    let result = create_shortcut(
-        &link,
-        &target,
-        "--panel",
-        directory.path(),
-        "BatteryTray shortcut test",
-    );
+    let result = create_shortcut(&link, &target, "--panel", directory.path(), "BatteryTray shortcut test");
     assert!(result.is_ok(), "create shortcut failed: {result:?}");
     let read = read_shortcut(&link);
     assert!(read.is_some(), "shortcut must be readable");

@@ -1,9 +1,13 @@
+//! Cross-process synchronization primitives.
+//!
+//! Named mutexes guard single instances (tray, panel/editor/debug/about),
+//! config writes and per-interface HID locks (`NamedMutex` implements
+//! `battery::HidLock`); name helpers live here.
 use crate::battery::HidLock;
 use crate::error::{BatteryTrayError, Result};
 use windows::core::{HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
@@ -48,20 +52,11 @@ impl NamedMutex {
             // The object exists but this token cannot open it (for example a
             // second instance started with different rights). That still means
             // "another instance is running", not a fatal error.
-            Err(error) if error.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) => {
-                return Ok(None)
-            }
-            Err(error) => {
-                return Err(BatteryTrayError::Shell(format!(
-                    "CreateMutexW 失败：{error}"
-                )))
-            }
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) => return Ok(None),
+            Err(error) => return Err(BatteryTrayError::Shell(format!("CreateMutexW 失败：{error}"))),
         };
         if handle.is_invalid() {
-            return Err(BatteryTrayError::Shell(format!(
-                "CreateMutexW 返回无效句柄：{}",
-                std::io::Error::last_os_error()
-            )));
+            return Err(BatteryTrayError::Shell(format!("CreateMutexW 返回无效句柄：{}", std::io::Error::last_os_error())));
         }
         // SAFETY: GetLastError is called immediately after CreateMutexW on the
         // same thread, before any other Win32 operation can overwrite it.
@@ -70,16 +65,11 @@ impl NamedMutex {
             // SAFETY: `handle` is a valid newly opened mutex handle and is not
             // used after this close.
             if let Err(error) = unsafe { CloseHandle(handle) } {
-                return Err(BatteryTrayError::Shell(format!(
-                    "关闭重复互斥体失败：{error}"
-                )));
+                return Err(BatteryTrayError::Shell(format!("关闭重复互斥体失败：{error}")));
             }
             return Ok(None);
         }
-        Ok(Some(Self {
-            handle,
-            release_on_drop: false,
-        }))
+        Ok(Some(Self { handle, release_on_drop: false }))
     }
 
     /// Creates and waits for a mutex; returns `None` on timeout or duplication.
@@ -88,18 +78,12 @@ impl NamedMutex {
         // SAFETY: see `create`; the UTF-16 buffer remains alive for the call.
         let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }?;
         if handle.is_invalid() {
-            return Err(BatteryTrayError::Shell(format!(
-                "CreateMutexW 返回无效句柄：{}",
-                std::io::Error::last_os_error()
-            )));
+            return Err(BatteryTrayError::Shell(format!("CreateMutexW 返回无效句柄：{}", std::io::Error::last_os_error())));
         }
         // SAFETY: `handle` is valid and `timeout_ms` is passed unchanged.
         let status = unsafe { WaitForSingleObject(handle, timeout_ms.max(1)) };
         if status == WAIT_OBJECT_0 || status == WAIT_ABANDONED {
-            return Ok(Some(Self {
-                handle,
-                release_on_drop: true,
-            }));
+            return Ok(Some(Self { handle, release_on_drop: true }));
         }
         // SAFETY: the handle was not acquired and must be closed exactly once.
         if let Err(error) = unsafe { CloseHandle(handle) } {
@@ -108,10 +92,7 @@ impl NamedMutex {
         if status == WAIT_TIMEOUT {
             return Ok(None);
         }
-        Err(BatteryTrayError::Shell(format!(
-            "WaitForSingleObject 失败：{}",
-            std::io::Error::last_os_error()
-        )))
+        Err(BatteryTrayError::Shell(format!("WaitForSingleObject 失败：{}", std::io::Error::last_os_error())))
     }
 
     /// Checks for an existing named object without taking ownership.

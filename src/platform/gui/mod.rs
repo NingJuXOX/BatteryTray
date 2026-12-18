@@ -63,12 +63,7 @@ pub fn show_error(title: &str, message: &str) {
     // SAFETY: both UTF-16 buffers are NUL terminated and remain alive during
     // the modal call; no owner window is needed during startup failure.
     unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(message.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONERROR,
-        );
+        MessageBoxW(None, PCWSTR(message.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -107,8 +102,8 @@ pub(crate) fn apply_raw_icon(raw: isize) {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL,
-        ICON_SMALL2, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+        SendMessageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, ICON_SMALL2, SM_CXICON, SM_CXSMICON,
+        SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
 
     let hwnd = HWND(raw as *mut core::ffi::c_void);
@@ -160,28 +155,12 @@ pub(crate) fn apply_raw_icon(raw: isize) {
 /// # Safety
 /// `instance` must be this process, and `name` must be a resource id pointer
 /// that stays valid for the call.
-unsafe fn load_shared_icon(
-    instance: windows::Win32::Foundation::HINSTANCE,
-    name: PCWSTR,
-    size: i32,
-) -> Option<isize> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
-    };
+unsafe fn load_shared_icon(instance: windows::Win32::Foundation::HINSTANCE, name: PCWSTR, size: i32) -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED};
 
     // SAFETY: caller guarantees the module and resource id. `LR_SHARED` does
     // not allocate a handle this function would have to free.
-    let handle = unsafe {
-        LoadImageW(
-            instance,
-            name,
-            IMAGE_ICON,
-            size,
-            size,
-            LR_DEFAULTCOLOR | LR_SHARED,
-        )
-        .ok()?
-    };
+    let handle = unsafe { LoadImageW(instance, name, IMAGE_ICON, size, size, LR_DEFAULTCOLOR | LR_SHARED).ok()? };
     if handle.0.is_null() {
         None
     } else {
@@ -198,9 +177,7 @@ static DPI_SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 /// blurry at 125%. `ui_scale()` tells our layout code how much to enlarge
 /// every logical coordinate so the window keeps the same physical size.
 pub fn enable_dpi_awareness() {
-    use windows::Win32::UI::HiDpi::{
-        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    };
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     // Applied once before creating any window; a process-wide setting.
     if let Err(error) =
         // SAFETY: SetProcessDpiAwarenessContext only changes process state and
@@ -226,9 +203,7 @@ pub fn ui_scale() -> f64 {
             let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let mut dpi_x = 0_u32;
             let mut dpi_y = 0_u32;
-            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
-                && dpi_x >= 96
-            {
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x >= 96 {
                 (f64::from(dpi_x) / 96.0).clamp(1.0, 3.0)
             } else {
                 1.0

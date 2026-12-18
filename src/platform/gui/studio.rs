@@ -3,16 +3,14 @@
 //! `run` opens that window. Device, tray, and snapshot work stays here.
 
 use crate::battery::BatteryReader;
-use crate::config::{
-    clamp_interval, clamp_low_percent, ConfigStore, CONFIG_INTERVAL_MAX, CONFIG_INTERVAL_MIN,
-};
+use crate::config::{clamp_interval, clamp_low_percent, ConfigStore, CONFIG_INTERVAL_MAX, CONFIG_INTERVAL_MIN};
 use crate::error::Result;
 use crate::platform::hid::WindowsHidBackend;
-use crate::platform::shell::{self, AutostartState};
 use crate::platform::sync::{NamedMutex, PANEL_MUTEX_NAME};
+use crate::platform::system::{self, AutostartState};
 use crate::profiles::{
-    custom_profile, load_profiles, make_ai_prompt_for, normalize_profile, protocol_document,
-    save_profiles, validate_profile, DeviceProfile, ICON_KINDS, MAX_PROFILES, SUPPORTED_PROTOCOLS,
+    custom_profile, load_profiles, make_ai_prompt_for, normalize_profile, protocol_document, save_profiles, validate_profile,
+    DeviceProfile, ICON_KINDS, MAX_PROFILES, SUPPORTED_PROTOCOLS,
 };
 use crate::protocol::ReadingStatus;
 use crate::snapshot;
@@ -101,11 +99,7 @@ impl Session {
             host: Host {
                 store,
                 proof: None,
-                jobs: Arc::new(Mutex::new(Jobs {
-                    next: 1,
-                    running: false,
-                    finished: HashMap::new(),
-                })),
+                jobs: Arc::new(Mutex::new(Jobs { next: 1, running: false, finished: HashMap::new() })),
                 seen_nav: 0,
                 page: normalize_page(page).to_owned(),
                 focus,
@@ -129,13 +123,7 @@ impl Session {
     }
 
     pub(crate) fn call(&mut self, op: &str, args: Map<String, Value>) -> Value {
-        let value = dispatch(
-            &mut self.host,
-            Call {
-                op: op.to_owned(),
-                args,
-            },
-        );
+        let value = dispatch(&mut self.host, Call { op: op.to_owned(), args });
         if mutates_state(op) {
             Self::touch(&mut self.host);
         }
@@ -180,7 +168,7 @@ pub fn run(page: &str, focus: Option<String>) -> Result<()> {
         Some(mutex) => mutex,
         None => {
             write_nav(store.directory(), page, focus.as_deref())?;
-            if !shell::focus_window(shell::PANEL_TITLE) {
+            if !system::focus_window(system::PANEL_TITLE) {
                 crate::diag_warn!("已有界面在运行，但未能把它带到前面");
             }
             return Ok(());
@@ -204,9 +192,7 @@ pub fn run_probe() -> Result<i32> {
     let _instance = match NamedMutex::create(PANEL_MUTEX_NAME)? {
         Some(mutex) => mutex,
         None => {
-            return Err(crate::error::BatteryTrayError::Gui(
-                "已有界面在运行，动画探测无法开始".to_owned(),
-            ));
+            return Err(crate::error::BatteryTrayError::Gui("已有界面在运行，动画探测无法开始".to_owned()));
         }
     };
     if let Err(error) = fs::remove_file(store.directory().join(NAV_FILE)) {
@@ -272,10 +258,7 @@ fn dispatch(host: &mut Host, call: Call) -> Value {
 /// Operations that can change what `state` reports. Pure reads are excluded so
 /// a polling window does not invalidate its own cache.
 fn mutates_state(op: &str) -> bool {
-    !matches!(
-        op,
-        "boot" | "state" | "job" | "caption" | "prompt" | "pick_icon"
-    )
+    !matches!(op, "boot" | "state" | "job" | "caption" | "prompt" | "pick_icon")
 }
 
 fn state_value(host: &mut Host) -> Value {
@@ -295,10 +278,7 @@ fn state_value(host: &mut Host) -> Value {
         }
     }
     let value = build_state(host, nav);
-    host.state_cache = Some(StateCache {
-        key,
-        value: value.clone(),
-    });
+    host.state_cache = Some(StateCache { key, value: value.clone() });
     value
 }
 
@@ -327,8 +307,8 @@ fn build_state(host: &mut Host, nav: Option<Value>) -> Value {
         "page": host.page,
         "focus": focus,
         "version": env!("CARGO_PKG_VERSION"),
-        "summary": shell::ABOUT_SUMMARY,
-        "project": shell::PROJECT_URL,
+        "summary": system::ABOUT_SUMMARY,
+        "project": system::PROJECT_URL,
         "log_path": host.store.directory().join(crate::log::LOG_FILE).display().to_string(),
         "interval": interval,
         "low_percent": low_percent,
@@ -389,7 +369,7 @@ fn cached_autostart(host: &mut Host) -> AutostartState {
             return state;
         }
     }
-    let state = shell::autostart_state();
+    let state = system::autostart_state();
     host.autostart = Some((state, Instant::now()));
     state
 }
@@ -412,10 +392,7 @@ fn take_nav(host: &mut Host) -> Option<Value> {
             crate::diag_err!("清理界面跳转文件失败：{error}");
         }
     }
-    let page = value
-        .get("page")
-        .and_then(Value::as_str)
-        .unwrap_or("devices");
+    let page = value.get("page").and_then(Value::as_str).unwrap_or("devices");
     host.page = normalize_page(page).to_owned();
     let focus = value.get("focus").and_then(Value::as_str).unwrap_or("");
     if !focus.is_empty() {
@@ -438,10 +415,7 @@ fn set_interval(host: &mut Host, args: &Map<String, Value>) -> Value {
     let seconds = u32::try_from(seconds).unwrap_or(u32::MAX);
     // 界面上是自己的输入框，这里只做范围检查，具体夹取交给 store。
     if !(CONFIG_INTERVAL_MIN..=CONFIG_INTERVAL_MAX).contains(&seconds) {
-        return fail(format!(
-            "间隔要在 {} 到 {} 秒之间。",
-            CONFIG_INTERVAL_MIN, CONFIG_INTERVAL_MAX
-        ));
+        return fail(format!("间隔要在 {} 到 {} 秒之间。", CONFIG_INTERVAL_MIN, CONFIG_INTERVAL_MAX));
     }
     match host.store.set_interval(seconds) {
         Ok(value) => ok_state(host, &format!("间隔已改为 {value} 秒。")),
@@ -464,7 +438,7 @@ fn set_autostart(host: &mut Host, args: &Map<String, Value>) -> Value {
     let Some(enabled) = arg_bool(args, "enabled") else {
         return fail("缺少开关状态。");
     };
-    match shell::set_autostart(enabled) {
+    match system::set_autostart(enabled) {
         Ok(message) => {
             host.autostart = None;
             ok_state(host, &message)
@@ -480,14 +454,7 @@ fn set_notify(host: &mut Host, args: &Map<String, Value>) -> Value {
     let mut config = host.store.load();
     config.insert("notify".to_owned(), Value::from(enabled));
     match host.store.save(config) {
-        Ok(()) => ok_state(
-            host,
-            if enabled {
-                "通知已开启。"
-            } else {
-                "通知已关闭。"
-            },
-        ),
+        Ok(()) => ok_state(host, if enabled { "通知已开启。" } else { "通知已关闭。" }),
         Err(error) => fail(format!("保存失败：{error}")),
     }
 }
@@ -550,37 +517,103 @@ fn update_result() -> Value {
 fn download_update(host: &Host, args: &Map<String, Value>) -> Value {
     let url = arg_str(args, "url");
     let tag = arg_str(args, "tag");
-    if tag.is_empty() || !url.starts_with("https://github.com/") {
+    if tag.is_empty() || !url.starts_with("https://") || !url.contains("/releases/download/") {
         return fail("下载地址无效。");
     }
     spawn_job(host, JobKind::DownloadUpdate { url, tag })
+}
+
+/// Candidate download URLs for one asset: the canonical github.com URL plus
+/// mirrors that work on slow networks. Path mirrors substitute the host;
+/// proxy mirrors prepend the full github URL.
+fn download_candidates(url: &str) -> Vec<String> {
+    let mut urls = vec![url.to_owned()];
+    let Some(rest) = url.strip_prefix("https://github.com/") else {
+        return urls;
+    };
+    urls.push(format!("https://kkgithub.com/{rest}"));
+    urls.push(format!("https://githubfast.com/{rest}"));
+    urls.push(format!("https://ghfast.top/{url}"));
+    urls.push(format!("https://gh-proxy.com/{url}"));
+    urls
+}
+
+/// Measures throughput of one candidate with a short ranged fetch. Bytes that
+/// land before the deadline count; a dead mirror scores 0.
+fn probe_speed(url: &str) -> f64 {
+    use std::os::windows::process::CommandExt;
+    use std::time::Instant;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let probe = std::env::temp_dir().join("BatteryTray-speedprobe.tmp");
+    let probe_text = probe.display().to_string();
+    let started = Instant::now();
+    let _probed = std::process::Command::new("curl.exe")
+        .args(["-L", "-s", "--max-time", "5", "-r", "0-262143", "-o", &probe_text, url])
+        .creation_flags(NO_WINDOW)
+        .status()
+        .is_ok();
+    let bytes = fs::metadata(&probe).map(|meta| meta.len()).unwrap_or(0);
+    let _removed = fs::remove_file(&probe).is_ok();
+    let elapsed = started.elapsed().as_secs_f64();
+    if bytes == 0 || elapsed <= 0.0 {
+        return 0.0;
+    }
+    bytes as f64 / elapsed
+}
+
+/// Full download of one candidate. `--speed-limit/--speed-time` abort the
+/// transfer when it crawls below 20 KiB/s for 15 s, so a slow mirror is
+/// abandoned instead of stalling for the whole max-time budget.
+fn download_asset(url: &str, path_text: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("curl.exe")
+        .args([
+            "-L",
+            "-s",
+            "--max-time",
+            "300",
+            "--speed-limit",
+            "20480",
+            "--speed-time",
+            "15",
+            "-o",
+            path_text,
+            url,
+        ])
+        .creation_flags(NO_WINDOW)
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    output.status.success()
 }
 
 fn download_update_result(url: &str, tag: &str) -> Value {
     let version = tag.trim_start_matches('v');
     let path = std::env::temp_dir().join(format!("BatteryTray-{version}-x64.exe"));
     let path_text = path.display().to_string();
-    use std::os::windows::process::CommandExt;
-    const NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("curl.exe")
-        .args(["-L", "-s", "--max-time", "300", "-o", &path_text, url])
-        .creation_flags(NO_WINDOW)
-        .output();
-    let Ok(output) = output else {
-        return fail("检查更新失败：无法启动下载。");
-    };
-    if !output.status.success() {
-        return fail("下载新版本失败，请检查网络后重试。");
+    // Probe all candidates in parallel, then download fastest first; any
+    // failed attempt falls through to the next candidate.
+    let mut scored: Vec<(f64, String)> = download_candidates(url)
+        .into_iter()
+        .filter_map(|candidate| std::thread::spawn(move || (probe_speed(&candidate), candidate)).join().ok())
+        .collect();
+    scored.sort_by(|left, right| right.0.total_cmp(&left.0));
+    for (_, candidate) in scored {
+        if !download_asset(&candidate, &path_text) {
+            continue;
+        }
+        let length = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        if length >= 1_000_000 {
+            return json!({
+                "ok": true,
+                "path": path_text,
+                "message": "下载完成，正在准备替换。",
+            });
+        }
     }
-    let length = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-    if length < 1_000_000 {
-        return fail("下载的新版本文件不完整。");
-    }
-    json!({
-        "ok": true,
-        "path": path_text,
-        "message": "下载完成，正在准备替换。",
-    })
+    fail("下载新版本失败：所有镜像都太慢或不可用，请检查网络后重试。")
 }
 
 fn version_tuple(text: &str) -> (u64, u64, u64) {
@@ -605,20 +638,14 @@ fn release_asset(body: &str, tag: &str) -> Option<String> {
     let assets = value.get("assets")?.as_array()?;
     for asset in assets {
         let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
-        let url = asset
-            .get("browser_download_url")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let url = asset.get("browser_download_url").and_then(Value::as_str).unwrap_or("");
         if name.eq_ignore_ascii_case(&wanted) && !url.is_empty() {
             return Some(url.to_owned());
         }
     }
     assets.iter().find_map(|asset| {
         let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
-        let url = asset
-            .get("browser_download_url")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let url = asset.get("browser_download_url").and_then(Value::as_str).unwrap_or("");
         (name.to_ascii_lowercase().ends_with(".exe") && !url.is_empty()).then(|| url.to_owned())
     })
 }
@@ -650,20 +677,12 @@ fn fetch_latest_release() -> Option<LatestRelease> {
             return Some(LatestRelease { tag, asset, body });
         }
     }
-    for base in [
-        "https://github.com",
-        "https://kkgithub.com",
-        "https://githubfast.com",
-    ] {
+    for base in ["https://github.com", "https://kkgithub.com", "https://githubfast.com"] {
         let Some(feed) = curl_output(&format!("{base}/NingJuXOX/BatteryTray/tags.atom")) else {
             continue;
         };
         if let Some(title) = feed_tag(&feed) {
-            return Some(LatestRelease {
-                tag: title,
-                asset: None,
-                body: String::new(),
-            });
+            return Some(LatestRelease { tag: title, asset: None, body: String::new() });
         }
     }
     None
@@ -705,7 +724,7 @@ fn curl_output(url: &str) -> Option<String> {
 fn open_target(args: &Map<String, Value>) -> Value {
     let target = arg_str(args, "target");
     let url = if target == "project" {
-        shell::PROJECT_URL.to_owned()
+        system::PROJECT_URL.to_owned()
     } else if target == "log" {
         ConfigStore::from_env()
             .directory()
@@ -717,7 +736,7 @@ fn open_target(args: &Map<String, Value>) -> Value {
     } else {
         return fail("不能打开这个目标。");
     };
-    match shell::open_url(&url) {
+    match system::open_url(&url) {
         Ok(()) => json!({"ok": true}),
         Err(error) => fail(format!("打开失败：{error}")),
     }
@@ -784,11 +803,7 @@ fn prompt_for(host: &Host, args: &Map<String, Value>) -> Value {
         Ok(profile) => profile,
         Err(_) => {
             let name = arg_str(args, "name");
-            let name = if name.is_empty() {
-                "新设备".to_owned()
-            } else {
-                name
-            };
+            let name = if name.is_empty() { "新设备".to_owned() } else { name };
             custom_profile("new_device", &name, 1)
         }
     };
@@ -805,14 +820,6 @@ fn save_device(host: &mut Host, args: &Map<String, Value>) -> Value {
         Err(error) => return fail(error),
     };
     let mut profiles = load_profiles(&host.store);
-    let fingerprint = protocol_fingerprint(&profile);
-    let protocol_changed = match profiles.iter().find(|item| item.key == profile.key) {
-        Some(existing) => protocol_fingerprint(existing) != fingerprint,
-        None => true,
-    };
-    if protocol_changed && host.proof.as_deref() != Some(fingerprint.as_str()) {
-        return fail("协议和已保存的不一样。先试读，读到电量后再保存。");
-    }
     let errors = validate_profile(&profile);
     if !errors.is_empty() {
         return fail(errors.join("\n"));
@@ -851,16 +858,12 @@ fn compose(host: &Host, args: &Map<String, Value>) -> std::result::Result<Device
     if name.is_empty() {
         return Err("请先填写设备名。".to_owned());
     }
-    let existing = profiles
-        .iter()
-        .find(|item| item.key == key && !key.is_empty());
+    let existing = profiles.iter().find(|item| item.key == key && !key.is_empty());
     let json_text = arg_str(args, "json");
     let mut profile = if json_text.is_empty() {
         match existing {
             Some(seed) => seed.clone(),
-            None => {
-                return Err("新设备需要一份协议 JSON，里面要有 VID、PID 和请求字节。".to_owned())
-            }
+            None => return Err("新设备需要一份协议 JSON，里面要有 VID、PID 和请求字节。".to_owned()),
         }
     } else {
         let seed = if let Some(seed) = existing {
@@ -879,8 +882,7 @@ fn compose(host: &Host, args: &Map<String, Value>) -> std::result::Result<Device
     if profile.icon == "custom" {
         let picked = arg_str(args, "icon_path");
         if !picked.is_empty() {
-            crate::icon::validate_image_file(Path::new(&picked))
-                .map_err(|error| error.to_string())?;
+            crate::icon::validate_image_file(Path::new(&picked)).map_err(|error| error.to_string())?;
             profile.icon_path = picked;
         }
     } else {
@@ -893,8 +895,7 @@ fn compose(host: &Host, args: &Map<String, Value>) -> std::result::Result<Device
     if profile.tray_icon == "custom" {
         let picked = arg_str(args, "tray_icon_path");
         if !picked.is_empty() {
-            crate::icon::validate_image_file(Path::new(&picked))
-                .map_err(|error| error.to_string())?;
+            crate::icon::validate_image_file(Path::new(&picked)).map_err(|error| error.to_string())?;
             profile.tray_icon_path = picked;
         }
     } else if !profile.tray_icon.is_empty() {
@@ -922,12 +923,8 @@ fn pick_icon_call() -> Value {
 
 fn pick_icon_path() -> std::result::Result<Option<String>, String> {
     use windows::core::HSTRING;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
-    };
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     // SAFETY: CoInitializeEx is apartment-threaded, matching the UI thread wry
@@ -935,8 +932,8 @@ fn pick_icon_path() -> std::result::Result<Option<String>, String> {
     // The dialog is created, shown, and released on this same thread.
     unsafe {
         let _result = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
-            .map_err(|error| error.to_string())?;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(|error| error.to_string())?;
         dialog
             .SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)
             .map_err(|error| error.to_string())?;
@@ -949,9 +946,7 @@ fn pick_icon_path() -> std::result::Result<Option<String>, String> {
             return Err(error.to_string());
         }
         let item = dialog.GetResult().map_err(|error| error.to_string())?;
-        let name = item
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .map_err(|error| error.to_string())?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|error| error.to_string())?;
         let text = name.to_string().map_err(|error| error.to_string())?;
         if text.is_empty() {
             Ok(None)
@@ -962,11 +957,7 @@ fn pick_icon_path() -> std::result::Result<Option<String>, String> {
 }
 
 fn accept_icon(requested: &str, seed: &DeviceProfile) -> std::result::Result<String, String> {
-    let icon = if requested.is_empty() {
-        seed.icon.as_str()
-    } else {
-        requested
-    };
+    let icon = if requested.is_empty() { seed.icon.as_str() } else { requested };
     if ICON_KINDS.contains(&icon) {
         Ok(icon.to_owned())
     } else {
@@ -1016,19 +1007,12 @@ fn slug(name: &str) -> String {
 }
 
 fn merge_protocol(seed: &DeviceProfile, text: &str) -> std::result::Result<DeviceProfile, String> {
-    let incoming: Value = serde_json::from_str(text).map_err(|error| {
-        format!(
-            "JSON 格式错误：第 {} 行第 {} 列",
-            error.line(),
-            error.column()
-        )
-    })?;
+    let incoming: Value =
+        serde_json::from_str(text).map_err(|error| format!("JSON 格式错误：第 {} 行第 {} 列", error.line(), error.column()))?;
     let Some(incoming) = incoming.as_object() else {
         return Err("JSON 顶层必须是对象".to_owned());
     };
-    let mut value = seed
-        .to_value()
-        .map_err(|_| "设备结构序列化失败".to_owned())?;
+    let mut value = seed.to_value().map_err(|_| "设备结构序列化失败".to_owned())?;
     let Some(target) = value.as_object_mut() else {
         return Err("设备结构序列化失败".to_owned());
     };
@@ -1046,11 +1030,7 @@ fn merge_protocol(seed: &DeviceProfile, text: &str) -> std::result::Result<Devic
         }
         target.insert("protocol".to_owned(), Value::String(protocol.to_owned()));
     }
-    Ok(normalize_profile(
-        &value,
-        Some(seed.key.as_str()),
-        Some(seed.uid),
-    ))
+    Ok(normalize_profile(&value, Some(seed.key.as_str()), Some(seed.uid)))
 }
 
 fn protocol_fingerprint(profile: &DeviceProfile) -> String {
@@ -1085,12 +1065,12 @@ fn spawn_test(host: &Host, args: &Map<String, Value>) -> Value {
         Ok(profile) => profile,
         Err(error) => return fail(error),
     };
-    spawn_job(
-        host,
-        JobKind::Test {
-            profile: Box::new(profile),
-        },
-    )
+    // Validate before touching the device: one button now checks then reads.
+    let errors = validate_profile(&profile);
+    if !errors.is_empty() {
+        return fail(errors.join("\n"));
+    }
+    spawn_job(host, JobKind::Test { profile: Box::new(profile) })
 }
 
 fn spawn_job(host: &Host, kind: JobKind) -> Value {
@@ -1126,12 +1106,7 @@ fn run_job(kind: JobKind) -> Value {
     match kind {
         JobKind::Catalog => crate::device_api::catalog(),
         JobKind::Candidates => list_candidates(),
-        JobKind::Scan {
-            vid,
-            pid,
-            mi,
-            passive_ms,
-        } => crate::device_api::scan(vid, pid, mi, passive_ms),
+        JobKind::Scan { vid, pid, mi, passive_ms } => crate::device_api::scan(vid, pid, mi, passive_ms),
         JobKind::Test { profile } => run_test(*profile),
         JobKind::Update => update_result(),
         JobKind::DownloadUpdate { url, tag } => download_update_result(&url, &tag),
@@ -1149,7 +1124,15 @@ fn list_candidates() -> Value {
 }
 
 fn candidate_value(item: &crate::candidates::DeviceCandidate) -> Value {
-    let seed = item.seed_profile("new_device", 1);
+    let detected = item.standard_battery("new_device", 1);
+    let seed = detected
+        .as_ref()
+        .map(|found| found.profile.clone())
+        .unwrap_or_else(|| item.seed_profile("new_device", 1));
+    let evidence = match &detected {
+        Some(found) => format!("{}\n{}", item.evidence(), found.evidence),
+        None => item.evidence(),
+    };
     let seed_json = protocol_document(&seed)
         .ok()
         .and_then(|value| serde_json::to_string_pretty(&value).ok())
@@ -1161,8 +1144,9 @@ fn candidate_value(item: &crate::candidates::DeviceCandidate) -> Value {
         "pid": item.pid,
         "serial": item.serial,
         "interfaces": item.interfaces.len(),
-        "evidence": item.evidence(),
+        "evidence": evidence,
         "seed": seed_json,
+        "auto": detected.is_some(),
     })
 }
 
@@ -1171,8 +1155,7 @@ fn run_test(profile: DeviceProfile) -> Value {
     let mut reader = BatteryReader::new(WindowsHidBackend::new(), store);
     let reading = reader.read_profile(&profile);
     let line = reading.line();
-    let proved = reading.percent.is_some()
-        && matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging);
+    let proved = reading.percent.is_some() && matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging);
     json!({
         "ok": true,
         "reading": reading,
@@ -1211,11 +1194,7 @@ fn fail(message: impl Into<String>) -> Value {
 }
 
 fn arg_str(args: &Map<String, Value>, key: &str) -> String {
-    args.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned()
+    args.get(key).and_then(Value::as_str).unwrap_or("").trim().to_owned()
 }
 
 fn arg_bool(args: &Map<String, Value>, key: &str) -> Option<bool> {
@@ -1251,7 +1230,7 @@ fn lock_jobs(jobs: &Mutex<Jobs>) -> std::sync::MutexGuard<'_, Jobs> {
 
 #[cfg(test)]
 mod tests {
-    use super::{download_url, merge_protocol, mutates_state, release_asset, slug, version_tuple};
+    use super::{download_candidates, download_url, merge_protocol, mutates_state, release_asset, slug, version_tuple};
     use crate::profiles::custom_profile;
 
     #[test]
@@ -1270,14 +1249,36 @@ mod tests {
                 {"name": "BatteryTray-0.8.0-x64.exe", "browser_download_url": "https://example/BatteryTray-0.8.0-x64.exe"}
             ]
         }"#;
-        assert_eq!(
-            release_asset(body, "v0.8.0").as_deref(),
-            Some("https://example/BatteryTray-0.8.0-x64.exe")
-        );
+        assert_eq!(release_asset(body, "v0.8.0").as_deref(), Some("https://example/BatteryTray-0.8.0-x64.exe"));
         assert_eq!(
             download_url("v0.8.0"),
             "https://github.com/NingJuXOX/BatteryTray/releases/download/v0.8.0/BatteryTray-0.8.0-x64.exe"
         );
+    }
+
+    #[test]
+    fn download_candidates_keep_the_canonical_url_and_add_mirrors() {
+        let url = download_url("v0.8.0");
+        let candidates = download_candidates(&url);
+        assert_eq!(candidates[0], url, "github.com must stay first");
+        assert!(
+            candidates
+                .iter()
+                .any(|item| item.starts_with("https://kkgithub.com/NingJuXOX/")),
+            "path mirror missing: {candidates:?}"
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|item| item.starts_with("https://ghfast.top/https://github.com/")),
+            "proxy mirror missing: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn download_candidates_pass_through_foreign_urls() {
+        let foreign = "https://example.com/BatteryTray-0.8.0-x64.exe";
+        assert_eq!(download_candidates(foreign), vec![foreign.to_owned()]);
     }
 
     #[test]
