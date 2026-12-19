@@ -67,13 +67,13 @@ fn cleanup_temp(path: &Path) -> Result<()> {
     }
 }
 
-/// Last decoded snapshot, keyed on the file's stamp and length.
+/// Last decoded snapshot, keyed on the file's path, stamp and length.
 ///
 /// The studio window asks for state every 1.5 seconds while the tray only
 /// publishes on refresh, so the same bytes were decoded dozens of times.
 /// Every publish either renames a fresh file or rewrites this one, which
 /// moves the stamp, so a stale entry can never be served.
-type SnapshotStamp = ((u128, u64), Option<Snapshot>);
+type SnapshotStamp = (PathBuf, (u128, u64), Option<Snapshot>);
 
 thread_local! {
     static SNAPSHOT_CACHE: RefCell<Option<SnapshotStamp>> = const { RefCell::new(None) };
@@ -84,20 +84,23 @@ pub fn load(directory: &Path) -> Option<Snapshot> {
     let file = path(directory);
     let signature = crate::config::file_signature(&file);
     if let Some(hit) = SNAPSHOT_CACHE.with(|slot| match slot.borrow().as_ref() {
-        Some((stamp, value)) if *stamp == signature => Some(value.clone()),
+        Some((cached, stamp, value)) if cached == &file && *stamp == signature => Some(value.clone()),
         _ => None,
     }) {
         return hit;
     }
     let value = fs::read(&file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    SNAPSHOT_CACHE.with(|slot| *slot.borrow_mut() = Some((signature, value.clone())));
+    SNAPSHOT_CACHE.with(|slot| *slot.borrow_mut() = Some((file, signature, value.clone())));
     value
 }
 
 /// Returns whether a snapshot is recent enough to display.
 pub fn is_fresh(snapshot: &Snapshot, max_age: Duration) -> bool {
-    let age = Local::now().timestamp_millis() - snapshot.published_ms;
-    age >= 0 && age <= max_age.as_millis() as i64
+    fresh_at(snapshot.published_ms, max_age, Local::now().timestamp_millis())
+}
+
+pub(crate) fn fresh_at(published_ms: i64, max_age: Duration, now_ms: i64) -> bool {
+    (0..=max_age.as_millis() as i128).contains(&(i128::from(now_ms) - i128::from(published_ms)))
 }
 
 /// Removes the published snapshot when the tray exits.
@@ -152,6 +155,22 @@ mod tests {
             published_ms: Local::now().timestamp_millis(),
             readings: vec![Reading::new(&profile, Some(77), ReadingStatus::Ok, "")],
         }
+    }
+
+    #[test]
+    fn cache_separates_paths_with_matching_stamps() -> Result<()> {
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        let mut item = sample(1);
+        publish(a.path(), &item)?;
+        item.sequence = 2;
+        publish(b.path(), &item)?;
+        let stamp = fs::metadata(path(a.path()))?.modified()?;
+        fs::OpenOptions::new().write(true).open(path(b.path()))?.set_modified(stamp)?;
+        assert_eq!(crate::config::file_signature(&path(a.path())), crate::config::file_signature(&path(b.path())));
+        assert_eq!(load(a.path()).map(|s| s.sequence), Some(1));
+        assert_eq!(load(b.path()).map(|s| s.sequence), Some(2));
+        Ok(())
     }
 
     #[test]

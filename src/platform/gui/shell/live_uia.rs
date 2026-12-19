@@ -512,15 +512,15 @@ fn probe(page: &str, mode: &str) -> Option<(tempfile::TempDir, String)> {
     if mode == "modal" {
         // Deterministic host-owned dialog state for the real-window check.
         // Cancelling it never downloads or changes the temporary configuration.
-        shell.update_tag = "v9.0.0-probe".to_owned();
-        shell.version = "v1.0.0".to_owned();
-        shell.update_body = "模态对话框实窗验证\n本段不会下载或安装更新。".to_owned();
+        shell.update.tag = "v9.0.0-probe".to_owned();
+
+        shell.update.body = "模态对话框实窗验证\n本段不会下载或安装更新。".to_owned();
         shell.open_dialog(super::DialogKind::Update);
         shell.show_toast("模态期间的背景状态", std::time::Duration::from_secs(30));
     } else if mode == "unread" {
         // UI-only fixture: no device, pending save, protocol or worker.
         shell.step = 3;
-        shell.name = "Probe".to_owned();
+        shell.draft.name = "Probe".to_owned();
         shell.open_dialog(super::DialogKind::SaveUnread);
     }
     // status mode starts without a toast: the external client triggers Apply.

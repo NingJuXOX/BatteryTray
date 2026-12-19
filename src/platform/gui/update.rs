@@ -24,7 +24,7 @@ pub(crate) fn parse_sha256(text: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
-pub(crate) fn digest_text(digest: &[u8; 32]) -> String {
+fn digest_text(digest: &[u8; 32]) -> String {
     let hex = digest.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join("");
     format!("sha256:{hex}")
 }
@@ -69,6 +69,36 @@ pub(crate) fn verify_file(path: &Path, expected_size: u64, expected_digest: &[u8
         && hash_file(path).is_some_and(|actual| actual == *expected_digest)
 }
 
+fn installer(target: &Path, staged: &Path, size: u64, digest: &[u8; 32], entry: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = std::process::Command::new("powershell.exe");
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!("{}\n{entry}", include_str!("install-update.ps1")))
+        .env("BT_TARGET", target)
+        .env("BT_PID", std::process::id().to_string())
+        .env("BT_STAGED", staged)
+        .env("BT_SIZE", size.to_string())
+        .env("BT_HASH", digest_text(digest).trim_start_matches("sha256:"))
+        .creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// Verify the staged bytes again before asking a separate process to swap the
+/// executable. The panel exits only once the installer has started.
+pub(super) fn start_install(staged: &Path, size: u64, digest: &[u8; 32]) -> Result<(), String> {
+    if !verify_file(staged, size, digest) {
+        let _removed = std::fs::remove_file(staged);
+        return Err("更新包校验失败，已取消安装。".into());
+    }
+    let current = std::env::current_exe().map_err(|_| "无法定位当前程序，更新未安装。")?;
+    installer(&current, staged, size, digest, "Start-BatteryTrayUpdate")
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法启动更新程序：{error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +129,62 @@ mod tests {
         let mut wrong = digest;
         wrong[0] ^= 1;
         assert!(!verify_file(&path, 3, &wrong), "one changed digest bit must fail");
+    }
+
+    // Exercise the embedded installer against data files. Only the two
+    // lifecycle callbacks are simulated. No processes are stopped or launched by them.
+    #[test]
+    fn installer_replaces_or_restores_the_previous_file() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("测试 & tray.bin");
+        let staged = dir.path().join("staged.bin");
+        let digest = parse_sha256(ABC).unwrap_or_default();
+        for scenario in ["success", "failed-start", "locked", "bad-copy"] {
+            std::fs::write(&target, b"old")?;
+            std::fs::write(&staged, if scenario == "bad-copy" { b"bad" } else { b"abc" })?;
+            let output = installer(
+                &target,
+                &staged,
+                3,
+                &digest,
+                r#"
+                $ErrorActionPreference = 'Stop'
+                [Console]::OutputEncoding = [Text.Encoding]::UTF8
+                $log = [Collections.Generic.List[string]]::new()
+                if ($env:SCENARIO -eq 'locked') { $lock = [IO.File]::Open($env:BT_TARGET, 'Open', 'Read', 'Read') }
+                try {
+                    Install-BatteryTrayUpdate -Attempts 1 -StopTray { $log.Add('stop') } -StartTray {
+                        $content = [IO.File]::ReadAllText($env:BT_TARGET)
+                        $log.Add($content)
+                        if ($env:SCENARIO -eq 'failed-start' -and $content -eq 'abc') { throw 'simulated startup failure' }
+                    }
+                } catch {
+                    [Console]::Error.WriteLine($_.Exception.Message + $_.ScriptStackTrace)
+                    $log.Add('error')
+                }
+                finally { if ($lock) { $lock.Dispose() } }
+                $log -join ','
+            "#,
+            )
+            .env("SCENARIO", scenario)
+            .output()?;
+            let expected = match scenario {
+                "success" => "stop,abc",
+                "failed-start" => "stop,abc,old,error",
+                "locked" => "stop,old,error",
+                _ => "error",
+            };
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                expected,
+                "{scenario} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read(&target)?, if scenario == "success" { b"abc" } else { b"old" });
+            assert_eq!(std::fs::read_dir(dir.path())?.count(), if scenario == "success" { 1 } else { 2 });
+        }
+        Ok(())
     }
 
     #[test]

@@ -10,10 +10,9 @@ use crate::error::{BatteryTrayError, Result};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 /// Current device-list schema version.
 pub const DEVICES_VERSION: u64 = 1;
@@ -376,103 +375,76 @@ pub fn custom_profile(key: &str, name: &str, uid: u32) -> DeviceProfile {
     }
 }
 
-fn normalize_match(raw: Option<&Map<String, Value>>, base: &MatchConfig) -> MatchConfig {
-    let mut data = serde_json::to_value(base)
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    if let Some(raw) = raw {
-        data.extend(raw.clone());
-    }
+fn normalize_match(data: &Map<String, Value>) -> MatchConfig {
     MatchConfig {
-        vid: integer(&data, "vid", 0, 0, 0xFFFF) as u16,
-        pid: integer(&data, "pid", 0, 0, 0xFFFF) as u16,
-        usage_page: optional_integer(&data, "usage_page")
+        vid: integer(data, "vid", 0, 0, 0xFFFF) as u16,
+        pid: integer(data, "pid", 0, 0, 0xFFFF) as u16,
+        usage_page: optional_integer(data, "usage_page")
             .filter(|value| (0..=0xFFFF).contains(value))
             .map(|value| value as u16),
-        usage: optional_integer(&data, "usage")
+        usage: optional_integer(data, "usage")
             .filter(|value| (0..=0xFFFF).contains(value))
             .map(|value| value as u16),
-        interface_number: integer(&data, "interface_number", -1, -1, 255) as i16,
-        product_contains: text(&data, "product_contains", "").chars().take(80).collect(),
-        input_len: integer(&data, "input_len", 0, 0, 4096) as u16,
-        output_len: integer(&data, "output_len", 0, 0, 4096) as u16,
-        feature_len: integer(&data, "feature_len", 0, 0, 4096) as u16,
+        interface_number: integer(data, "interface_number", -1, -1, 255) as i16,
+        product_contains: text(data, "product_contains", "").chars().take(80).collect(),
+        input_len: integer(data, "input_len", 0, 0, 4096) as u16,
+        output_len: integer(data, "output_len", 0, 0, 4096) as u16,
+        feature_len: integer(data, "feature_len", 0, 0, 4096) as u16,
     }
 }
 
-fn normalize_request(raw: Option<&Map<String, Value>>, base: &RequestConfig) -> RequestConfig {
-    let mut data = serde_json::to_value(base)
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    if let Some(raw) = raw {
-        data.extend(raw.clone());
-    }
+fn normalize_request(data: &Map<String, Value>) -> RequestConfig {
     RequestConfig {
-        bytes_hex: text(&data, "bytes_hex", ""),
-        settle_ms: integer(&data, "settle_ms", 20, 0, 5000) as u32,
-        timeout_ms: integer(&data, "timeout_ms", 1000, 50, 10000) as u32,
-        feature_len: integer(&data, "feature_len", 0, 0, 4096) as u16,
-        read_len: integer(&data, "read_len", 0, 0, 4096) as u16,
-        cmd: optional_integer(&data, "cmd").map(|value| value.clamp(0, 255) as u8),
-        write: text(&data, "write", ""),
-        read: text(&data, "read", ""),
-        attempts: integer(&data, "attempts", 1, 1, i64::from(MAX_EXCHANGE_ATTEMPTS)) as u8,
-        interval_ms: integer(&data, "interval_ms", 0, 0, 5000) as u32,
+        bytes_hex: text(data, "bytes_hex", ""),
+        settle_ms: integer(data, "settle_ms", 20, 0, 5000) as u32,
+        timeout_ms: integer(data, "timeout_ms", 1000, 50, 10000) as u32,
+        feature_len: integer(data, "feature_len", 0, 0, 4096) as u16,
+        read_len: integer(data, "read_len", 0, 0, 4096) as u16,
+        cmd: optional_integer(data, "cmd").map(|value| value.clamp(0, 255) as u8),
+        write: text(data, "write", ""),
+        read: text(data, "read", ""),
+        attempts: integer(data, "attempts", 1, 1, i64::from(MAX_EXCHANGE_ATTEMPTS)) as u8,
+        interval_ms: integer(data, "interval_ms", 0, 0, 5000) as u32,
     }
 }
 
-fn normalize_response(raw: Option<&Map<String, Value>>, base: &ResponseConfig) -> ResponseConfig {
-    let mut data = serde_json::to_value(base)
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    if let Some(raw) = raw {
-        data.extend(raw.clone());
-    }
+fn normalize_response(data: &Map<String, Value>) -> ResponseConfig {
     ResponseConfig {
-        battery_offset: integer(&data, "battery_offset", 0, 0, 1023) as i32,
-        battery_bytes: integer(&data, "battery_bytes", 1, 1, 2) as u8,
-        battery_endian: if text(&data, "battery_endian", "le").eq_ignore_ascii_case("be") {
+        battery_offset: integer(data, "battery_offset", 0, 0, 1023) as i32,
+        battery_bytes: integer(data, "battery_bytes", 1, 1, 2) as u8,
+        battery_endian: if text(data, "battery_endian", "le").eq_ignore_ascii_case("be") {
             "be".to_owned()
         } else {
             "le".to_owned()
         },
-        battery_mask: integer(&data, "battery_mask", 0, 0, 65535) as u16,
-        battery_shift: integer(&data, "battery_shift", 0, 0, 15) as u8,
-        battery_scale: float(&data, "battery_scale", 1.0),
-        battery_adjust: integer(&data, "battery_adjust", 0, -10000, 10000) as i32,
-        valid_offset: integer(&data, "valid_offset", -1, -1, 1023) as i32,
-        valid_equals: integer(&data, "valid_equals", -1, -1, 255) as i32,
-        online_offset: integer(&data, "online_offset", -1, -1, 1023) as i32,
-        online_equals: integer(&data, "online_equals", -1, -1, 255) as i32,
-        charging_offset: integer(&data, "charging_offset", -1, -1, 1023) as i32,
-        charging_mask: integer(&data, "charging_mask", 0, 0, 255) as u8,
-        charging_equals: integer(&data, "charging_equals", 0, 0, 255) as u8,
-        report_id: integer(&data, "report_id", -1, -1, 255) as i32,
+        battery_mask: integer(data, "battery_mask", 0, 0, 65535) as u16,
+        battery_shift: integer(data, "battery_shift", 0, 0, 15) as u8,
+        battery_scale: float(data, "battery_scale", 1.0),
+        battery_adjust: integer(data, "battery_adjust", 0, -10000, 10000) as i32,
+        valid_offset: integer(data, "valid_offset", -1, -1, 1023) as i32,
+        valid_equals: integer(data, "valid_equals", -1, -1, 255) as i32,
+        online_offset: integer(data, "online_offset", -1, -1, 1023) as i32,
+        online_equals: integer(data, "online_equals", -1, -1, 255) as i32,
+        charging_offset: integer(data, "charging_offset", -1, -1, 1023) as i32,
+        charging_mask: integer(data, "charging_mask", 0, 0, 255) as u8,
+        charging_equals: integer(data, "charging_equals", 0, 0, 255) as u8,
+        report_id: integer(data, "report_id", -1, -1, 255) as i32,
     }
 }
 
 /// Normalizes one raw JSON profile, optionally overriding key and icon ID.
 pub fn normalize_profile(raw: &Value, key: Option<&str>, uid: Option<u32>) -> DeviceProfile {
-    let source = raw.as_object().cloned().unwrap_or_default();
+    let empty = Map::new();
+    let data = raw.as_object().unwrap_or(&empty);
     let resolved_key = key
         .map(str::to_owned)
-        .or_else(|| source.get("key").and_then(Value::as_str).map(str::to_owned))
+        .or_else(|| data.get("key").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_default();
-    // Start from a blank generic device. Field defaults must never depend on
-    // the key: a user device called "mouse" must not inherit another device's
-    // VID/PID or protocol from a built-in definition.
-    let base = custom_profile(&resolved_key, "", uid.unwrap_or(3));
-    let mut data = base
-        .to_value()
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    data.extend(source.clone());
-    let enabled = boolean(&data, "enabled", true);
-    let icon = text(&data, "icon", "device");
+    // A missing protocol inherits the generic template. Explicit null/invalid
+    // values must remain invalid, so the editor can report them.
+    let section = |key: &str| data.get(key).and_then(Value::as_object).unwrap_or(&empty);
+    let enabled = boolean(data, "enabled", true);
+    let icon = text(data, "icon", "device");
     let known = [
         "key",
         "name",
@@ -489,71 +461,85 @@ pub fn normalize_profile(raw: &Value, key: Option<&str>, uid: Option<u32>) -> De
         "request",
         "response",
     ];
-    let extra = source
+    let extra = data
         .iter()
         .filter(|(field, _)| !known.contains(&field.as_str()))
         .map(|(field, value)| (field.clone(), value.clone()))
         .collect();
     DeviceProfile {
         key: resolved_key,
-        name: text(&data, "name", "").chars().take(60).collect(),
-        protocol: text(&data, "protocol", ""),
+        name: text(data, "name", "").chars().take(60).collect(),
+        protocol: if data.contains_key("protocol") {
+            text(data, "protocol", "")
+        } else {
+            "hid_feature".into()
+        },
         enabled,
-        show_in_tray: enabled && boolean(&data, "show_in_tray", true),
+        show_in_tray: enabled && boolean(data, "show_in_tray", true),
         uid: uid
-            .unwrap_or_else(|| integer(&data, "uid", 3, 1, u32::MAX as i64) as u32)
+            .unwrap_or_else(|| integer(data, "uid", 3, 1, u32::MAX as i64) as u32)
             .max(1),
         icon: if ICON_KINDS.contains(&icon.as_str()) {
             icon
         } else {
             "device".to_owned()
         },
-        icon_path: absolute_path(&text(&data, "icon_path", "")),
+        icon_path: absolute_path(&text(data, "icon_path", "")),
         tray_icon: {
-            let value = text(&data, "tray_icon", "");
+            let value = text(data, "tray_icon", "");
             if value.is_empty() || ICON_KINDS.contains(&value.as_str()) {
                 value
             } else {
                 String::new()
             }
         },
-        tray_icon_path: absolute_path(&text(&data, "tray_icon_path", "")),
-        low_percent: integer(&data, "low_percent", 20, 0, 100) as u8,
-        match_: normalize_match(data.get("match").and_then(Value::as_object), &base.match_),
-        request: normalize_request(data.get("request").and_then(Value::as_object), &base.request),
-        response: normalize_response(data.get("response").and_then(Value::as_object), &base.response),
+        tray_icon_path: absolute_path(&text(data, "tray_icon_path", "")),
+        low_percent: integer(data, "low_percent", 20, 0, 100) as u8,
+        match_: normalize_match(section("match")),
+        request: normalize_request(section("request")),
+        response: normalize_response(section("response")),
         extra,
     }
 }
 
-fn new_key(name: &str, used: &HashSet<String>) -> String {
-    let mut slug = String::new();
-    let mut separator = false;
-    for ch in name.to_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch);
-            separator = false;
-        } else if !slug.is_empty() && !separator {
-            slug.push('_');
-            separator = true;
-        }
+pub(crate) fn slug(name: &str) -> String {
+    let key = name
+        .to_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("_");
+    if key.is_empty() {
+        "device".into()
+    } else {
+        key
     }
-    let base = slug.trim_matches('_').chars().take(32).collect::<String>();
-    let base = if base.is_empty() { "device".to_owned() } else { base };
+}
+
+pub(crate) fn unique_key(base: String, used: impl Fn(&str) -> bool) -> String {
     let mut candidate = base.clone();
-    let mut index = 2_u32;
-    while used.contains(&candidate) {
-        candidate = format!("{base}_{index}");
-        index = index.saturating_add(1);
+    let mut suffix = 2;
+    while used(&candidate) {
+        candidate = format!("{base}_{suffix}");
+        suffix += 1;
     }
     candidate
+}
+
+// Device lists are capped at 32. If the maximum UID is already used,
+// restart at the first available positive ID instead of saturating forever.
+pub(crate) fn next_uid(profiles: &[DeviceProfile]) -> u32 {
+    let mut uid = profiles.iter().map(|p| p.uid).max().unwrap_or(0).checked_add(1).unwrap_or(1);
+    while profiles.iter().any(|p| p.uid == uid) {
+        uid += 1;
+    }
+    uid
 }
 
 /// Normalizes, deduplicates and bounds a raw device list.
 pub fn normalize_profiles(raw: &[Value]) -> Vec<DeviceProfile> {
     let mut used_keys = HashSet::new();
-    let mut used_uids: HashSet<u32> = HashSet::new();
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(raw.len().min(MAX_PROFILES));
     for value in raw.iter().take(MAX_PROFILES) {
         let Some(object) = value.as_object() else {
             continue;
@@ -563,78 +549,40 @@ pub fn normalize_profiles(raw: &[Value]) -> Vec<DeviceProfile> {
         let key = if !raw_key.is_empty() && !used_keys.contains(raw_key) {
             raw_key.to_owned()
         } else {
-            new_key(name, &used_keys)
+            let mut base = slug(name);
+            base.truncate(32);
+            unique_key(base, |key| used_keys.contains(key))
         };
-        let requested_uid = object
+        let uid = object
             .get("uid")
             .and_then(parse_int)
-            .filter(|uid| *uid >= 1)
-            .map(|uid| uid as u32);
-        let mut next_uid = used_uids.iter().max().copied().unwrap_or_default().saturating_add(1).max(1);
-        let uid = requested_uid.filter(|uid| !used_uids.contains(uid)).unwrap_or_else(|| {
-            while used_uids.contains(&next_uid) {
-                next_uid = next_uid.saturating_add(1);
-            }
-            next_uid
-        });
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&uid| uid != 0 && !result.iter().any(|p: &DeviceProfile| p.uid == uid))
+            .unwrap_or_else(|| next_uid(&result));
         let profile = normalize_profile(value, Some(&key), Some(uid));
         used_keys.insert(profile.key.clone());
-        used_uids.insert(profile.uid);
         result.push(profile);
     }
     result
 }
 
-/// Normalized profiles keyed by the file they were built from.
-struct ProfileCacheEntry {
-    signature: (u128, u64),
-    profiles: Vec<DeviceProfile>,
-}
-
-static PROFILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, ProfileCacheEntry>>> = OnceLock::new();
-
-fn profile_cache() -> &'static Mutex<HashMap<PathBuf, ProfileCacheEntry>> {
-    PROFILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Loads the configured devices.
-///
-/// A missing, empty or malformed `devices` array means the user has no
-/// devices. Loading itself injects nothing; built-in templates are added by
-/// [`crate::builtin`] only when their hardware is present. Deleting every
-/// device therefore stays deleted.
-///
-/// The normalized list is cached per file: a single refresh tick loads the
-/// configuration several times (choosing devices, publishing the snapshot,
-/// syncing the notification area) and normalizing every profile again just
-/// produced identical structures. The cache is keyed on the file's
-/// modification stamp and length, so a save is always noticed.
+/// Return an editable copy. Read-only callers use the shared configuration snapshot.
 pub fn load_profiles(store: &ConfigStore) -> Vec<DeviceProfile> {
-    let path = store.path();
-    let signature = crate::config::file_signature(&path);
-    if let Ok(cache) = profile_cache().lock() {
-        if let Some(profiles) = cache
-            .get(&path)
-            .filter(|entry| entry.signature == signature)
-            .map(|entry| entry.profiles.clone())
-        {
-            return profiles;
-        }
-    }
-    let config = store.load();
+    store.snapshot().profiles().to_vec()
+}
+
+pub(crate) fn profiles_from_config(config: &Map<String, Value>) -> Vec<DeviceProfile> {
     if let Some(version) = config.get("devices_version").and_then(Value::as_u64) {
         if version > DEVICES_VERSION {
             crate::diag_warn!("配置 devices_version={version} 高于本程序的 {DEVICES_VERSION}，仍按当前规则读取，未知字段会保留");
         }
     }
-    let raw = config.get("devices").and_then(Value::as_array).cloned().unwrap_or_default();
-    let profiles = normalize_profiles(&raw);
-    let mut cache = match profile_cache().lock() {
-        Ok(cache) => cache,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    cache.insert(path, ProfileCacheEntry { signature, profiles: profiles.clone() });
-    profiles
+    let raw = config
+        .get("devices")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    normalize_profiles(raw)
 }
 
 /// Returns only devices enabled for querying.
@@ -806,13 +754,28 @@ pub fn protocol_document(profile: &DeviceProfile) -> Result<Value> {
 /// This build has no migration for that schema, so writing `1` back would hide
 /// fields a newer program still needs.
 pub fn save_profiles(store: &ConfigStore, profiles: &[DeviceProfile]) -> Result<Vec<DeviceProfile>> {
-    if let Some(version) = store.load().get("devices_version").and_then(Value::as_u64) {
+    save_profiles_with_notification(store, profiles, None)
+}
+
+fn check_devices_version(config: &Map<String, Value>) -> Result<()> {
+    if let Some(version) = config.get("devices_version").and_then(Value::as_u64) {
         if version > DEVICES_VERSION {
             return Err(BatteryTrayError::Invalid(format!(
                 "配置由更新的程序写入（devices_version={version}），当前程序是 {DEVICES_VERSION}，已拒绝覆盖"
             )));
         }
     }
+    Ok(())
+}
+
+/// Commit the editor's device and its notification preference in one write.
+pub(crate) fn save_profiles_with_notification(
+    store: &ConfigStore,
+    profiles: &[DeviceProfile],
+    notification: Option<(&str, bool)>,
+) -> Result<Vec<DeviceProfile>> {
+    let mut config = store.load();
+    check_devices_version(&config)?;
     let raw = profiles.iter().map(DeviceProfile::to_value).collect::<Result<Vec<_>>>()?;
     let mut normalized = normalize_profiles(&raw);
     let errors = validate_profiles(&normalized);
@@ -825,11 +788,40 @@ pub fn save_profiles(store: &ConfigStore, profiles: &[DeviceProfile]) -> Result<
         return Err(BatteryTrayError::Invalid(errors.join("；")));
     }
     let devices = normalized.iter().map(DeviceProfile::to_value).collect::<Result<Vec<_>>>()?;
-    store.update([
+    let mut changes = vec![
         ("devices".to_owned(), Value::Array(devices)),
         ("devices_version".to_owned(), Value::from(DEVICES_VERSION)),
-    ])?;
+    ];
+    if let Some((key, enabled)) = notification {
+        let mut overrides = config
+            .remove("notify_devices")
+            .filter(Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        overrides[key] = Value::Bool(enabled);
+        changes.push(("notify_devices".to_owned(), overrides));
+    }
+    store.update(changes)?;
     Ok(normalized)
+}
+
+/// Move the original JSON object, keeping protocol extensions and icon paths intact.
+pub(crate) fn move_device(store: &ConfigStore, key: &str, target: &str) -> Result<()> {
+    store.edit(|config| {
+        check_devices_version(config)?;
+        let changed = || BatteryTrayError::Invalid("设备列表已变化，请重新排序。".into());
+        let devices = config.get_mut("devices").and_then(Value::as_array_mut).ok_or_else(changed)?;
+        let position = |key: &str| {
+            devices
+                .iter()
+                .take(MAX_PROFILES)
+                .position(|d| d["key"].as_str().map(str::trim) == Some(key))
+                .ok_or_else(changed)
+        };
+        let (from, to) = (position(key)?, position(target)?);
+        let device = devices.remove(from);
+        devices.insert(to, device);
+        Ok(())
+    })
 }
 
 /// Builds the device-onboarding prompt copied by the add-device wizard.
@@ -995,6 +987,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_protocol_and_saturated_uids_keep_their_distinct_defaults() {
+        let raw = serde_json::json!([
+            {"uid":u32::MAX, "name":"A--B"},
+            {"name":"A B", "protocol":null, "extra_setting":42},
+            {"uid":1, "name":"罗技"},
+            {"uid":4294967296_u64}
+        ]);
+        let profiles = normalize_profiles(raw.as_array().map(Vec::as_slice).unwrap_or_default());
+        assert_eq!(profiles.iter().map(|p| p.uid).collect::<Vec<_>>(), [u32::MAX, 1, 2, 3]);
+        assert_eq!(profiles.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["a_b", "a_b_2", "device", "device_2"]);
+        assert_eq!(profiles[0].protocol, "hid_feature");
+        assert_eq!(profiles[1].protocol, "");
+        assert_eq!(profiles[1].extra["extra_setting"], 42);
+    }
+
+    #[test]
     fn sample_devices_are_valid_and_switches_are_independent() {
         let profiles = sample_profiles();
         assert!(validate_profiles(&profiles).is_empty());
@@ -1046,6 +1054,7 @@ mod tests {
             .is_ok());
         let refused = save_profiles(&store, &sample_profiles());
         assert!(refused.is_err(), "newer schema was overwritten");
+        assert!(move_device(&store, "mouse", "headphone").is_err());
         assert_eq!(load_profiles(&store).len(), 2);
         assert_eq!(store.load().get("devices_version").and_then(Value::as_u64), Some(DEVICES_VERSION + 1));
     }

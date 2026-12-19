@@ -2,10 +2,9 @@
 //!
 //! Ui owns layout, scrolling, pointer/keyboard focus and text editing. The
 //! product only maps messages back to Shell actions and keeps its own model.
-use super::settings::UiMessage;
 use super::*;
 use ningora::interact::Visual;
-use ningora::ui::{Align, Justify, Size2, View};
+use ningora::ui::{Align, Justify, View};
 
 const PROTOCOL_HINT: &str = "操作说明：点提示词复制模板 → 粘贴 AI 返回的 JSON → 试读验证 → 下一步";
 const IDENTITY_H: f32 = 258.0;
@@ -35,17 +34,9 @@ fn footer(items: &[(&str, u32, Role)]) -> View<UiMessage> {
 }
 
 impl Shell {
-    pub(super) fn paint_connect(&mut self, paint: &mut P<'_>, origin: Rect) {
-        let view = self.connect_view(origin);
-        let viewport = Size2::new(origin.w, origin.h.max(1.0));
-        let (target, fonts, palette) = (paint.target, paint.fonts, paint.palette);
-        self.connect_ui
-            .paint_scrolled_at(&view, target, fonts, palette, viewport, origin.x, origin.y);
-    }
-
     /// Build the current wizard page without painting it. Kept separate so
     /// layout and accessibility can be exercised without a Direct2D target.
-    fn connect_view(&self, origin: Rect) -> View<UiMessage> {
+    pub(super) fn connect_view(&self, origin: Rect) -> View<UiMessage> {
         let editing = self.session.focus().is_some();
         let right_w = (origin.w - 236.0).max(280.0);
         let top = if editing { 20.0 } else { 84.0 };
@@ -128,12 +119,16 @@ impl Shell {
             .height(36.0);
         let new_button = if editing { new_button } else { new_button.primary() };
         let mut list = View::column().gap(6.0);
-        for index in 0..self.cards.len() {
-            let card = &self.cards[index];
-            let (name, icon, art) = (card.name.clone(), card.icon.clone(), card.art.clone());
-            let selected = self.session.focus() == Some(card.key.as_str());
-            let accessible_name = format!("选择设备：{name}");
+        let artwork_px = devices::artwork_px(self.dpi);
+        let sortable = self.state.cards.len() > 1;
+        for (index, card) in self.state.cards.iter().enumerate() {
+            let state = Rc::clone(&self.state);
+            let selected = self.session.focus() == Some(card.device.key.as_str());
+            let accessible_name = format!("选择设备：{}", card.device.name);
             let renderer = move |paint: &mut widgets::Paint<'_>, rect: Rect, visual: Visual| {
+                if !overlaps(rect, origin) {
+                    return;
+                }
                 let fill = if selected {
                     paint.palette.control
                 } else {
@@ -144,19 +139,23 @@ impl Shell {
                     paint::stroke(paint.target, rect, 8.0, paint.palette.accent, 1.0, 1.0);
                 }
                 let well = Rect::new(rect.x + 6.0, rect.y + 6.0, 30.0, 30.0);
-                if art.is_empty() {
-                    widgets::device_icon(paint, well, glyph_of(&icon), true);
-                } else {
-                    draw_fit(paint.target, &art, well, 64);
+                let device = &state.cards[index].device;
+                draw_art(paint, well, &device.icon, &device.icon_path, artwork_px);
+                let mut label = Rect::new(rect.x + 42.0, rect.y, rect.w - 48.0, rect.h);
+                if sortable {
+                    label.w -= 28.0;
+                    widgets::drag_handle(paint, Rect::new(rect.right() - 32.0, rect.y, 28.0, rect.h), visual);
                 }
-                widgets::body_text(paint, Rect::new(rect.x + 42.0, rect.y, rect.w - 48.0, rect.h), &name);
+                paint::clip_push(paint.target, label);
+                widgets::body_text(paint, label, &device.name);
+                paint::clip_pop(paint.target);
             };
             list = list.child(
                 View::<UiMessage>::custom(220.0, 42.0, renderer)
-                    .key(format!("device-choice-{index}"))
+                    .key(format!("device-choice-{}", card.device.key))
                     .accessible_name(accessible_name)
                     .accessible_selected(selected)
-                    .on_click(UiMessage::Activate(ID_CARD + index as u32 * 10)),
+                    .on_click(UiMessage::SelectDevice(card.device.key.clone())),
             );
         }
         let left = View::<UiMessage>::column()
@@ -182,7 +181,7 @@ impl Shell {
             .child(spacer(28.0))
             .child(View::title("先选择一种导入方式").height(28.0))
             .child(spacer(4.0))
-            .child(View::text("两种方式都会验证设备是否真的能读出电量，读到之前不能保存。").height(24.0))
+            .child(View::text("保存时会先试读电量。若读不到，可以重试或确认后直接保存。").height(24.0))
             .child(spacer(16.0))
             .child(
                 View::primary_button("AI 分析", UiMessage::Activate(ID_METHOD_AI))
@@ -231,7 +230,7 @@ impl Shell {
     }
 
     fn protocol_input(&self, width: f32, height: f32, hint: &str) -> View<UiMessage> {
-        View::text_area(self.protocol.clone(), hint.to_owned(), |text| UiMessage::Text(ID_PROTOCOL, text))
+        View::text_area(self.draft.json.clone(), hint.to_owned(), |text| UiMessage::Text(ID_PROTOCOL, text))
             .key("protocol-input")
             .accessible_name("协议内容")
             .accessible_description("粘贴或编辑读取协议，然后试读验证")
@@ -240,7 +239,7 @@ impl Shell {
     }
 
     fn identity_view(&self, width: f32) -> View<UiMessage> {
-        let name = View::text_input(self.name.clone(), "设备名", |value| UiMessage::Text(ID_NAME, value))
+        let name = View::text_input(self.draft.name.clone(), "设备名", |value| UiMessage::Text(ID_NAME, value))
             .key("name-input")
             .accessible_name("设备名称")
             .accessible_description("显示在设备卡片和托盘提示中的名称")
@@ -252,7 +251,7 @@ impl Shell {
             .align_items(Align::Center)
             .child(View::text("启用"))
             .child(
-                View::toggle(self.enabled, UiMessage::Activate(ID_FORM_ENABLED))
+                View::toggle(self.draft.enabled, UiMessage::Activate(ID_FORM_ENABLED))
                     .key("form-enabled")
                     .accessible_name("启用设备")
                     .accessible_description("持续轮询这台设备的电量"),
@@ -262,7 +261,7 @@ impl Shell {
             .align_items(Align::Center)
             .child(View::text("托盘"))
             .child(
-                View::toggle(self.tray, UiMessage::Activate(ID_FORM_TRAY))
+                View::toggle(self.draft.show_in_tray, UiMessage::Activate(ID_FORM_TRAY))
                     .key("form-tray")
                     .accessible_name("显示在托盘")
                     .accessible_description("在通知区域显示设备图标"),
@@ -272,7 +271,7 @@ impl Shell {
             .align_items(Align::Center)
             .child(View::text("通知"))
             .child(
-                View::toggle(self.notify_form, UiMessage::Activate(ID_FORM_NOTIFY))
+                View::toggle(self.draft.notify, UiMessage::Activate(ID_FORM_NOTIFY))
                     .key("form-notify")
                     .accessible_name("低电量通知")
                     .accessible_description("低电量时发送系统通知"),
@@ -297,9 +296,16 @@ impl Shell {
 
     fn icon_line(&self, tray: bool, width: f32) -> View<UiMessage> {
         let (title, selected, path, base, pick, key) = if tray {
-            ("托盘图标", self.tray_icon.as_str(), self.tray_icon_path.clone(), ID_ICON_TRAY, ID_PICK_TRAY, "tray-icon")
+            (
+                "托盘图标",
+                self.draft.tray_icon.as_str(),
+                self.draft.tray_icon_path.clone(),
+                ID_ICON_TRAY,
+                ID_PICK_TRAY,
+                "tray-icon",
+            )
         } else {
-            ("界面图标", self.icon.as_str(), self.icon_path.clone(), ID_ICON, ID_PICK, "panel-icon")
+            ("界面图标", self.draft.icon.as_str(), self.draft.icon_path.clone(), ID_ICON, ID_PICK, "panel-icon")
         };
         let mut glyphs = View::row().gap(6.0).height(32.0);
         for (offset, (kind, label)) in ICON_KINDS.iter().enumerate() {
@@ -316,14 +322,10 @@ impl Shell {
             .accessible_name(format!("为{title}选择图片"))
             .width(84.0)
             .height(32.0);
-        let art = selected == "custom" && !path.is_empty();
         let selected = selected.to_owned();
         let well = View::<UiMessage>::custom(32.0, 32.0, move |paint, rect, _| {
-            if art {
-                draw_fit(paint.target, &path, rect, 64);
-            } else {
-                widgets::device_icon(paint, rect, glyph_of(&selected), true);
-            }
+            let path = if selected == "custom" { path.as_str() } else { "" };
+            draw_art(paint, rect, &selected, path, 64);
         })
         .key(format!("{key}-preview"));
         let row = View::row()
@@ -346,47 +348,11 @@ impl Shell {
     /// then test-read; callers append their own navigation buttons.
     fn protocol_actions(&self) -> Vec<(&'static str, u32, Role)> {
         let mut items = Vec::new();
-        if self.method == "ai" || self.protocol.trim().is_empty() {
+        if self.method == "ai" || self.draft.json.trim().is_empty() {
             items.push(("提示词", ID_PROMPT, Role::Subtle));
         }
         items.push(("试读", ID_TEST, Role::Primary));
         items
-    }
-
-    pub(super) fn connect_active(&self) -> bool {
-        self.session.page() == "connect" && self.dialog.is_none()
-    }
-
-    pub(super) fn connect_owns_pointer(&self, x: f32, y: f32) -> bool {
-        self.connect_active()
-            && Rect::new(
-                RAIL_W + 16.0,
-                HEADER,
-                (self.last_rect.w - RAIL_W - 32.0).max(240.0),
-                (self.last_rect.h - HEADER - 12.0).max(80.0),
-            )
-            .contains(x, y)
-    }
-
-    /// Dispatch one round of Ui messages into existing Shell actions.
-    pub(super) fn apply_connect_messages(&mut self) {
-        for event in self.connect_ui.take_events() {
-            match event.message {
-                UiMessage::Activate(id) => self.activate(id),
-                UiMessage::Text(id, value) => self.connect_text_changed(id, value),
-            }
-        }
-    }
-
-    fn connect_text_changed(&mut self, id: u32, value: String) {
-        match id {
-            ID_NAME => {
-                self.name = value;
-                self.name_auto = false;
-            }
-            ID_PROTOCOL => self.protocol = value,
-            _ => {}
-        }
     }
 }
 
@@ -394,7 +360,7 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::config::ConfigStore;
-    use ningora::ui::{AccessibilityRole, TextMeasure, TextRequest, Ui};
+    use ningora::ui::{AccessibilityRole, Size2, TextMeasure, TextRequest, Ui};
 
     struct TestMeter;
 
@@ -428,6 +394,199 @@ mod tests {
     }
 
     #[test]
+    fn dragging_on_both_pages_saves_silently_and_keeps_the_draft() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (dir, mut shell) = test_shell()?;
+        let store = ConfigStore::new(dir.path().to_owned());
+        let devices = json!([
+            {"key":"a","uid":1,"name":"A","request":{"extra":42}},
+            {"key":"b","uid":2,"name":"B","enabled":false},
+            {"key":"c","uid":3,"name":"C","low_percent":35}
+        ]);
+        store.update([("devices".into(), devices), ("notify_devices".into(), json!({"a":false}))])?;
+        let original = store.load_strict()?;
+        shell.show_page("devices");
+        shell.sync_state(true);
+        let viewport = Size2::new(640.0, 500.0);
+        let origin = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+        let view = shell.devices_view(origin);
+        shell.page_ui_mut().prepare_scrolled(&view, viewport, &TestMeter);
+        assert_eq!(
+            shell
+                .page_ui()
+                .accessibility()
+                .iter()
+                .filter(|n| n.role == AccessibilityRole::Button)
+                .count(),
+            3
+        );
+        let a = shell.page_ui().accessibility_node("device-a").ok_or("missing A")?.bounds;
+        let c = shell.page_ui().accessibility_node("device-c").ok_or("missing C")?.bounds;
+        assert!(c.y > a.bottom());
+        for cancel in [true, false] {
+            shell.pointer_down(a.x + 140.0, a.y + 100.0);
+            shell.pointer_move(c.x + 140.0, c.y + 100.0);
+            assert!(shell.page_ui().wants_frames());
+            assert_eq!(store.load_strict()?, original);
+            if cancel {
+                shell.key(0x1B, false);
+            }
+            shell.pointer_up(c.x + 140.0, c.y + 100.0);
+            assert_eq!(shell.session.page(), "devices");
+            if cancel {
+                assert_eq!(store.load_strict()?, original);
+            }
+        }
+        assert!(shell.toast.is_empty());
+        assert_eq!(shell.state.cards[2].device.key, "a");
+        let mut restarted = Shell::new(Session::open("connect", Some("c".into()), store.clone()));
+        restarted.draft.name = "unsaved".into();
+        let draft = restarted.draft.clone();
+        let view = restarted.connect_view(origin);
+        let ui = restarted.page_ui_mut();
+        ui.prepare_scrolled(&view, viewport, &TestMeter);
+        let names: Vec<_> = ui
+            .accessibility()
+            .iter()
+            .filter_map(|node| node.name.strip_prefix("选择设备："))
+            .collect();
+        assert_eq!(names, ["B", "C", "A"]);
+        let from = ui.accessibility_node("device-choice-a").ok_or("missing A")?.bounds;
+        let to = ui.accessibility_node("device-choice-b").ok_or("missing B")?.bounds;
+        restarted.pointer_down(from.right() - 18.0, from.center().1);
+        restarted.pointer_move(to.center().0, to.center().1);
+        assert!(restarted.page_ui().wants_frames());
+        assert_ne!(store.load_strict()?, original);
+        restarted.pointer_up(to.center().0, to.center().1);
+        assert_eq!(restarted.state.cards[0].device.key, "a");
+        assert_eq!(restarted.session.focus(), Some("c"));
+        assert_eq!(restarted.draft, draft);
+        assert!(restarted.toast.is_empty());
+        assert_eq!(store.load_strict()?, original);
+        restarted.apply_message(UiMessage::SelectDevice("b".into()));
+        assert_eq!(restarted.session.focus(), Some("b"));
+        assert_eq!(restarted.draft.name, "B");
+        Ok(())
+    }
+
+    #[test]
+    fn reading_refresh_preserves_notification_edits_and_device_threshold() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let (dir, mut shell) = test_shell()?;
+        shell.session.set_focus(Some("mouse".to_owned()));
+        let store = ConfigStore::new(dir.path().to_owned());
+        store.update([
+            ("low_percent".into(), json!(20)),
+            ("notify_devices".into(), json!({"mouse":false})),
+            ("devices".into(), json!([{"key":"mouse","uid":1,"name":"Mouse","low_percent":37}])),
+        ])?;
+        shell.sync_state(true);
+        assert!(!shell.draft.notify);
+        assert_eq!(shell.draft.low_percent, 37);
+        shell.activate(ID_FORM_NOTIFY);
+        shell.draft.json = "edited".to_owned();
+        crate::snapshot::publish(
+            dir.path(),
+            &crate::snapshot::Snapshot { sequence: 1, published_ms: 1000, readings: Vec::new() },
+        )?;
+        assert!(shell.sync_state(false));
+        let draft = shell.draft.clone();
+        assert!(draft.notify);
+        assert_eq!(draft.json, "edited");
+        assert_eq!(draft.low_percent, 37);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_and_changed_drafts_cannot_trigger_an_unrelated_save() -> std::io::Result<()> {
+        let (_dir, mut shell) = test_shell()?;
+        shell.call(Command::CheckUpdate);
+        shell.activate(ID_SAVE);
+        assert!(shell.save_draft.is_none());
+        assert!(shell.session.busy());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shell.poll_job() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(shell.dialog.is_none());
+        shell.activate(ID_SAVE);
+        assert!(!shell.session.busy() && shell.save_draft.is_none());
+        shell.finish_save_test(false);
+        assert!(shell.dialog.is_none());
+        shell.save_draft = Some(shell.draft.clone());
+        shell.draft.name = "Changed".to_owned();
+        shell.finish_save_test(true);
+        assert!(shell.save_draft.is_none() && shell.toast.contains("重新保存"));
+        shell.save_draft = Some(shell.draft.clone());
+        shell.finish_save_test(false);
+        assert!(matches!(shell.dialog, Some(DialogKind::SaveUnread)));
+        shell.activate(ID_SAVE_RETRY);
+        assert!(shell.dialog.is_none() && !shell.session.busy() && shell.save_draft.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_staged_package_is_discarded_before_replacement() -> std::io::Result<()> {
+        let (dir, mut shell) = test_shell()?;
+        let file = dir.path().join("test-update.exe");
+        for bytes in [b"bad".as_slice(), b"truncated".as_slice()] {
+            std::fs::write(&file, bytes)?;
+            shell.replace_executable(&file.to_string_lossy(), &[0; 32], 3);
+            assert!(!file.exists());
+            assert!(shell.toast.contains("校验失败"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offscreen_device_can_be_revealed_after_scale_and_modal_changes() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (dir, mut shell) = test_shell()?;
+        let profiles: Vec<_> = (0..32)
+            .map(|index| json!({"key":format!("demo-{index}"), "name":format!("Device {index}")}))
+            .collect();
+        ConfigStore::new(dir.path().to_owned()).update([("devices".into(), json!(profiles))])?;
+        shell.sync_state(true);
+        let viewport = Size2::new(900.0, 520.0);
+        for dpi in [96, 120, 144, 192].into_iter().cycle().take(100) {
+            shell.set_dpi(dpi);
+            let content = shell.content_rect();
+            shell.pointer = (content.x + 10.0, content.y + 10.0);
+            let offset = shell.page_ui().scroll_offset();
+            shell.open_dialog(DialogKind::SaveUnread);
+            shell.wheel(120);
+            assert_eq!(shell.page_ui().scroll_offset(), offset);
+            assert!(shell.dialog_key(0x1B, false));
+            assert!(shell.dialog.is_none() && shell.dialog_focus.is_none());
+            let view = shell.connect_view(Rect::new(0.0, 0.0, 900.0, 520.0));
+            let ui = shell.page_ui_mut();
+            ui.wheel(120, 10_000.0);
+            ui.prepare_scrolled(&view, viewport, &TestMeter);
+            let last = ui.accessibility_node("device-choice-demo-31").ok_or("missing last device")?;
+            assert!(!last.visible);
+            assert!(ui.accessibility_action(last.id.raw(), ningora::ui::AccessibilityAction::Focus));
+            ui.prepare_scrolled(&view, viewport, &TestMeter);
+            assert!(ui
+                .accessibility_node("device-choice-demo-31")
+                .is_some_and(|node| node.visible));
+            let bottom = ui.scroll_offset();
+            for _ in 0..8 {
+                shell.wheel(120);
+            }
+            let offset = shell.page_ui().scroll_offset();
+            assert!(offset < bottom);
+            shell.show_page("devices");
+            assert_eq!(shell.page_ui().scroll_offset(), 0.0);
+            shell.show_page("connect");
+            assert_eq!(shell.page_ui().scroll_offset(), offset);
+            for _ in 0..8 {
+                shell.wheel(-120);
+            }
+            assert_eq!(shell.page_ui().scroll_offset(), bottom);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn candidate_and_card_actions_do_not_overlap_wizard_commands() -> std::io::Result<()> {
         let (_directory, mut shell) = test_shell()?;
         for index in 0..24 {
@@ -437,9 +596,9 @@ mod tests {
             shell.activate(id);
             assert_eq!(shell.pick, index as usize);
         }
-        assert!(shell.job.is_none() && matches!(shell.pending, Pending::None));
+        assert!(!shell.session.busy() && matches!(shell.pending, Pending::None));
         shell.show_page("devices");
-        assert!(shell.page_owns(ID_CARD + 10 * 10));
+        assert!(!shell.page_owns(1100), "obsolete numeric card actions must be rejected");
         for id in [ID_THEME, ID_INTERVAL, ID_METHOD_AI, ID_ICON, ID_CANDIDATE, ID_SAVE_FORCE] {
             assert!(!shell.page_owns(id));
         }
@@ -486,21 +645,21 @@ mod tests {
         assert!(ui.accessibility_node("name-input").is_some_and(|node| {
             node.role == AccessibilityRole::TextInput
                 && node.name == "设备名称"
-                && node.value.as_deref() == Some(shell.name.as_str())
+                && node.value.as_deref() == Some(shell.draft.name.as_str())
         }));
         assert!(ui.accessibility_node("protocol-input").is_some_and(|node| {
             node.role == AccessibilityRole::TextArea
                 && node.name == "协议内容"
-                && node.value.as_deref() == Some(shell.protocol.as_str())
+                && node.value.as_deref() == Some(shell.draft.json.as_str())
         }));
         assert!(ui.accessibility_node("form-enabled").is_some_and(|node| {
-            node.role == AccessibilityRole::Switch && node.name == "启用设备" && node.checked == Some(shell.enabled)
+            node.role == AccessibilityRole::Switch && node.name == "启用设备" && node.checked == Some(shell.draft.enabled)
         }));
         assert!(ui.accessibility_node("form-tray").is_some_and(|node| {
-            node.role == AccessibilityRole::Switch && node.name == "显示在托盘" && node.checked == Some(shell.tray)
+            node.role == AccessibilityRole::Switch && node.name == "显示在托盘" && node.checked == Some(shell.draft.show_in_tray)
         }));
         assert!(ui.accessibility_node("form-notify").is_some_and(|node| {
-            node.role == AccessibilityRole::Switch && node.name == "低电量通知" && node.checked == Some(shell.notify_form)
+            node.role == AccessibilityRole::Switch && node.name == "低电量通知" && node.checked == Some(shell.draft.notify)
         }));
         let icons: Vec<_> = ui
             .accessibility()

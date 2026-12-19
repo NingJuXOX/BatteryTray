@@ -15,7 +15,7 @@ use crate::platform::hid::WindowsHidBackend;
 use crate::platform::sync::{NamedMutex, TRAY_MUTEX_NAME};
 use crate::platform::system::{self, AutostartState};
 use crate::policy::FailurePolicy;
-use crate::profiles::{custom_profile, enabled_profiles, load_profiles, tray_profiles, DeviceProfile, MAX_PROFILES};
+use crate::profiles::{custom_profile, enabled_profiles, tray_profiles, DeviceProfile, MAX_PROFILES};
 use crate::protocol::{Reading, ReadingStatus};
 use crate::refresh::{compose_tooltip, low_battery_action, LowBattery};
 use crate::snapshot;
@@ -30,6 +30,22 @@ use std::sync::{Arc, Mutex};
 
 /// Key of the placeholder icon shown while the device list is empty.
 const EMPTY_SLOT_KEY: &str = "__no_devices__";
+const TRAY_WINDOW: &str = "BatteryTray · 托盘主窗口";
+const WM_DEVICE_ORDER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x52;
+
+/// Wake the tray after the atomic save. The configuration timer remains a fallback.
+#[cfg(not(test))]
+pub(crate) fn notify_order_changed() {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+    let title: Vec<_> = TRAY_WINDOW.encode_utf16().chain([0]).collect();
+    // SAFETY: the title is NUL-terminated and the posted message contains no pointers.
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+            let _posted = PostMessageW(hwnd, WM_DEVICE_ORDER, None, None);
+        }
+    }
+}
 
 /// How many consecutive enumerations a receiver may be missing before its
 /// tray icon is removed. `WM_DEVICECHANGE` fires for unrelated hardware, and a
@@ -53,6 +69,16 @@ fn desired_slots(visible: Vec<DeviceProfile>) -> Vec<DeviceProfile> {
     }
 }
 
+/// Preserve presence and notification state when only the display order changes.
+fn order_visible(visible: &mut [DeviceProfile], profiles: &[DeviceProfile]) -> bool {
+    let rank = |p: &DeviceProfile| profiles.iter().position(|item| item.key == p.key).unwrap_or(usize::MAX);
+    if visible.is_sorted_by_key(rank) {
+        return false;
+    }
+    visible.sort_by_key(rank);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +94,17 @@ mod tests {
         let slots = desired_slots(real);
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].key, "my_mouse");
+    }
+
+    #[test]
+    fn reordering_keeps_only_existing_visible_devices() {
+        let mut profiles = crate::profiles::sample_profiles();
+        let mut visible = profiles.clone();
+        profiles.reverse();
+        profiles.insert(1, custom_profile("absent", "Absent", 3));
+        assert!(order_visible(&mut visible, &profiles));
+        assert_eq!(visible, [profiles[0].clone(), profiles[2].clone()]);
+        assert!(!order_visible(&mut visible, &profiles));
     }
 
     fn interface(path: &str) -> HidInterface {
@@ -184,7 +221,7 @@ mod tests {
 /// `absent_rounds` counts how many enumerations in a row missed each device, so
 /// a single blip does not make the icon flicker.
 pub(crate) fn keep_present_receivers(
-    visible: Vec<DeviceProfile>,
+    mut visible: Vec<DeviceProfile>,
     interfaces: &[HidInterface],
     absent_rounds: &mut HashMap<String, u8>,
 ) -> Vec<DeviceProfile> {
@@ -192,24 +229,20 @@ pub(crate) fn keep_present_receivers(
         absent_rounds.clear();
         return visible;
     }
-    let configured = visible.iter().map(|profile| profile.key.clone()).collect::<Vec<_>>();
-    let mut kept = Vec::with_capacity(visible.len());
-    for profile in visible {
-        if crate::battery::has_matching_interface(&profile, interfaces) {
+    absent_rounds.retain(|key, _| visible.iter().any(|p| &p.key == key));
+    visible.retain(|profile| {
+        if crate::battery::has_matching_interface(profile, interfaces) {
             absent_rounds.remove(&profile.key);
-            kept.push(profile);
-            continue;
+            return true;
         }
-        let rounds = absent_rounds.entry(profile.key.clone()).or_insert(0);
+        let rounds = absent_rounds.entry(profile.key.clone()).or_default();
         *rounds = rounds.saturating_add(1);
-        if *rounds < ABSENT_ROUNDS_BEFORE_HIDE {
-            kept.push(profile);
-        } else if *rounds == ABSENT_ROUNDS_BEFORE_HIDE {
+        if *rounds == ABSENT_ROUNDS_BEFORE_HIDE {
             crate::diag!("设备 {} 缺席 {} 轮，移出托盘", profile.key, *rounds);
         }
-    }
-    absent_rounds.retain(|key, _| configured.iter().any(|item| item == key));
-    kept
+        *rounds < ABSENT_ROUNDS_BEFORE_HIDE
+    });
+    visible
 }
 
 /// Consumes a pending disconnect key, returning whether it was recorded.
@@ -251,11 +284,11 @@ pub fn run() -> Result<()> {
     }
     let queue = Arc::new(Mutex::new(VecDeque::new()));
     let busy = Arc::new(AtomicBool::new(false));
-    let interfaces = Arc::new(Mutex::new(Vec::new()));
+    let interfaces = Arc::new(Mutex::new(Arc::<[HidInterface]>::default()));
     let dirty = Arc::new(AtomicBool::new(true));
     let mut root = nwg::Window::default();
     nwg::Window::builder()
-        .title("电量托盘")
+        .title(TRAY_WINDOW)
         .size((1, 1))
         .position((-32000, -32000))
         .flags(nwg::WindowFlags::POPUP)
@@ -319,7 +352,6 @@ pub fn run() -> Result<()> {
         absent_rounds: HashMap::new(),
         episodes: crate::refresh::PresenceEpisodes::default(),
         hide_queue: Vec::new(),
-        notifications: Vec::new(),
         pending_disconnects: Vec::new(),
         pending_connects: Vec::new(),
         notify_enabled: true,
@@ -330,7 +362,6 @@ pub fn run() -> Result<()> {
         enabled_cache: Vec::new(),
         menu_state: None,
         exit_requested: false,
-        worker_count: 0,
         sequence: 0,
         last_request: None,
         weak: Weak::new(),
@@ -362,6 +393,12 @@ pub fn run() -> Result<()> {
                 return None;
             };
             match msg {
+                WM_DEVICE_ORDER => {
+                    crate::config::forget_config(&state.store.path());
+                    let config = state.store.snapshot();
+                    state.sync_order(config.profiles());
+                    Some(0)
+                }
                 0x0219 if matches!(wparam as u32, 0x0007 | 0x8000 | 0x8004) => {
                     state.policy.reset();
                     state.interfaces_dirty.store(true, Ordering::Release);
@@ -419,10 +456,10 @@ struct TraySlot {
     intervals: Vec<(u32, nwg::MenuItem)>,
     exit: nwg::MenuItem,
     _separators: Vec<nwg::MenuSeparator>,
-    assigned_key: Option<String>,
     profile: Option<DeviceProfile>,
     shown: bool,
-    last_visual: Option<(Option<u8>, bool, String, String, bool)>,
+    // assign_slots invalidates this whenever the profile (including icon paths) changes.
+    last_visual: Option<(Option<u8>, bool, bool, u32)>,
     last_tip: Option<String>,
 }
 
@@ -522,7 +559,6 @@ impl TraySlot {
             intervals,
             exit,
             _separators: vec![separator1, separator2],
-            assigned_key: None,
             profile: None,
             shown: false,
             last_visual: None,
@@ -530,12 +566,15 @@ impl TraySlot {
         })
     }
 
+    fn key(&self) -> Option<&str> {
+        self.profile.as_ref().map(|profile| profile.key.as_str())
+    }
+
     fn hide(&mut self) {
         if self.shown {
             self.tray.set_visibility(false);
             self.shown = false;
         }
-        self.assigned_key = None;
         self.profile = None;
         self.last_visual = None;
         self.last_tip = None;
@@ -567,15 +606,13 @@ struct TrayState {
     autostart: AutostartState,
     queue: Arc<Mutex<VecDeque<WorkerResult>>>,
     busy: Arc<AtomicBool>,
-    interfaces: Arc<Mutex<Vec<HidInterface>>>,
+    interfaces: Arc<Mutex<Arc<[HidInterface]>>>,
     interfaces_dirty: Arc<AtomicBool>,
     absent_rounds: HashMap<String, u8>,
     episodes: crate::refresh::PresenceEpisodes,
     /// Slots waiting to hide after a disconnect balloon: index plus the
     /// number of syncs left before the icon delete may tear the balloon down.
     hide_queue: Vec<(usize, u8)>,
-    /// Recorded disconnect notices, for tests and diagnostics.
-    notifications: Vec<(String, String)>,
     /// Keys whose episode bookkeeping reported a disconnect since the last
     /// sync; the removal loop consumes them to tell a real unplug from a
     /// config-driven hide.
@@ -593,7 +630,6 @@ struct TrayState {
     /// 上一次写进菜单的（开机自启, 刷新间隔）。勾选状态没变就不必再逐项调用。
     menu_state: Option<(AutostartState, u32)>,
     exit_requested: bool,
-    worker_count: usize,
     sequence: u64,
     last_request: Option<u128>,
     weak: Weak<RefCell<TrayState>>,
@@ -601,12 +637,7 @@ struct TrayState {
 
 impl TrayState {
     fn load_interval(&self) -> u32 {
-        self.store
-            .load()
-            .get("interval")
-            .and_then(|value| value.as_u64())
-            .map(|value| value.clamp(30, 1800) as u32)
-            .unwrap_or(60)
+        crate::config::clamp_interval(self.store.snapshot().values.get("interval"))
     }
 
     fn apply_interval(&self) {
@@ -710,20 +741,12 @@ impl TrayState {
         } else if self.busy.load(Ordering::Acquire) {
             return;
         }
-        let profiles = enabled_profiles(&load_profiles(&self.store));
-        let keys = profiles.iter().map(|profile| profile.key.clone()).collect::<Vec<_>>();
-        if keys.is_empty() {
+        let wanted = enabled_profiles(self.store.snapshot().profiles());
+        if wanted.is_empty() {
             self.refresh_all_visuals();
             return;
         }
-        // Keep the configuration snapshot used to choose the devices and reuse
-        // it inside the worker instead of reading the file again per refresh.
-        let wanted = profiles
-            .into_iter()
-            .filter(|profile| keys.iter().any(|key| key == &profile.key))
-            .collect::<Vec<_>>();
         self.busy.store(true, Ordering::Release);
-        self.worker_count = self.worker_count.wrapping_add(1);
         let queue = Arc::clone(&self.queue);
         let busy = Arc::clone(&self.busy);
         let interfaces = Arc::clone(&self.interfaces);
@@ -732,23 +755,24 @@ impl TrayState {
         let sender = self.notice.sender();
         let store = self.store.clone();
         let started = crate::platform::gui::task::spawn(busy, sender, move || {
-            let snapshot =
-                if dirty.swap(false, Ordering::AcqRel) || interfaces.lock().map(|items| items.is_empty()).unwrap_or(true) {
-                    match crate::platform::hid::enumerate_hid() {
-                        Ok(found) => {
-                            if let Ok(mut cache) = interfaces.lock() {
-                                *cache = found.clone();
-                            }
-                            Some(found)
+            let cached = interfaces.lock().ok().map(|items| Arc::clone(&items));
+            let snapshot = if dirty.swap(false, Ordering::AcqRel) || cached.as_ref().is_none_or(|items| items.is_empty()) {
+                match crate::platform::hid::enumerate_hid() {
+                    Ok(found) => {
+                        let found: Arc<[HidInterface]> = found.into();
+                        if let Ok(mut cache) = interfaces.lock() {
+                            *cache = Arc::clone(&found);
                         }
-                        Err(error) => {
-                            crate::diag_err!("HID 枚举失败：{error}");
-                            None
-                        }
+                        Some(found)
                     }
-                } else {
-                    interfaces.lock().ok().map(|items| items.clone())
-                };
+                    Err(error) => {
+                        crate::diag_err!("HID 枚举失败：{error}");
+                        None
+                    }
+                }
+            } else {
+                cached
+            };
             let mut reader = BatteryReader::with_cache(WindowsHidBackend::new(), store, reading_cache);
             let readings = match &snapshot {
                 Some(found) => reader.read_profiles_with_interfaces(&wanted, found),
@@ -827,8 +851,8 @@ impl TrayState {
     /// The list follows configuration order and always has one entry per
     /// enabled device, so a subscriber never has to guess which cards to show.
     fn publish_snapshot(&mut self) {
-        let profiles = self.enabled_cache.clone();
-        let readings = profiles
+        let readings = self
+            .enabled_cache
             .iter()
             .map(|profile| {
                 self.readings
@@ -845,8 +869,26 @@ impl TrayState {
         }
     }
 
+    /// An order change must not advance receiver misses, expire a disconnect
+    /// balloon or start a manual read. Reuse the current visible subset.
+    fn sync_order(&mut self, profiles: &[DeviceProfile]) {
+        if self
+            .enabled_cache
+            .iter()
+            .eq(profiles.iter().filter(|profile| profile.enabled))
+        {
+            return;
+        }
+        self.enabled_cache = enabled_profiles(profiles);
+        if order_visible(&mut self.config_signature, profiles) {
+            self.assign_slots(self.config_signature.clone());
+            self.refresh_all_visuals();
+        }
+    }
+
     fn sync_configuration(&mut self) -> bool {
-        let config = self.store.load();
+        let snapshot = self.store.snapshot();
+        let config = &snapshot.values;
         self.notify_enabled = config.get("notify").and_then(|value| value.as_bool()).unwrap_or(true);
         self.notify_devices = config
             .get("notify_devices")
@@ -873,10 +915,19 @@ impl TrayState {
                 }
             }
         }
-        let profiles = load_profiles(&self.store);
-        self.enabled_cache = enabled_profiles(&profiles);
-        let visible = tray_profiles(&profiles);
-        let (mut visible, dropped) = self.visible_with_receivers(visible);
+        let profiles = snapshot.profiles();
+        self.sync_order(profiles);
+        let interfaces = self.interfaces.lock().map(|items| Arc::clone(&items)).unwrap_or_default();
+        let mut visible = keep_present_receivers(tray_profiles(profiles), &interfaces, &mut self.absent_rounds);
+        let dropped = profiles
+            .iter()
+            .filter(|p| {
+                self.absent_rounds
+                    .get(&p.key)
+                    .is_some_and(|&n| n >= ABSENT_ROUNDS_BEFORE_HIDE)
+            })
+            .map(|p| p.key.clone())
+            .collect::<Vec<_>>();
         // A receiver miss that drops the icon also ends the episode, so the
         // removal loop below can raise the disconnect notice for it.
         if !dropped.is_empty() {
@@ -888,70 +939,48 @@ impl TrayState {
         }
         // The icon episode starts only once a device has yielded a readable
         // battery level; enumeration failure leaves everything untouched.
-        if !self.interfaces.lock().map(|items| items.is_empty()).unwrap_or(true) {
+        if !interfaces.is_empty() {
             visible.retain(|profile| self.episodes.connected.contains(&profile.key));
         }
         // Comparing the structures avoids serializing every profile just to
         // detect a change on the 3-second configuration timer.
         let changed = visible != self.config_signature;
-        self.config_signature.clone_from(&visible);
         if changed {
+            self.config_signature.clone_from(&visible);
             // New, removed or renamed devices must reach an open panel even
             // when no HID refresh is due.
             self.publish_snapshot();
         }
         // With zero devices we still need one icon: otherwise there is no tray
         // menu to open the panel and add the first device.
-        let empty = visible.is_empty();
-        let mut desired = desired_slots(visible);
-        if !empty {
-            // Release the placeholder slot so a real device can reuse it.
-            for slot in &mut self.slots {
-                if slot.assigned_key.as_deref() == Some(EMPTY_SLOT_KEY) {
-                    slot.hide();
-                }
-            }
-        }
-        if !self.ensure_capacity(desired.len()) {
-            return changed;
-        }
+        let desired = desired_slots(visible);
+        // A quick reconnect can reclaim its icon before the balloon expires.
+        self.hide_queue
+            .retain(|&(index, _)| !desired.iter().any(|p| self.slots[index].key() == Some(&p.key)));
         let removals: Vec<(usize, String)> = self
             .slots
             .iter()
             .enumerate()
             .filter_map(|(index, slot)| {
-                let key = slot.assigned_key.as_ref()?;
-                if desired.iter().any(|profile| &profile.key == key) {
-                    None
-                } else {
-                    Some((index, key.clone()))
-                }
+                let key = slot.key()?;
+                (!self.hide_queue.iter().any(|&(pending, _)| pending == index)
+                    && !desired.iter().any(|profile| profile.key == key))
+                .then(|| (index, key.to_owned()))
             })
             .collect();
-        let removed_keys: Vec<String> = removals.iter().map(|(_, key)| key.clone()).collect();
-        for (index, key) in removals {
-            self.notify_slot_removal(index, &key);
-        }
-        self.pending_disconnects.retain(|key| removed_keys.contains(key));
-        for profile in desired.drain(..) {
-            let index = self
-                .slots
-                .iter()
-                .position(|slot| slot.assigned_key.as_deref() == Some(profile.key.as_str()))
-                .or_else(|| self.slots.iter().position(|slot| slot.assigned_key.is_none()));
-            let Some(index) = index else { break };
-            let slot = &mut self.slots[index];
-            let needs_icon = slot.last_visual.is_none() || slot.profile.as_ref() != Some(&profile);
-            slot.assigned_key = Some(profile.key.clone());
-            slot.profile = Some(profile);
-            if needs_icon {
-                slot.last_visual = None;
-            }
-            if !slot.shown {
-                slot.tray.set_visibility(true);
-                slot.shown = true;
+        for (index, key) in &removals {
+            if key == EMPTY_SLOT_KEY {
+                self.slots[*index].hide();
+            } else {
+                self.notify_slot_removal(*index, key);
             }
         }
+        self.pending_disconnects
+            .retain(|key| removals.iter().any(|(_, removed)| removed == key));
+        if !self.ensure_capacity(desired.len() + self.hide_queue.len()) {
+            return changed;
+        }
+        self.assign_slots(desired);
         if changed {
             // Registry and COM reads are only needed when the configuration
             // changed; the menu state is reused otherwise.
@@ -973,20 +1002,30 @@ impl TrayState {
         changed
     }
 
-    /// Keeps only the devices whose hardware is still plugged in.
-    ///
-    /// A 2.4G receiver is a separate USB device, so `enumerate_hid` stops
-    /// listing it once it is unplugged and the profile matches nothing any
-    /// more; its tray icon would then only ever show "--". An empty interface
-    /// list is left alone: that means enumeration failed, not that every
-    /// receiver was removed.
-    fn visible_with_receivers(&mut self, visible: Vec<DeviceProfile>) -> (Vec<DeviceProfile>, Vec<String>) {
-        let interfaces = self.interfaces.lock().map(|items| items.clone()).unwrap_or_default();
-        let before: Vec<String> = visible.iter().map(|item| item.key.clone()).collect();
-        let kept = keep_present_receivers(visible, &interfaces, &mut self.absent_rounds);
-        let kept_keys: Vec<String> = kept.iter().map(|item| item.key.clone()).collect();
-        let dropped = before.into_iter().filter(|key| !kept_keys.contains(key)).collect();
-        (kept, dropped)
+    fn assign_slots(&mut self, desired: Vec<DeviceProfile>) {
+        // Keep surviving icons (including a disconnect balloon's host) in
+        // place. Only fill a vacant slot when another icon is actually needed.
+        let shown = self.slots.iter().filter(|slot| slot.shown).count();
+        let mut add = (desired.len() + self.hide_queue.len()).saturating_sub(shown);
+        let mut desired = desired.into_iter();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if self.hide_queue.iter().any(|&(pending, _)| pending == index) {
+                continue;
+            }
+            if !slot.shown && add == 0 {
+                continue;
+            }
+            let Some(profile) = desired.next() else { break };
+            if slot.profile.as_ref() != Some(&profile) {
+                slot.last_visual = None;
+                slot.profile = Some(profile);
+            }
+            if !slot.shown {
+                add -= 1;
+                slot.tray.set_visibility(true);
+                slot.shown = true;
+            }
+        }
     }
 
     /// Creates tray slots for the configured devices on demand.
@@ -1013,6 +1052,7 @@ impl TrayState {
             });
             self.handlers.push(handler);
             self.slots.push(slot);
+            self.menu_state = None;
         }
         true
     }
@@ -1024,7 +1064,8 @@ impl TrayState {
         if !self.notify_enabled {
             return;
         }
-        let profiles = crate::profiles::load_profiles(&self.store);
+        let snapshot = self.store.snapshot();
+        let profiles = snapshot.profiles();
         for reading in readings {
             if reading.key.is_empty() || reading.key == EMPTY_SLOT_KEY {
                 continue;
@@ -1097,7 +1138,6 @@ impl TrayState {
             };
             let percent = reading.percent.unwrap_or(0);
             let message = format!("{name} 已接入，电量 {percent}%");
-            self.notifications.push(("设备接入".to_owned(), message.clone()));
             self.show_slot_message(&key, &message, "设备接入", nwg::TrayNotificationFlags::INFO_ICON);
         }
     }
@@ -1133,7 +1173,6 @@ impl TrayState {
             })
             .unwrap_or_else(|| "设备".to_owned());
         let message = format!("{name} 已断开");
-        self.notifications.push(("设备断开".to_owned(), message.clone()));
         let shown = self.slots.iter().map(|slot| slot.shown).collect::<Vec<_>>();
         let (target, defer) = notice_plan(index, &shown);
         crate::diag!("断开通知已弹：{key} target={target} defer={defer}");
@@ -1153,7 +1192,7 @@ impl TrayState {
         let slot = self
             .slots
             .iter()
-            .find(|slot| slot.shown && slot.assigned_key.as_deref() == Some(key))
+            .find(|slot| slot.shown && slot.key() == Some(key))
             .or_else(|| self.slots.iter().find(|slot| slot.shown));
         let Some(slot) = slot else {
             return;
@@ -1168,7 +1207,7 @@ impl TrayState {
         let slot = self
             .slots
             .iter()
-            .find(|slot| slot.shown && slot.assigned_key.as_deref() == Some(reading.key.as_str()))
+            .find(|slot| slot.shown && slot.key() == Some(reading.key.as_str()))
             .or_else(|| self.slots.iter().find(|slot| slot.shown));
         let Some(slot) = slot else {
             return false;
@@ -1193,16 +1232,14 @@ impl TrayState {
         let light = taskbar_is_light();
         let icon_size = (32.0 * crate::platform::gui::ui_scale()).round() as u32;
         for slot in &mut self.slots {
-            let Some(profile) = slot.profile.clone() else {
-                continue;
-            };
-            let key = profile.key.clone();
-            let reading = self.readings.get(&key);
+            let Some(profile) = &slot.profile else { continue };
+            let key = &profile.key;
+            let reading = self.readings.get(key);
             let percent = reading.and_then(|item| item.percent);
             let charging = reading.is_some_and(|item| item.status == ReadingStatus::Charging);
-            let visual = (percent, charging, profile.icon.clone(), profile.icon_path.clone(), light);
-            if slot.last_visual.as_ref() != Some(&visual) {
-                if let Some(icon) = make_icon(&profile, percent, charging, light, icon_size) {
+            let visual = (percent, charging, light, icon_size);
+            if slot.last_visual != Some(visual) {
+                if let Some(icon) = make_icon(profile, percent, charging, light, icon_size) {
                     slot.tray.set_icon(&icon);
                     slot.icon = icon;
                     slot.last_visual = Some(visual);
@@ -1210,11 +1247,10 @@ impl TrayState {
             }
             let tip = if key == EMPTY_SLOT_KEY {
                 "电量托盘 · 尚未添加设备，右键打开面板点「新增」".to_owned()
+            } else if let Some(reading) = reading {
+                compose_tooltip(reading)
             } else {
-                let tooltip_reading = reading
-                    .cloned()
-                    .unwrap_or_else(|| Reading::new(&profile, None, ReadingStatus::Unknown, "等待首次读取"));
-                compose_tooltip(&tooltip_reading)
+                compose_tooltip(&Reading::new(profile, None, ReadingStatus::Unknown, "等待首次读取"))
             };
             // set_tip re-creates a shell tooltip every call; text usually does
             // not move, so compare first.

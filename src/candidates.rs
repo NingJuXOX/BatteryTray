@@ -151,7 +151,10 @@ impl DeviceCandidate {
 
 /// Enumerates every present HID device, grouped by physical device.
 pub fn candidates() -> Result<Vec<DeviceCandidate>> {
-    let interfaces = enumerate_hid()?;
+    Ok(group_interfaces(enumerate_hid()?))
+}
+
+fn group_interfaces(interfaces: Vec<HidInterface>) -> Vec<DeviceCandidate> {
     let mut grouped: Vec<DeviceCandidate> = Vec::new();
     for interface in interfaces {
         let id = group_key(&interface);
@@ -180,7 +183,7 @@ pub fn candidates() -> Result<Vec<DeviceCandidate>> {
             .then(left.pid.cmp(&right.pid))
             .then(left.id.cmp(&right.id))
     });
-    Ok(grouped)
+    grouped
 }
 
 /// Identity of a physical device.
@@ -237,12 +240,13 @@ mod tests {
             sample_interface(r"\\?\hid#vid_374a&pid_a322&mi_00#9&other&0&0000#{guid}", 0x374A, 0xA322, "Other Mouse", "", 0);
         assert_eq!(group_key(&mouse), group_key(&vendor));
         assert_ne!(group_key(&mouse), group_key(&other));
-        let grouped = group_for_test(vec![mouse, vendor, other]);
+        let grouped = group_interfaces(vec![vendor, mouse, other]);
         assert_eq!(grouped.len(), 2);
         let receiver = grouped.iter().find(|item| item.name == "VK M5");
         assert!(receiver.is_some(), "receiver row missing");
         if let Some(receiver) = receiver {
             assert_eq!(receiver.interfaces.len(), 2);
+            assert_eq!(receiver.interfaces[0].interface_number, 1);
             assert!(receiver.label(false).contains("2 个接口"));
         }
     }
@@ -269,27 +273,6 @@ mod tests {
             feature_len: 0,
             interface_number,
         }
-    }
-
-    fn group_for_test(interfaces: Vec<HidInterface>) -> Vec<DeviceCandidate> {
-        let mut grouped: Vec<DeviceCandidate> = Vec::new();
-        for interface in interfaces {
-            let id = group_key(&interface);
-            match grouped.iter_mut().find(|item| item.id == id) {
-                Some(item) => item.interfaces.push(interface),
-                None => grouped.push(DeviceCandidate {
-                    id,
-                    instance: instance_of(&interface.path),
-                    name: display_name(&interface),
-                    manufacturer: interface.manufacturer.clone(),
-                    serial: interface.serial.clone(),
-                    vid: interface.vendor_id,
-                    pid: interface.product_id,
-                    interfaces: vec![interface],
-                }),
-            }
-        }
-        grouped
     }
 
     #[test]

@@ -285,7 +285,7 @@ impl<B: HidBackend> BatteryReader<B> {
 
     /// Reads selected enabled devices and enumerates at most once.
     pub fn read_all(&mut self, keys: Option<&[String]>) -> Vec<Reading> {
-        let profiles = enabled_profiles(&crate::profiles::load_profiles(&self.config));
+        let profiles = enabled_profiles(self.config.snapshot().profiles());
         let wanted = select_profiles(profiles, keys);
         self.read_profiles(&wanted)
     }
@@ -388,21 +388,20 @@ impl<B: HidBackend> BatteryReader<B> {
 
     /// Reads selected devices using an existing interface snapshot.
     pub fn read_all_with_interfaces(&mut self, keys: Option<&[String]>, interfaces: &[HidInterface]) -> Vec<Reading> {
-        let wanted = select_profiles(enabled_profiles(&crate::profiles::load_profiles(&self.config)), keys);
+        let wanted = select_profiles(enabled_profiles(self.config.snapshot().profiles()), keys);
         self.read_profiles_with_interfaces(&wanted, interfaces)
     }
 
     /// Reads one configured device, including its disabled state.
     pub fn read_device(&mut self, key: &str) -> Option<Reading> {
-        let profile = crate::profiles::load_profiles(&self.config)
-            .into_iter()
-            .find(|item| item.key == key)?;
+        let snapshot = self.config.snapshot();
+        let profile = snapshot.profiles().iter().find(|item| item.key == key)?;
         if !profile.enabled {
-            return Some(Reading::new(&profile, None, ReadingStatus::Disabled, "该设备已关闭查询"));
+            return Some(Reading::new(profile, None, ReadingStatus::Disabled, "该设备已关闭查询"));
         }
         match self.backend.enumerate() {
-            Ok(interfaces) => Some(self.read_with_retry(&profile, &interfaces)),
-            Err(error) => Some(Reading::new(&profile, None, ReadingStatus::Error, format!("HID 接口枚举失败：{error}"))),
+            Ok(interfaces) => Some(self.read_with_retry(profile, &interfaces)),
+            Err(error) => Some(Reading::new(profile, None, ReadingStatus::Error, format!("HID 接口枚举失败：{error}"))),
         }
     }
 

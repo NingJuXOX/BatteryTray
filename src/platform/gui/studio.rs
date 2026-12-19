@@ -9,254 +9,414 @@ use crate::platform::hid::WindowsHidBackend;
 use crate::platform::sync::{NamedMutex, PANEL_MUTEX_NAME};
 use crate::platform::system::{self, AutostartState};
 use crate::profiles::{
-    custom_profile, load_profiles, make_ai_prompt_for, normalize_profile, protocol_document, save_profiles, validate_profile,
-    DeviceProfile, ICON_KINDS, MAX_PROFILES, SUPPORTED_PROTOCOLS,
+    custom_profile, load_profiles, make_ai_prompt_for, next_uid, normalize_profile, protocol_document, save_profiles, slug,
+    unique_key, validate_profile, DeviceProfile, ICON_KINDS, MAX_PROFILES, SUPPORTED_PROTOCOLS,
 };
 use crate::protocol::ReadingStatus;
 use crate::snapshot;
-use serde::Deserialize;
-use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod release;
 mod types;
-pub(crate) use types::{CandidateState, Command, DeviceDraft, DevicePatch, OpenTarget, PanelState, Receipt};
+use types::Card;
+pub(crate) use types::{CandidateState, Command, DeviceDraft, Effect, OpenTarget, Outcome, PanelState, UpdateInfo};
 
 const NAV_FILE: &str = "ui.nav";
+const AUTOSTART_TTL: Duration = Duration::from_secs(30);
 
-struct Jobs {
-    next: u64,
-    running: bool,
-    finished: HashMap<u64, Value>,
-}
-
-enum JobKind {
-    Catalog,
-    Candidates,
-    Scan {
-        vid: u16,
-        pid: u16,
-        mi: Option<i16>,
-        passive_ms: u32,
-    },
-    Test {
-        profile: Box<DeviceProfile>,
-    },
-    Update,
-    DownloadUpdate {
-        url: String,
-        tag: String,
-        digest: [u8; 32],
-        size: u64,
-    },
-}
-
-struct Host {
+pub(crate) struct Session {
     store: ConfigStore,
-    proof: Option<String>,
-    jobs: Arc<Mutex<Jobs>>,
+    worker: Option<Receiver<Outcome>>,
     seen_nav: u64,
     page: String,
     focus: Option<String>,
     hwnd: isize,
-    /// 开机自启的真实状态和读到它的时刻。COM 建 ShellLink、开注册表、
-    /// 读 .lnk 一次要几毫秒，而结果几乎不动；设置之后会显式清掉。
     autostart: Option<(AutostartState, Instant)>,
-    /// Bumped by every mutation that can change the reported state.
-    revision: u64,
-    /// Last payload handed to the window, plus the inputs it was built from.
-    state_cache: Option<StateCache>,
-}
-
-/// What `state_value` is allowed to reuse its previous answer for: the three
-/// files it reads and the mutation counter. Everything else it reports (page,
-/// focus, config values) follows from those.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct StateKey {
-    config: (u128, u64),
-    snapshot: (u128, u64),
-    revision: u64,
+    cache: Option<StateCache>,
 }
 
 struct StateCache {
-    key: StateKey,
-    value: Value,
+    config: (u128, u64),
+    snapshot: (u128, u64),
+    has_snapshot: bool,
+    panel: Rc<PanelState>,
 }
 
-#[derive(Deserialize)]
-struct Call {
-    op: String,
-    #[serde(flatten)]
-    args: Map<String, Value>,
-}
-
-/// Native studio session. The window calls `call`; it does not talk to WebView.
-pub(crate) struct Session {
-    host: Host,
+fn max_snapshot_age(interval: u32) -> Duration {
+    Duration::from_secs((u64::from(interval) * 3).max(90))
 }
 
 impl Session {
     pub(crate) fn open(page: &str, focus: Option<String>, store: ConfigStore) -> Self {
         Self {
-            host: Host {
-                store,
-                proof: None,
-                jobs: Arc::new(Mutex::new(Jobs { next: 1, running: false, finished: HashMap::new() })),
-                seen_nav: 0,
-                page: normalize_page(page).to_owned(),
-                focus,
-                hwnd: 0,
-                autostart: None,
-                revision: 0,
-                state_cache: None,
-            },
+            store,
+            worker: None,
+            seen_nav: 0,
+            page: normalize_page(page).to_owned(),
+            focus,
+            hwnd: 0,
+            autostart: None,
+            cache: None,
         }
-    }
-
-    /// Records that something the window is told about changed, so the next
-    /// `state` call rebuilds instead of replaying the cached payload.
-    fn touch(host: &mut Host) {
-        host.revision = host.revision.wrapping_add(1);
-        host.state_cache = None;
     }
 
     pub(crate) fn set_hwnd(&mut self, hwnd: isize) {
-        self.host.hwnd = hwnd;
+        self.hwnd = hwnd;
     }
 
-    /// Executes one typed window intention and returns a typed receipt.
-    pub(crate) fn execute(&mut self, command: Command) -> Receipt {
-        let (op, args) = command_parts(command);
-        let value = self.call_legacy(op, args);
-        Receipt::decode(value)
-    }
-
-    /// Polls the currently running typed background job.
-    pub(crate) fn poll(&mut self, id: u64) -> Receipt {
-        let value = self.call_legacy("job", one("job", json!(id)));
-        Receipt::decode(value)
-    }
-
-    fn call_legacy(&mut self, op: &'static str, args: Map<String, Value>) -> Value {
-        let value = dispatch(&mut self.host, Call { op: op.to_owned(), args });
-        if mutates_state(op) {
-            Self::touch(&mut self.host);
+    pub(crate) fn execute(&mut self, command: Command) -> Outcome {
+        let effect = match command {
+            Command::Refresh => {
+                snapshot::request(self.directory()).map_err(|error| format!("请求刷新失败：{error}"))?;
+                Effect::Notice("已请求托盘刷新。".into())
+            }
+            Command::SetInterval(seconds) => {
+                let seconds = u32::try_from(seconds).unwrap_or(u32::MAX);
+                if !(CONFIG_INTERVAL_MIN..=CONFIG_INTERVAL_MAX).contains(&seconds) {
+                    return Err(format!("间隔要在 {CONFIG_INTERVAL_MIN} 到 {CONFIG_INTERVAL_MAX} 秒之间。"));
+                }
+                let value = self.store.set_interval(seconds).map_err(save_error)?;
+                Effect::Changed(format!("间隔已改为 {value} 秒。"))
+            }
+            Command::SetLow(percent) => {
+                let value = self
+                    .store
+                    .set_low_percent(u8::try_from(percent.min(100)).unwrap_or(100))
+                    .map_err(save_error)?;
+                Effect::Changed(format!("全局低电量已改为 {value}%。"))
+            }
+            Command::SetAutostart(enabled) => {
+                let message = system::set_autostart(enabled).map_err(|error| format!("自启设置失败：{error}"))?;
+                self.autostart = None;
+                Effect::Changed(message)
+            }
+            Command::SetNotify(enabled) => {
+                self.store
+                    .update([("notify".to_owned(), Value::Bool(enabled))])
+                    .map_err(save_error)?;
+                Effect::Changed(if enabled { "通知已开启。" } else { "通知已关闭。" }.into())
+            }
+            Command::CheckUpdate => self.start(|| {
+                if cfg!(test) {
+                    Ok(Effect::Update(UpdateInfo { hint: "离线测试".into(), ..Default::default() }))
+                } else {
+                    release::update_result()
+                }
+            })?,
+            Command::DownloadUpdate { tag, asset } => {
+                if super::update::safe_version(&tag).is_none()
+                    || !super::update::trusted_download_url(&asset.url)
+                    || asset.size == 0
+                {
+                    return Err("下载地址无效。".into());
+                }
+                self.start(move || release::download_update_result(&tag, asset))?
+            }
+            Command::Candidates => self.start(list_candidates)?,
+            Command::Scan { vid, pid } => {
+                if vid == 0 {
+                    return Err("VID 要用 1..65535，十进制或 0x 开头。".into());
+                }
+                if pid == 0 {
+                    return Err("PID 要用 1..65535，十进制或 0x 开头。".into());
+                }
+                self.start(move || {
+                    let scan = crate::device_api::scan(vid, pid, None, 0);
+                    match scan.get("error").and_then(Value::as_str) {
+                        Some(error) => Err(error.to_owned()),
+                        None => Ok(Effect::None),
+                    }
+                })?
+            }
+            Command::Test(draft) => {
+                let profile = validated_profile(self.store.snapshot().profiles(), &draft)?;
+                self.start(move || run_test(profile))?
+            }
+            Command::Prompt(draft) => {
+                let profile = compose(self.store.snapshot().profiles(), &draft).unwrap_or_else(|_| {
+                    let name = draft.name.trim();
+                    custom_profile("new_device", if name.is_empty() { "新设备" } else { name }, 1)
+                });
+                Effect::Prompt(make_ai_prompt_for(&profile, draft.evidence.trim(), "", ""))
+            }
+            Command::Save(draft) => self.save_device(draft)?,
+            Command::MoveDevice { key, target } => {
+                crate::profiles::move_device(&self.store, &key, &target).map_err(save_error)?;
+                #[cfg(not(test))]
+                crate::platform::tray::notify_order_changed();
+                Effect::Reordered
+            }
+            Command::Delete(key) => {
+                let key = key.trim();
+                let mut profiles = load_profiles(&self.store);
+                if profiles.len() <= 1 {
+                    return Err("至少需要保留一台设备。".into());
+                }
+                let before = profiles.len();
+                profiles.retain(|item| item.key != key);
+                if before == profiles.len() {
+                    return Err("没有这台设备。".into());
+                }
+                save_profiles(&self.store, &profiles).map_err(|error| format!("删除失败：{error}"))?;
+                if self.focus() == Some(key) {
+                    self.focus = None;
+                }
+                Effect::Changed("已删除。".into())
+            }
+            Command::PickIcon { tray } => match pick_icon_path().map_err(|error| format!("无法选择图片：{error}"))? {
+                Some(path) if !path.is_empty() => Effect::Icon { tray, path },
+                _ => Effect::None,
+            },
+            Command::Open(target) => {
+                let url = match target {
+                    OpenTarget::Project => system::PROJECT_URL.to_owned(),
+                    OpenTarget::Log => self.directory().join(crate::log::LOG_FILE).display().to_string(),
+                    OpenTarget::Release => "https://github.com/NingJuXOX/BatteryTray/releases/latest".to_owned(),
+                };
+                system::open_url(&url).map_err(|error| format!("打开失败：{error}"))?;
+                Effect::None
+            }
+        };
+        if matches!(effect, Effect::Changed(_) | Effect::Saved | Effect::Reordered) {
+            self.cache = None;
         }
-        value
+        Ok(effect)
     }
 
-    pub(crate) fn state(&mut self) -> PanelState {
-        let value = state_value(&mut self.host);
-        serde_json::from_value(value).unwrap_or_else(|error| {
-            crate::diag_err!("界面状态格式不匹配：{error}");
-            PanelState::default()
-        })
+    fn save_device(&mut self, draft: DeviceDraft) -> Outcome {
+        let mut profiles = load_profiles(&self.store);
+        let profile = validated_profile(&profiles, &draft).inspect_err(|error| crate::diag_warn!("保存未落盘：{error}"))?;
+        let key = profile.key.clone();
+        if let Some(slot) = profiles.iter_mut().find(|item| item.key == key) {
+            *slot = profile;
+        } else {
+            profiles.push(profile);
+        }
+        crate::profiles::save_profiles_with_notification(&self.store, &profiles, Some((&key, draft.notify)))
+            .map_err(save_error)?;
+        crate::diag!("saved {key}");
+        self.focus = Some(key);
+        Ok(Effect::Saved)
+    }
+
+    // One receiver owns the slot until its result is consumed, even if the
+    // worker has already returned. Only the UI thread touches the session.
+    pub(crate) fn busy(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    fn start(&mut self, work: impl FnOnce() -> Outcome + Send + 'static) -> Outcome {
+        if self.busy() {
+            return Err("已有读取在进行，等它结束再试。".into());
+        }
+        let (sender, receiver) = mpsc::channel();
+        let hwnd = self.hwnd;
+        std::thread::Builder::new()
+            .name("battery-tray-studio".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .unwrap_or_else(|_| Err("后台读取异常退出".into()));
+                if sender.send(result).is_ok() && hwnd != 0 {
+                    let _ = ningora::frame::wake(hwnd);
+                }
+            })
+            .map_err(|error| format!("无法开始读取：{error}"))?;
+        self.worker = Some(receiver);
+        Ok(Effect::Started)
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<Outcome> {
+        let outcome = match self.worker.as_ref()?.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("后台读取异常退出".into()),
+        };
+        self.worker = None;
+        Some(outcome)
+    }
+
+    pub(crate) fn state(&mut self) -> Rc<PanelState> {
+        self.state_at(chrono::Local::now().timestamp_millis())
+    }
+
+    fn state_at(&mut self, now_ms: i64) -> Rc<PanelState> {
+        self.take_nav();
+        let config = crate::config::file_signature(&self.store.path());
+        let snapshot = crate::config::file_signature(&snapshot::path(self.directory()));
+        let autostart = match self.autostart {
+            Some((state, at)) if at.elapsed() < AUTOSTART_TTL => state,
+            _ => {
+                let state = system::autostart_state();
+                self.autostart = Some((state, Instant::now()));
+                state
+            }
+        };
+        if let Some(cache) = &self.cache {
+            let panel = &cache.panel;
+            let stale = cache.has_snapshot && !snapshot::fresh_at(panel.published_ms, max_snapshot_age(panel.interval), now_ms);
+            if cache.config == config && cache.snapshot == snapshot && panel.stale == stale && panel.autostart == autostart {
+                return Rc::clone(panel);
+            }
+        }
+        let current = self.store.snapshot();
+        let settings = &current.values;
+        let interval = clamp_interval(settings.get("interval"));
+        let readings = snapshot::load(self.directory());
+        let cards = current
+            .profiles()
+            .iter()
+            .map(|profile| {
+                let reading = readings
+                    .as_ref()
+                    .and_then(|s| s.readings.iter().find(|item| item.key == profile.key));
+                let notify = settings
+                    .get("notify_devices")
+                    .and_then(|items| items.get(&profile.key))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let editing = self.focus() == Some(&profile.key);
+                Card {
+                    device: DeviceDraft::from_profile(profile, notify, editing),
+                    percent: reading.and_then(|item| item.percent),
+                    charging: reading.is_some_and(|item| item.status == ReadingStatus::Charging),
+                }
+            })
+            .collect();
+        let panel = Rc::new(PanelState {
+            page: self.page.clone(),
+            focus: self.focus.clone(),
+            interval,
+            low: clamp_low_percent(settings.get("low_percent")),
+            autostart,
+            notify: settings.get("notify").and_then(Value::as_bool).unwrap_or(true),
+            sequence: readings.as_ref().map_or(0, |s| s.sequence),
+            published_ms: readings.as_ref().map_or(0, |s| s.published_ms),
+            stale: readings
+                .as_ref()
+                .is_some_and(|s| !snapshot::fresh_at(s.published_ms, max_snapshot_age(interval), now_ms)),
+            cards,
+        });
+        self.cache = Some(StateCache { config, snapshot, has_snapshot: readings.is_some(), panel: Rc::clone(&panel) });
+        panel
     }
 
     pub(crate) fn page(&self) -> &str {
-        &self.host.page
+        &self.page
     }
 
     pub(crate) fn set_page(&mut self, page: &str) {
-        self.host.page = normalize_page(page).to_owned();
-        Self::touch(&mut self.host);
+        let page = normalize_page(page);
+        if self.page != page {
+            self.page = page.to_owned();
+            self.cache = None;
+        }
     }
 
     pub(crate) fn focus(&self) -> Option<&str> {
-        self.host.focus.as_deref()
+        self.focus.as_deref()
     }
 
     pub(crate) fn set_focus(&mut self, focus: Option<String>) {
-        if self.host.focus == focus {
-            return;
+        if self.focus != focus {
+            self.focus = focus;
+            self.cache = None;
         }
-        self.host.focus = focus;
-        Self::touch(&mut self.host);
     }
 
     pub(crate) fn directory(&self) -> &Path {
-        self.host.store.directory()
+        self.store.directory()
+    }
+
+    fn take_nav(&mut self) -> Option<()> {
+        let path = self.store.directory().join(NAV_FILE);
+        // 绝大多数轮询根本没有跳转请求，先看签名就不必付一次注定失败的 open。
+        if crate::config::file_signature(&path).1 == 0 {
+            return None;
+        }
+        let text = fs::read_to_string(&path).ok()?;
+        let value: Value = serde_json::from_str(&text).ok()?;
+        let stamp = value.get("stamp")?.as_u64()?;
+        if stamp <= self.seen_nav {
+            return None;
+        }
+        self.seen_nav = stamp;
+        if let Err(error) = fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                crate::diag_err!("清理界面跳转文件失败：{error}");
+            }
+        }
+        let page = value.get("page").and_then(Value::as_str).unwrap_or("devices");
+        self.page = normalize_page(page).to_owned();
+        let focus = value.get("focus").and_then(Value::as_str).unwrap_or("");
+        if !focus.is_empty() || self.page == "connect" {
+            self.focus = (!focus.is_empty()).then(|| focus.to_owned());
+        }
+        self.cache = None;
+        Some(())
     }
 }
 
-fn one(key: &str, value: Value) -> Map<String, Value> {
-    let mut map = Map::new();
-    map.insert(key.to_owned(), value);
-    map
-}
-
-fn args(pairs: &[(&str, Value)]) -> Map<String, Value> {
-    pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect()
-}
-
-fn draft_args(draft: DeviceDraft) -> Map<String, Value> {
-    args(&[
-        ("key", json!(draft.key)),
-        ("name", json!(draft.name)),
-        ("icon", json!(draft.icon)),
-        ("icon_path", json!(draft.icon_path)),
-        ("tray_icon", json!(draft.tray_icon)),
-        ("tray_icon_path", json!(draft.tray_icon_path)),
-        ("enabled", json!(draft.enabled)),
-        ("notify", json!(draft.notify)),
-        ("show_in_tray", json!(draft.show_in_tray)),
-        ("low_percent", json!(draft.low_percent)),
-        ("json", json!(draft.json)),
-        ("evidence", json!(draft.evidence)),
-        ("expected", json!(draft.expected)),
-        ("driver", json!(draft.driver)),
-    ])
-}
-
-/// Translates a typed intention to the legacy worker protocol in one place.
-fn command_parts(command: Command) -> (&'static str, Map<String, Value>) {
-    match command {
-        Command::Refresh => ("refresh", Map::new()),
-        Command::SetInterval(seconds) => ("set_interval", one("seconds", json!(seconds))),
-        Command::SetLow(percent) => ("set_low", one("percent", json!(percent))),
-        Command::SetAutostart(enabled) => ("autostart", one("enabled", json!(enabled))),
-        Command::SetNotify(enabled) => ("set_notify", one("enabled", json!(enabled))),
-        Command::CheckUpdate => ("check_update", Map::new()),
-        Command::DownloadUpdate { url, tag, digest, size } => (
-            "download_update",
-            args(&[
-                ("url", json!(url)),
-                ("tag", json!(tag)),
-                ("digest", json!(digest)),
-                ("size", json!(size)),
-            ]),
-        ),
-        Command::Candidates => ("candidates", Map::new()),
-        Command::Scan { vid, pid } => ("scan", args(&[("vid", json!(vid)), ("pid", json!(pid)), ("kind", json!("scan"))])),
-        Command::Test(draft) => ("test", draft_args(draft)),
-        Command::Prompt(draft) => ("prompt", draft_args(draft)),
-        Command::Save(draft) => ("save", draft_args(draft)),
-        Command::Patch { key, change } => {
-            let mut map = one("key", json!(key));
-            let (field, enabled) = match change {
-                DevicePatch::Enabled(enabled) => ("enabled", enabled),
-                DevicePatch::ShowInTray(enabled) => ("show_in_tray", enabled),
-            };
-            map.insert(field.to_owned(), Value::from(enabled));
-            ("patch", map)
+impl DeviceDraft {
+    pub(crate) fn blank(low_percent: u8) -> Self {
+        Self {
+            icon: "mouse".into(),
+            tray_icon: "mouse".into(),
+            enabled: true,
+            show_in_tray: true,
+            notify: true,
+            low_percent,
+            ..Self::default()
         }
-        Command::PickIcon => ("pick_icon", Map::new()),
-        Command::Open(target) => (
-            "open",
-            one(
-                "target",
-                json!(match target {
-                    OpenTarget::Project => "project",
-                    OpenTarget::Log => "log",
-                    OpenTarget::Release => "release",
-                }),
-            ),
-        ),
-        Command::Delete(key) => ("delete", one("key", json!(key))),
+    }
+
+    fn from_profile(profile: &DeviceProfile, notify: bool, editing: bool) -> Self {
+        let json = if editing {
+            protocol_document(profile)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let icon = if profile.icon.is_empty() {
+            "mouse".into()
+        } else {
+            profile.icon.clone()
+        };
+        let icon_path = if icon == "custom" {
+            profile.icon_path.clone()
+        } else {
+            String::new()
+        };
+        let tray_icon = if profile.tray_icon.is_empty() {
+            icon.clone()
+        } else {
+            profile.tray_icon.clone()
+        };
+        let tray_icon_path = if tray_icon == "custom" {
+            profile.tray_icon_path.clone()
+        } else {
+            String::new()
+        };
+        Self {
+            key: profile.key.clone(),
+            name: profile.name.clone(),
+            icon,
+            icon_path,
+            tray_icon,
+            tray_icon_path,
+            enabled: profile.enabled,
+            notify,
+            show_in_tray: profile.show_in_tray,
+            low_percent: profile.low_percent,
+            json,
+            evidence: String::new(),
+        }
     }
 }
 
@@ -327,405 +487,26 @@ fn normalize_page(page: &str) -> &str {
     }
 }
 
-fn dispatch(host: &mut Host, call: Call) -> Value {
-    match call.op.as_str() {
-        "boot" | "state" => json!({"ok": true, "state": state_value(host)}),
-        "refresh" => refresh(host),
-        "set_interval" => set_interval(host, &call.args),
-        "set_low" => set_global_low(host, &call.args),
-        "autostart" => set_autostart(host, &call.args),
-        "set_notify" => set_notify(host, &call.args),
-        "set_device_notify" => set_device_notify(host, &call.args),
-        "check_update" => release::check_update(host),
-        "download_update" => release::download_update(host, &call.args),
-        "open" => open_target(&call.args),
-        "caption" => json!({"ok": true}),
-        "patch" => patch_device(host, &call.args),
-        "delete" => delete_device(host, &call.args),
-        "check" => check_device(host, &call.args),
-        "prompt" => prompt_for(host, &call.args),
-        "save" => save_device(host, &call.args),
-        "pick_icon" => pick_icon_call(),
-        "catalog" => spawn_job(host, JobKind::Catalog),
-        "candidates" => spawn_job(host, JobKind::Candidates),
-        "scan" => spawn_scan(host, &call.args),
-        "test" => spawn_test(host, &call.args),
-        "job" => poll_job(host, &call.args),
-        _ => fail("不认识的操作。"),
-    }
+fn save_error(error: crate::error::BatteryTrayError) -> String {
+    format!("保存失败：{error}")
 }
 
-/// Operations that can change what `state` reports. Pure reads are excluded so
-/// a polling window does not invalidate its own cache.
-fn mutates_state(op: &str) -> bool {
-    !matches!(op, "boot" | "state" | "job" | "caption" | "prompt" | "pick_icon")
-}
-
-fn state_value(host: &mut Host) -> Value {
-    let nav = take_nav(host);
-    let key = StateKey {
-        config: crate::config::file_signature(&host.store.path()),
-        snapshot: crate::config::file_signature(&snapshot::path(host.store.directory())),
-        revision: host.revision,
-    };
-    if let Some(cache) = host.state_cache.as_ref() {
-        if cache.key == key {
-            // Nothing the window can see changed since the last poll: hand back
-            // the same payload instead of rebuilding a few dozen JSON objects.
-            let mut value = cache.value.clone();
-            attach_nav(&mut value, nav);
-            return value;
-        }
-    }
-    let value = build_state(host, nav);
-    host.state_cache = Some(StateCache { key, value: value.clone() });
-    value
-}
-
-fn attach_nav(value: &mut Value, nav: Option<Value>) {
-    if let (Some(nav), Some(object)) = (nav, value.as_object_mut()) {
-        object.insert("nav".to_owned(), nav);
-    }
-}
-
-fn build_state(host: &mut Host, nav: Option<Value>) -> Value {
-    let profiles = load_profiles(&host.store);
-    // One read serves both settings: the store clones its whole map on every
-    // load, and this runs on each 1.5 second poll from the window.
-    let config = host.store.load();
-    let interval = clamp_interval(config.get("interval"));
-    let low_percent = clamp_low_percent(config.get("low_percent"));
-    let snapshot = snapshot::load(host.store.directory());
-    let max_age = Duration::from_secs(u64::from(interval).saturating_mul(3).max(90));
-    let stale = snapshot
-        .as_ref()
-        .map(|item| !snapshot::is_fresh(item, max_age))
-        .unwrap_or(false);
-    let autostart = autostart_name(cached_autostart(host));
-    let focus = host.focus.clone().unwrap_or_default();
-    let mut body = json!({
-        "page": host.page,
-        "focus": focus,
-        "version": env!("CARGO_PKG_VERSION"),
-        "summary": system::ABOUT_SUMMARY,
-        "project": system::PROJECT_URL,
-        "log_path": host.store.directory().join(crate::log::LOG_FILE).display().to_string(),
-        "interval": interval,
-        "low_percent": low_percent,
-        "autostart": autostart,
-        "notify": config.get("notify").and_then(Value::as_bool).unwrap_or(true),
-        "notify_devices": config.get("notify_devices").cloned().unwrap_or(Value::Null),
-        "icons": ICON_KINDS,
-        "max_profiles": MAX_PROFILES,
-        "sequence": snapshot.as_ref().map(|item| item.sequence).unwrap_or(0),
-        "published_ms": snapshot.as_ref().map(|item| item.published_ms).unwrap_or(0),
-        "stale": stale,
-        "snapshot_missing": snapshot.is_none(),
-        // 只有正在编辑的那台设备需要可读的协议 JSON；给每台都重新序列化一遍，
-        // 每 1.5 秒就是几十份全新的字符串，而没人读。
-        "profiles": profiles
-            .iter()
-            .map(|profile| profile_value(profile, profile.key == focus))
-            .collect::<Vec<_>>(),
-        "readings": snapshot.map(|item| item.readings).unwrap_or_default(),
-    });
-    attach_nav(&mut body, nav);
-    body
-}
-
-fn autostart_name(state: AutostartState) -> &'static str {
-    match state {
-        AutostartState::Enabled => "enabled",
-        AutostartState::Disabled => "disabled",
-        AutostartState::Mismatch => "mismatch",
-    }
-}
-
-fn profile_value(profile: &DeviceProfile, with_protocol: bool) -> Value {
-    let mut value = match profile.to_value() {
-        Ok(value) => value,
-        Err(error) => {
-            return json!({"key": profile.key, "name": profile.name, "error": error.to_string()});
-        }
-    };
-    if !with_protocol {
-        return value;
-    }
-    if let (Some(object), Ok(document)) = (value.as_object_mut(), protocol_document(profile)) {
-        let pretty = serde_json::to_string_pretty(&document).unwrap_or_else(|_| "{}".to_owned());
-        object.insert("protocol_json".to_owned(), Value::String(pretty));
-    }
-    value
-}
-
-/// 开机自启状态，带一个短缓存。
-///
-/// `autostart_state` 每问一次都要建 COM 对象、开注册表、解析 .lnk，
-/// 而窗口在面板打开时每 1.5 秒问一次，结果却几乎永远不变。
-fn cached_autostart(host: &mut Host) -> AutostartState {
-    const TTL: Duration = Duration::from_secs(30);
-    if let Some((state, at)) = host.autostart {
-        if at.elapsed() < TTL {
-            return state;
-        }
-    }
-    let state = system::autostart_state();
-    host.autostart = Some((state, Instant::now()));
-    state
-}
-
-fn take_nav(host: &mut Host) -> Option<Value> {
-    let path = host.store.directory().join(NAV_FILE);
-    // 绝大多数轮询根本没有跳转请求，先看签名就不必付一次注定失败的 open。
-    if crate::config::file_signature(&path).1 == 0 {
-        return None;
-    }
-    let text = fs::read_to_string(&path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let stamp = value.get("stamp")?.as_u64()?;
-    if stamp <= host.seen_nav {
-        return None;
-    }
-    host.seen_nav = stamp;
-    if let Err(error) = fs::remove_file(&path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            crate::diag_err!("清理界面跳转文件失败：{error}");
-        }
-    }
-    let page = value.get("page").and_then(Value::as_str).unwrap_or("devices");
-    host.page = normalize_page(page).to_owned();
-    let focus = value.get("focus").and_then(Value::as_str).unwrap_or("");
-    if !focus.is_empty() {
-        host.focus = Some(focus.to_owned());
-    }
-    Some(json!({"page": host.page, "focus": host.focus.clone().unwrap_or_default()}))
-}
-
-fn refresh(host: &Host) -> Value {
-    match snapshot::request(host.store.directory()) {
-        Ok(()) => json!({"ok": true, "message": "已请求托盘刷新。"}),
-        Err(error) => fail(format!("请求刷新失败：{error}")),
-    }
-}
-
-fn set_interval(host: &mut Host, args: &Map<String, Value>) -> Value {
-    let Some(seconds) = arg_u64(args, "seconds") else {
-        return fail("缺少间隔。");
-    };
-    let seconds = u32::try_from(seconds).unwrap_or(u32::MAX);
-    // 界面上是自己的输入框，这里只做范围检查，具体夹取交给 store。
-    if !(CONFIG_INTERVAL_MIN..=CONFIG_INTERVAL_MAX).contains(&seconds) {
-        return fail(format!("间隔要在 {} 到 {} 秒之间。", CONFIG_INTERVAL_MIN, CONFIG_INTERVAL_MAX));
-    }
-    match host.store.set_interval(seconds) {
-        Ok(value) => ok_state(host, &format!("间隔已改为 {value} 秒。")),
-        Err(error) => fail(format!("保存失败：{error}")),
-    }
-}
-
-fn set_global_low(host: &mut Host, args: &Map<String, Value>) -> Value {
-    let Some(percent) = arg_u64(args, "percent") else {
-        return fail("缺少百分比。");
-    };
-    let percent = u8::try_from(percent.min(100)).unwrap_or(100);
-    match host.store.set_low_percent(percent) {
-        Ok(value) => ok_state(host, &format!("全局低电量已改为 {value}%。")),
-        Err(error) => fail(format!("保存失败：{error}")),
-    }
-}
-
-fn set_autostart(host: &mut Host, args: &Map<String, Value>) -> Value {
-    let Some(enabled) = arg_bool(args, "enabled") else {
-        return fail("缺少开关状态。");
-    };
-    match system::set_autostart(enabled) {
-        Ok(message) => {
-            host.autostart = None;
-            ok_state(host, &message)
-        }
-        Err(error) => fail(format!("自启设置失败：{error}")),
-    }
-}
-
-fn set_notify(host: &mut Host, args: &Map<String, Value>) -> Value {
-    let Some(enabled) = arg_bool(args, "enabled") else {
-        return fail("缺少开关状态。");
-    };
-    let mut config = host.store.load();
-    config.insert("notify".to_owned(), Value::from(enabled));
-    match host.store.save(config) {
-        Ok(()) => ok_state(host, if enabled { "通知已开启。" } else { "通知已关闭。" }),
-        Err(error) => fail(format!("保存失败：{error}")),
-    }
-}
-
-fn set_device_notify(host: &mut Host, args: &Map<String, Value>) -> Value {
-    let key = arg_str(args, "key");
-    let Some(enabled) = arg_bool(args, "enabled") else {
-        return fail("缺少开关状态。");
-    };
-    if key.is_empty() {
-        return fail("缺少设备键。");
-    }
-    let mut config = host.store.load();
-    let mut map = config
-        .get("notify_devices")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    map.insert(key, Value::from(enabled));
-    config.insert("notify_devices".to_owned(), Value::from(map));
-    match host.store.save(config) {
-        Ok(()) => ok_state(host, "设备通知已更新。"),
-        Err(error) => fail(format!("保存失败：{error}")),
-    }
-}
-
-fn open_target(args: &Map<String, Value>) -> Value {
-    let target = arg_str(args, "target");
-    let url = if target == "project" {
-        system::PROJECT_URL.to_owned()
-    } else if target == "log" {
-        ConfigStore::from_env()
-            .directory()
-            .join(crate::log::LOG_FILE)
-            .display()
-            .to_string()
-    } else if target == "release" {
-        "https://github.com/NingJuXOX/BatteryTray/releases/latest".to_owned()
-    } else {
-        return fail("不能打开这个目标。");
-    };
-    match system::open_url(&url) {
-        Ok(()) => json!({"ok": true}),
-        Err(error) => fail(format!("打开失败：{error}")),
-    }
-}
-
-fn patch_device(host: &mut Host, args: &Map<String, Value>) -> Value {
-    let key = arg_str(args, "key");
-    if key.is_empty() {
-        return fail("缺少设备。");
-    }
-    let mut profiles = load_profiles(&host.store);
-    let Some(profile) = profiles.iter_mut().find(|item| item.key == key) else {
-        return fail("没有这台设备。");
-    };
-    if let Some(enabled) = arg_bool(args, "enabled") {
-        profile.enabled = enabled;
-    }
-    if let Some(show) = arg_bool(args, "show_in_tray") {
-        profile.show_in_tray = show;
-    }
-    match save_profiles(&host.store, &profiles) {
-        Ok(_) => ok_state(host, "已更新。"),
-        Err(error) => fail(format!("保存失败：{error}")),
-    }
-}
-
-fn delete_device(host: &mut Host, args: &Map<String, Value>) -> Value {
-    let key = arg_str(args, "key");
-    let mut profiles = load_profiles(&host.store);
-    if profiles.len() <= 1 {
-        return fail("至少需要保留一台设备。");
-    }
-    let before = profiles.len();
-    profiles.retain(|item| item.key != key);
-    if profiles.len() == before {
-        return fail("没有这台设备。");
-    }
-    match save_profiles(&host.store, &profiles) {
-        Ok(_) => {
-            if host.focus.as_deref() == Some(key.as_str()) {
-                host.focus = None;
-            }
-            ok_state(host, "已删除。")
-        }
-        Err(error) => fail(format!("删除失败：{error}")),
-    }
-}
-
-fn check_device(host: &Host, args: &Map<String, Value>) -> Value {
-    let profile = match compose(host, args) {
-        Ok(profile) => profile,
-        Err(error) => return fail(error),
-    };
+fn validated_profile(profiles: &[DeviceProfile], draft: &DeviceDraft) -> std::result::Result<DeviceProfile, String> {
+    let profile = compose(profiles, draft)?;
     let errors = validate_profile(&profile);
     if errors.is_empty() {
-        json!({"ok": true, "message": "协议结构可以用。"})
+        Ok(profile)
     } else {
-        fail(errors.join("\n"))
+        Err(errors.join("\n"))
     }
 }
 
-fn prompt_for(host: &Host, args: &Map<String, Value>) -> Value {
-    let profile = match compose(host, args) {
-        Ok(profile) => profile,
-        Err(_) => {
-            let name = arg_str(args, "name");
-            let name = if name.is_empty() { "新设备".to_owned() } else { name };
-            custom_profile("new_device", &name, 1)
-        }
-    };
-    let evidence = arg_str(args, "evidence");
-    let expected = arg_str(args, "expected");
-    let driver = arg_str(args, "driver");
-    let text = make_ai_prompt_for(&profile, &evidence, &expected, &driver);
-    json!({"ok": true, "text": text})
-}
-
-fn save_device(host: &mut Host, args: &Map<String, Value>) -> Value {
-    let profile = match compose(host, args) {
-        Ok(profile) => profile,
-        Err(error) => {
-            crate::diag_warn!("保存未落盘：{error}");
-            return fail(error);
-        }
-    };
-    let mut profiles = load_profiles(&host.store);
-    let errors = validate_profile(&profile);
-    if !errors.is_empty() {
-        crate::diag_warn!("保存未落盘：{}: {errors:?}", profile.key);
-        return fail(errors.join("\n"));
-    }
-    if let Some(slot) = profiles.iter_mut().find(|item| item.key == profile.key) {
-        *slot = profile.clone();
-    } else if profiles.len() >= MAX_PROFILES {
-        return fail(format!("最多支持 {MAX_PROFILES} 台设备。"));
-    } else {
-        profiles.push(profile.clone());
-    }
-    match save_profiles(&host.store, &profiles) {
-        Ok(_) => {
-            crate::diag!("saved {}", profile.key);
-            let notify = arg_bool(args, "notify").unwrap_or(true);
-            let mut config = host.store.load();
-            let mut map = config
-                .get("notify_devices")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            map.insert(profile.key.clone(), Value::from(notify));
-            config.insert("notify_devices".to_owned(), Value::from(map));
-            drop(host.store.save(config));
-            host.focus = Some(profile.key.clone());
-            let mut value = ok_state(host, "已保存。托盘下一次刷新会用到。");
-            value
-                .as_object_mut()
-                .map(|map| map.insert("saved".to_owned(), Value::from(true)));
-            value
-        }
-        Err(error) => fail(format!("保存失败：{error}")),
-    }
-}
-
-fn compose(host: &Host, args: &Map<String, Value>) -> std::result::Result<DeviceProfile, String> {
-    let profiles = load_profiles(&host.store);
-    let key = arg_str(args, "key");
-    let json_text = arg_str(args, "json");
-    let mut name = arg_str(args, "name");
+fn compose(profiles: &[DeviceProfile], draft: &DeviceDraft) -> std::result::Result<DeviceProfile, String> {
+    let key = draft.key.trim();
+    let json_text = draft.json.trim();
+    let mut name = draft.name.trim().to_owned();
     if name.is_empty() {
-        name = serde_json::from_str::<Value>(&json_text)
+        name = serde_json::from_str::<Value>(json_text)
             .ok()
             .and_then(|value| value.get("name").and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_default();
@@ -746,53 +527,33 @@ fn compose(host: &Host, args: &Map<String, Value>) -> std::result::Result<Device
             if profiles.len() >= MAX_PROFILES {
                 return Err(format!("最多支持 {MAX_PROFILES} 台设备。"));
             }
-            let (new_key, uid) = allocate_identity(&profiles, &name);
+            let (new_key, uid) = allocate_identity(profiles, &name);
             custom_profile(&new_key, &name, uid)
         };
-        merge_protocol(&seed, &json_text)?
+        merge_protocol(&seed, json_text)?
     };
     profile.name = name;
-    profile.icon = accept_icon(&arg_str(args, "icon"), &profile)?;
-    if profile.icon == "custom" {
-        let picked = arg_str(args, "icon_path");
-        if !picked.is_empty() {
-            crate::icon::validate_image_file(Path::new(&picked)).map_err(|error| error.to_string())?;
-            profile.icon_path = picked;
+    profile.icon = accept_icon(draft.icon.trim(), &profile)?;
+    if !draft.tray_icon.trim().is_empty() {
+        profile.tray_icon = accept_icon(draft.tray_icon.trim(), &profile)?;
+    }
+    for (icon, path, picked) in [
+        (&profile.icon, &mut profile.icon_path, draft.icon_path.trim()),
+        (&profile.tray_icon, &mut profile.tray_icon_path, draft.tray_icon_path.trim()),
+    ] {
+        if icon == "custom" {
+            if !picked.is_empty() {
+                crate::icon::validate_image_file(Path::new(picked)).map_err(|error| error.to_string())?;
+                picked.clone_into(path);
+            }
+        } else if !icon.is_empty() {
+            path.clear();
         }
-    } else {
-        profile.icon_path.clear();
     }
-    let tray_requested = arg_str(args, "tray_icon");
-    if !tray_requested.is_empty() {
-        profile.tray_icon = accept_icon(&tray_requested, &profile)?;
-    }
-    if profile.tray_icon == "custom" {
-        let picked = arg_str(args, "tray_icon_path");
-        if !picked.is_empty() {
-            crate::icon::validate_image_file(Path::new(&picked)).map_err(|error| error.to_string())?;
-            profile.tray_icon_path = picked;
-        }
-    } else if !profile.tray_icon.is_empty() {
-        profile.tray_icon_path.clear();
-    }
-    if let Some(enabled) = arg_bool(args, "enabled") {
-        profile.enabled = enabled;
-    }
-    if let Some(show) = arg_bool(args, "show_in_tray") {
-        profile.show_in_tray = show;
-    }
-    if let Some(low) = arg_u64(args, "low_percent") {
-        profile.low_percent = u8::try_from(low.min(100)).unwrap_or(100);
-    }
+    profile.enabled = draft.enabled;
+    profile.show_in_tray = draft.show_in_tray;
+    profile.low_percent = draft.low_percent.min(100);
     Ok(profile)
-}
-
-fn pick_icon_call() -> Value {
-    match pick_icon_path() {
-        Ok(Some(path)) => json!({"ok": true, "path": path}),
-        Ok(None) => json!({"ok": true}),
-        Err(error) => fail(format!("无法选择图片：{error}")),
-    }
 }
 
 fn pick_icon_path() -> std::result::Result<Option<String>, String> {
@@ -840,44 +601,8 @@ fn accept_icon(requested: &str, seed: &DeviceProfile) -> std::result::Result<Str
 }
 
 fn allocate_identity(profiles: &[DeviceProfile], name: &str) -> (String, u32) {
-    let mut key = slug(name);
-    let base = key.clone();
-    let mut suffix = 2u32;
-    while profiles.iter().any(|item| item.key == key) {
-        key = format!("{base}_{suffix}");
-        suffix = suffix.saturating_add(1);
-        if suffix == u32::MAX {
-            break;
-        }
-    }
-    let uid = profiles
-        .iter()
-        .map(|item| item.uid)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
-        .max(1);
-    (key, uid)
-}
-
-fn slug(name: &str) -> String {
-    let mut key = String::new();
-    let mut separator = false;
-    for ch in name.to_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            key.push(ch);
-            separator = false;
-        } else if !key.is_empty() && !separator {
-            key.push('_');
-            separator = true;
-        }
-    }
-    let key = key.trim_matches('_').to_owned();
-    if key.is_empty() {
-        "device".to_owned()
-    } else {
-        key
-    }
+    let key = unique_key(slug(name), |key| profiles.iter().any(|item| item.key == key));
+    (key, next_uid(profiles))
 }
 
 fn merge_protocol(seed: &DeviceProfile, text: &str) -> std::result::Result<DeviceProfile, String> {
@@ -907,217 +632,42 @@ fn merge_protocol(seed: &DeviceProfile, text: &str) -> std::result::Result<Devic
     Ok(normalize_profile(&value, Some(seed.key.as_str()), Some(seed.uid)))
 }
 
-fn protocol_fingerprint(profile: &DeviceProfile) -> String {
-    match protocol_document(profile) {
-        Ok(value) => serde_json::to_string(&value).unwrap_or_default(),
-        Err(_) => String::new(),
-    }
+fn list_candidates() -> Outcome {
+    let items = crate::candidates::candidates().map_err(|error| format!("枚举 HID 设备失败：{error}"))?;
+    let devices = items
+        .into_iter()
+        .map(|item| {
+            let detected = item.standard_battery("new_device", 1);
+            let evidence = match &detected {
+                Some(found) => format!("{}\n{}", item.evidence(), found.evidence),
+                None => item.evidence(),
+            };
+            CandidateState { name: item.name, vid: item.vid, pid: item.pid, evidence, auto: detected.is_some() }
+        })
+        .collect();
+    Ok(Effect::Candidates(devices))
 }
 
-fn spawn_scan(host: &Host, args: &Map<String, Value>) -> Value {
-    let Some(vid) = arg_u16(args, "vid") else {
-        return fail("VID 要用 1..65535，十进制或 0x 开头。");
-    };
-    let Some(pid) = arg_u16(args, "pid") else {
-        return fail("PID 要用 1..65535，十进制或 0x 开头。");
-    };
-    spawn_job(
-        host,
-        JobKind::Scan {
-            vid,
-            pid,
-            mi: arg_i16(args, "mi"),
-            passive_ms: arg_u64(args, "passive_ms")
-                .and_then(|value| u32::try_from(value).ok())
-                .unwrap_or(0),
-        },
-    )
-}
-
-fn spawn_test(host: &Host, args: &Map<String, Value>) -> Value {
-    let profile = match compose(host, args) {
-        Ok(profile) => profile,
-        Err(error) => return fail(error),
-    };
-    // Validate before touching the device: one button now checks then reads.
-    let errors = validate_profile(&profile);
-    if !errors.is_empty() {
-        return fail(errors.join("\n"));
-    }
-    spawn_job(host, JobKind::Test { profile: Box::new(profile) })
-}
-
-fn spawn_job(host: &Host, kind: JobKind) -> Value {
-    let hwnd = host.hwnd;
-    let mut jobs = lock_jobs(&host.jobs);
-    if jobs.running {
-        return fail("已有读取在进行，等它结束再试。");
-    }
-    let id = jobs.next;
-    jobs.next = jobs.next.saturating_add(1);
-    jobs.running = true;
-    drop(jobs);
-    let jobs = Arc::clone(&host.jobs);
-    let built = std::thread::Builder::new()
-        .name("battery-tray-webview".to_owned())
-        .spawn(move || {
-            let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(kind)))
-                .unwrap_or_else(|_| json!({"ok": false, "error": "后台读取异常退出"}));
-            let mut jobs = lock_jobs(&jobs);
-            jobs.running = false;
-            jobs.finished.insert(id, value);
-            drop(jobs);
-            // Completion is an event, not a reason for the window to draw for
-            // the whole duration of the job. The 400 ms idle timer is fallback.
-            if hwnd != 0 {
-                let _ = ningora::frame::wake(hwnd);
-            }
-        });
-    match built {
-        Ok(_) => json!({"ok": true, "job": id}),
-        Err(error) => {
-            let mut jobs = lock_jobs(&host.jobs);
-            jobs.running = false;
-            fail(format!("无法开始读取：{error}"))
-        }
-    }
-}
-
-fn run_job(kind: JobKind) -> Value {
-    match kind {
-        JobKind::Catalog => crate::device_api::catalog(),
-        JobKind::Candidates => list_candidates(),
-        JobKind::Scan { vid, pid, mi, passive_ms } => crate::device_api::scan(vid, pid, mi, passive_ms),
-        JobKind::Test { profile } => run_test(*profile),
-        // Selecting the settings tab also starts an automatic update check.
-        // Exercise the worker and its wake-up without network access in tests.
-        JobKind::Update if cfg!(test) => json!({"ok": true, "new": false, "hint": "离线测试"}),
-        JobKind::Update => release::update_result(),
-        JobKind::DownloadUpdate { url, tag, digest, size } => release::download_update_result(&url, &tag, &digest, size),
-    }
-}
-
-fn list_candidates() -> Value {
-    match crate::candidates::candidates() {
-        Ok(items) => json!({
-            "ok": true,
-            "devices": items.iter().map(candidate_value).collect::<Vec<_>>(),
-        }),
-        Err(error) => json!({"ok": false, "error": format!("枚举 HID 设备失败：{error}")}),
-    }
-}
-
-fn candidate_value(item: &crate::candidates::DeviceCandidate) -> Value {
-    let detected = item.standard_battery("new_device", 1);
-    let seed = detected
-        .as_ref()
-        .map(|found| found.profile.clone())
-        .unwrap_or_else(|| item.seed_profile("new_device", 1));
-    let evidence = match &detected {
-        Some(found) => format!("{}\n{}", item.evidence(), found.evidence),
-        None => item.evidence(),
-    };
-    let seed_json = protocol_document(&seed)
-        .ok()
-        .and_then(|value| serde_json::to_string_pretty(&value).ok())
-        .unwrap_or_default();
-    json!({
-        "id": item.id,
-        "name": item.name,
-        "vid": item.vid,
-        "pid": item.pid,
-        "serial": item.serial,
-        "interfaces": item.interfaces.len(),
-        "evidence": evidence,
-        "seed": seed_json,
-        "auto": detected.is_some(),
-    })
-}
-
-fn run_test(profile: DeviceProfile) -> Value {
-    let store = ConfigStore::from_env();
-    let mut reader = BatteryReader::new(WindowsHidBackend::new(), store);
+fn run_test(profile: DeviceProfile) -> Outcome {
+    let mut reader = BatteryReader::new(WindowsHidBackend::new(), ConfigStore::from_env());
     let reading = reader.read_profile(&profile);
-    let line = reading.line();
     let proved = reading.percent.is_some() && matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging);
-    json!({
-        "ok": true,
-        "reading": reading,
-        "line": line,
-        "proved": proved,
-        "fingerprint": protocol_fingerprint(&profile),
-    })
-}
-
-fn poll_job(host: &mut Host, args: &Map<String, Value>) -> Value {
-    let Some(id) = arg_u64(args, "job") else {
-        return fail("缺少任务编号。");
-    };
-    let mut jobs = lock_jobs(&host.jobs);
-    if let Some(result) = jobs.finished.remove(&id) {
-        drop(jobs);
-        if result.get("proved").and_then(Value::as_bool) == Some(true) {
-            if let Some(fingerprint) = result.get("fingerprint").and_then(Value::as_str) {
-                host.proof = Some(fingerprint.to_owned());
-            }
-        }
-        json!({"ok": true, "done": true, "result": result})
-    } else if jobs.running {
-        json!({"ok": true, "done": false})
-    } else {
-        fail("没有这个读取任务。")
-    }
-}
-
-fn ok_state(host: &mut Host, message: &str) -> Value {
-    json!({"ok": true, "message": message, "state": state_value(host)})
-}
-
-fn fail(message: impl Into<String>) -> Value {
-    json!({"ok": false, "error": message.into()})
-}
-
-fn arg_str(args: &Map<String, Value>, key: &str) -> String {
-    args.get(key).and_then(Value::as_str).unwrap_or("").trim().to_owned()
-}
-
-fn arg_bool(args: &Map<String, Value>, key: &str) -> Option<bool> {
-    args.get(key).and_then(Value::as_bool)
-}
-
-fn arg_u64(args: &Map<String, Value>, key: &str) -> Option<u64> {
-    args.get(key).and_then(Value::as_u64)
-}
-
-fn arg_u16(args: &Map<String, Value>, key: &str) -> Option<u16> {
-    let value = args.get(key)?;
-    if let Some(number) = value.as_u64() {
-        return u16::try_from(number).ok().filter(|item| *item > 0);
-    }
-    let text = value.as_str()?.trim();
-    let parsed = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        u16::from_str_radix(hex, 16).ok()
-    } else {
-        text.parse::<u16>().ok()
-    };
-    parsed.filter(|item| *item > 0)
-}
-
-fn arg_i16(args: &Map<String, Value>, key: &str) -> Option<i16> {
-    let number = args.get(key)?.as_i64()?;
-    i16::try_from(number).ok()
-}
-
-fn lock_jobs(jobs: &Mutex<Jobs>) -> std::sync::MutexGuard<'_, Jobs> {
-    jobs.lock().unwrap_or_else(|poison| poison.into_inner())
+    Ok(Effect::Tested { line: reading.line(), proved })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::release::{release_asset, version_tuple};
-    use super::{command_parts, merge_protocol, mutates_state, slug, Command, Receipt};
-    use crate::profiles::custom_profile;
-    use serde_json::{json, Value};
+    use super::release::version_tuple;
+    use super::*;
+    use std::error::Error;
+
+    fn release_asset(body: &str, tag: &str) -> Option<release::ReleaseAsset> {
+        release::release_asset(&serde_json::from_str(body).ok()?, tag)
+    }
+
+    fn session(dir: &tempfile::TempDir) -> Session {
+        Session::open("devices", None, ConfigStore::new(dir.path().to_owned()))
+    }
 
     #[test]
     fn version_tuple_orders_releases() {
@@ -1164,15 +714,73 @@ mod tests {
     }
 
     #[test]
-    fn read_only_operations_do_not_invalidate_the_state_cache() {
-        // A listing or caption refresh reuses the cached payload; marking it
-        // dirty would rebuild the same JSON every 2 seconds for nothing.
-        for op in ["boot", "state", "job", "caption", "prompt", "pick_icon"] {
-            assert!(!mutates_state(op), "{op} must not invalidate the cache");
-        }
-        for op in ["save", "accent", "dpi", "forget", "apply", "paste"] {
-            assert!(mutates_state(op), "{op} must invalidate the cache");
-        }
+    fn unchanged_snapshot_expires_and_detects_clock_changes() -> crate::error::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        store.update([("interval".into(), json!(60))])?;
+        let snapshot = snapshot::Snapshot { sequence: 1, published_ms: 1000, readings: Vec::new() };
+        snapshot::publish(dir.path(), &snapshot)?;
+        let mut session = Session::open("devices", None, store);
+        assert!(!session.state_at(181_000).stale);
+        assert!(session.state_at(181_001).stale);
+        assert!(!session.state_at(1000).stale);
+        assert!(session.state_at(999).stale);
+        assert!(!snapshot::fresh_at(i64::MIN, max_snapshot_age(1), i64::MAX));
+        assert_eq!(max_snapshot_age(1).as_secs(), 90);
+        Ok(())
+    }
+
+    #[test]
+    fn external_navigation_refreshes_focus_and_is_consumed_once() -> crate::error::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        store.update([("devices".into(), json!([{"key":"mouse","name":"Mouse","uid":1,"icon":"mouse"}]))])?;
+        let mut session = Session::open("devices", None, store);
+        let previous = session.state();
+        assert!(Rc::ptr_eq(&session.state(), &previous));
+        write_nav(dir.path(), "connect", Some("mouse"))?;
+        let panel = session.state();
+        assert_ne!(panel, previous);
+        assert_eq!(panel.page, "connect");
+        assert_eq!(panel.focus.as_deref(), Some("mouse"));
+        assert!(panel
+            .cards
+            .iter()
+            .any(|card| card.device.key == "mouse" && !card.device.json.is_empty()));
+        assert!(Rc::ptr_eq(&session.state(), &panel));
+        assert!(!dir.path().join(NAV_FILE).exists());
+        let stamp = session.seen_nav + 1;
+        std::fs::write(dir.path().join(NAV_FILE), json!({"page":"connect","focus":"","stamp":stamp}).to_string())?;
+        assert!(session.state().focus.is_none());
+        assert!(session.focus().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn uncollected_job_reserves_the_worker() -> std::result::Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut session = session(&dir);
+        let (sender, receiver) = mpsc::channel();
+        session.worker = Some(receiver);
+        assert!(session.poll().is_none());
+        sender.send(Ok(Effect::Tested { line: "done".into(), proved: true }))?;
+        assert!(session.execute(Command::CheckUpdate).is_err());
+        assert!(matches!(session.poll(), Some(Ok(Effect::Tested { proved: true, .. }))));
+        assert!(!session.busy() && session.poll().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_mutations_invalidate_cached_state() -> std::result::Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut session = session(&dir);
+        let previous = session.state();
+        assert!(matches!(session.execute(Command::Prompt(DeviceDraft::blank(20)))?, Effect::Prompt(_)));
+        assert!(session.execute(Command::SetInterval(0)).is_err());
+        assert!(Rc::ptr_eq(&previous, &session.state()));
+        session.execute(Command::SetNotify(false))?;
+        assert!(!session.state().notify);
+        Ok(())
     }
 
     #[test]
@@ -1192,49 +800,63 @@ mod tests {
     }
 
     #[test]
-    fn typed_state_tolerates_null_overrides_and_decodes_typed_readings() -> Result<(), ()> {
-        let state = serde_json::from_value::<super::PanelState>(json!({
-            "notify_devices": null,
-            "profiles": [{"key": "mouse", "name": "Mouse", "protocol_json": "{}"}],
-            "readings": [{"key": "mouse", "status": "charging", "percent": 73}]
-        }))
-        .map_err(|_| ())?;
-        assert!(state.notify_devices.is_none());
-        assert_eq!(state.readings.first().and_then(|item| item.percent), Some(73));
-        assert_eq!(state.profile("mouse").map(|item| item.enabled), Some(true));
+    fn panel_joins_readings_by_key_with_null_notification_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut session = session(&dir);
+        session.store.update([
+            ("devices".into(), json!([{"key":"mouse","uid":1},{"key":"headset","uid":2}])),
+            ("notify_devices".into(), Value::Null),
+        ])?;
+        let profile = custom_profile("headset", "Headset", 2);
+        let reading = crate::protocol::Reading::new(&profile, Some(73), ReadingStatus::Charging, "");
+        snapshot::publish(dir.path(), &snapshot::Snapshot { sequence: 1, published_ms: 1000, readings: vec![reading] })?;
+        let panel = session.state_at(1000);
+        assert!(panel.cards.iter().all(|c| c.device.notify && c.device.enabled));
+        assert!(panel
+            .cards
+            .iter()
+            .any(|c| c.device.key == "headset" && c.percent == Some(73) && c.charging));
+        assert!(panel.cards.iter().any(|c| c.device.key == "mouse" && c.percent.is_none()));
         Ok(())
     }
 
     #[test]
-    fn typed_commands_translate_at_the_worker_boundary() {
-        let (op, args) = command_parts(Command::Patch { key: "mouse".to_owned(), change: super::DevicePatch::ShowInTray(false) });
-        assert_eq!(op, "patch");
-        assert_eq!(args.get("key").and_then(Value::as_str), Some("mouse"));
-        assert_eq!(args.get("show_in_tray").and_then(Value::as_bool), Some(false));
-        let (op, args) = command_parts(Command::Scan { vid: 0x1234, pid: 0x5678 });
-        assert_eq!(op, "scan");
-        assert_eq!(args.get("vid").and_then(Value::as_u64), Some(0x1234));
-        assert_eq!(args.get("kind").and_then(Value::as_str), Some("scan"));
+    fn typed_commands_update_only_the_selected_device() -> std::result::Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut session = session(&dir);
+        let profiles = crate::profiles::sample_profiles();
+        save_profiles(&session.store, &profiles)?;
+        let mut draft = session.state().cards.first().ok_or("missing profile")?.device.clone();
+        draft.name = "  Renamed  ".into();
+        draft.low_percent = 37;
+        draft.notify = false;
+        let key = draft.key.clone();
+        draft.show_in_tray = false;
+        assert!(matches!(session.execute(Command::Save(draft))?, Effect::Saved));
+        let panel = session.state();
+        let saved = &panel.cards.first().ok_or("missing saved profile")?.device;
+        assert_eq!(saved.key, key);
+        assert_eq!(saved.name, "Renamed");
+        assert_eq!(saved.low_percent, 37);
+        assert!(!saved.notify && !saved.show_in_tray);
+        assert_eq!(panel.cards.len(), profiles.len());
+        assert!(session.execute(Command::Scan { vid: 0, pid: 1 }).is_err());
+        assert!(session.execute(Command::Scan { vid: 1, pid: 0 }).is_err());
+        assert!(!session.busy());
+        Ok(())
     }
 
     #[test]
-    fn nested_job_receipts_keep_typed_update_and_candidate_data() {
-        let receipt = Receipt::decode(json!({
-            "ok": true, "done": true,
-            "result": {
-                "ok": true, "proved": true, "new": true, "hint": "update", "tag": "v0.8.2",
-                "size": 42, "digest": "abcd", "asset": "https://example.invalid/app.exe",
-                "devices": [{"name": "Mouse", "vid": 4660, "pid": 22136, "auto": true}]
-            }
-        }));
-        assert!(receipt.done);
-        assert!(!receipt.proved, "flags from the result must not leak to its envelope");
-        let Some(result) = receipt.result else {
-            return;
-        };
-        assert!(result.proved && result.new);
-        assert_eq!(result.tag.as_deref(), Some("v0.8.2"));
-        assert_eq!(result.size, 42);
-        assert_eq!(result.devices.first().map(|item| item.pid), Some(22136));
+    fn worker_delivers_typed_update_without_network() -> std::result::Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut session = session(&dir);
+        assert!(matches!(session.execute(Command::CheckUpdate)?, Effect::Started));
+        let result = session
+            .worker
+            .as_ref()
+            .ok_or("no worker")?
+            .recv_timeout(Duration::from_secs(5))??;
+        assert!(matches!(result, Effect::Update(info) if info.asset.is_none() && info.hint == "离线测试"));
+        Ok(())
     }
 }

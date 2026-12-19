@@ -76,7 +76,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "battery_tray"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "image",
@@ -472,8 +472,8 @@ dependencies = [
 
 [[package]]
 name = "ningora"
-version = "0.2.1"
-source = "git+https://github.com/NingJuXOX/ningora?rev=b9d95c87b19b0de1b4aad768a33fdecf11197098#b9d95c87b19b0de1b4aad768a33fdecf11197098"
+version = "0.3.0"
+source = "git+https://github.com/NingJuXOX/ningora?tag=v0.3.0#6e311a28d6f32924f7691251b19baba47b29165c"
 dependencies = [
  "accesskit",
  "accesskit_windows",

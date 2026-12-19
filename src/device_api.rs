@@ -9,7 +9,7 @@
 use crate::battery::{HidBackend, HidInterface, OpenOptions};
 use crate::config::ConfigStore;
 use crate::platform::hid::{enumerate_hid, WindowsHidBackend};
-use crate::profiles::{load_profiles, normalize_profile, protocol_document, save_profiles, DeviceProfile};
+use crate::profiles::{load_profiles, next_uid, normalize_profile, protocol_document, save_profiles, slug};
 use crate::protocol::{hex_dump, parse_hex};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -592,34 +592,15 @@ fn revise_hint(
     }
 }
 
-fn next_uid(profiles: &[DeviceProfile]) -> u32 {
-    profiles
-        .iter()
-        .map(|profile| profile.uid)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
-        .max(1)
-}
-
-/// Derives a stable key from a device name.
-fn slug(name: &str) -> String {
-    let mut key = String::new();
-    let mut separator = false;
-    for ch in name.to_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            key.push(ch);
-            separator = false;
-        } else if !key.is_empty() && !separator {
-            key.push('_');
-            separator = true;
-        }
-    }
-    let key = key.trim_matches('_').to_owned();
-    if key.is_empty() {
-        "device".to_owned()
+fn read_json_input(path: &str, kind: &str) -> std::result::Result<String, String> {
+    if path == "-" {
+        let mut buffer = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buffer)
+            .map_err(|error| format!("读取标准输入失败：{error}"))?;
+        Ok(buffer)
     } else {
-        key
+        std::fs::read_to_string(path).map_err(|error| format!("读取{kind}失败：{error}"))
     }
 }
 
@@ -696,17 +677,9 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
         let Some(path) = path else {
             return Some(fail("缺少协议文件；用 - 表示从标准输入读取"));
         };
-        let text = if path == "-" {
-            let mut buffer = String::new();
-            if let Err(error) = std::io::stdin().read_to_string(&mut buffer) {
-                return Some(fail(&format!("读取标准输入失败：{error}")));
-            }
-            buffer
-        } else {
-            match std::fs::read_to_string(path) {
-                Ok(text) => text,
-                Err(error) => return Some(fail(&format!("读取协议失败：{error}"))),
-            }
+        let text = match read_json_input(path, "协议") {
+            Ok(text) => text,
+            Err(error) => return Some(fail(&error)),
         };
         let expect = match options.get("--expect") {
             Some(text) => match text.trim().parse::<u8>() {
@@ -738,17 +711,9 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
         let Some(path) = path else {
             return Some(fail("缺少配置路径；用 - 表示从标准输入读取"));
         };
-        let text = if path == "-" {
-            let mut buffer = String::new();
-            if let Err(error) = std::io::stdin().read_to_string(&mut buffer) {
-                return Some(fail(&format!("读取标准输入失败：{error}")));
-            }
-            buffer
-        } else {
-            match std::fs::read_to_string(path) {
-                Ok(text) => text,
-                Err(error) => return Some(fail(&format!("读取配置失败：{error}"))),
-            }
+        let text = match read_json_input(path, "配置") {
+            Ok(text) => text,
+            Err(error) => return Some(fail(&error)),
         };
         let dry_run = has("--dry-run");
         let test = has("--test") || dry_run;

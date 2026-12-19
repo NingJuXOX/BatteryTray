@@ -4,15 +4,7 @@
 //! press, focus, text cursors, animation and page scrolling belong to Ui;
 //! business changes still go through Shell::activate / Shell::call.
 use super::*;
-use ningora::ui::{Align, Size2, TextFilter, View};
-
-/// One message from the settings view. String changes carry the complete new
-/// field value; Shell remains the single source of truth.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum UiMessage {
-    Activate(u32),
-    Text(u32, String),
-}
+use ningora::ui::{Align, TextFilter, View};
 
 fn label<M>(title: &str, hint: &str) -> View<M> {
     View::column()
@@ -80,7 +72,7 @@ fn toggle_row(title: &str, hint: &str, value: bool, id: u32) -> View<UiMessage> 
 }
 
 impl Shell {
-    fn settings_view(&self) -> View<UiMessage> {
+    pub(super) fn settings_view(&self) -> View<UiMessage> {
         let modes = [
             ("跟随系统", ID_THEME, self.theme.mode == ThemeMode::System),
             ("深色", ID_THEME + 2, self.theme.mode == ThemeMode::Dark),
@@ -137,7 +129,7 @@ impl Shell {
                     .width(116.0)
                     .height(36.0),
             );
-        if self.update_new {
+        if !self.update.tag.is_empty() {
             actions = actions.child(
                 View::primary_button("下载新版本", UiMessage::Activate(ID_OPEN_RELEASE))
                     .key("download-release")
@@ -148,9 +140,9 @@ impl Shell {
         let mut about = View::column()
             .width_percent(100.0)
             .gap(8.0)
-            .child(View::text(format!("关于 {}", self.version)));
-        if !self.update_hint.is_empty() {
-            about = about.child(View::caption(self.update_hint.clone()));
+            .child(View::text(format!("关于 {}", env!("CARGO_PKG_VERSION"))));
+        if !self.update.hint.is_empty() {
+            about = about.child(View::caption(self.update.hint.clone()));
         }
         about = about.child(actions);
 
@@ -178,66 +170,15 @@ impl Shell {
                 ID_LOW,
                 ID_LOW_APPLY,
             ))
-            .child(toggle_row("开机自启", &autostart_hint(&self.autostart), self.autostart == "enabled", ID_AUTOSTART))
-            .child(toggle_row("通知", "低电量、设备接入与断开时弹系统通知。", self.notify, ID_NOTIFY))
+            .child(toggle_row(
+                "开机自启",
+                autostart_hint(self.state.autostart),
+                self.state.autostart == AutostartState::Enabled,
+                ID_AUTOSTART,
+            ))
+            .child(toggle_row("通知", "低电量、设备接入与断开时弹系统通知。", self.state.notify, ID_NOTIFY))
             .child(View::divider().width_percent(100.0))
             .child(about)
-    }
-
-    /// Paint the card and its scrollable declarative viewport.
-    pub(super) fn paint_settings(&mut self, paint: &mut P<'_>, origin: Rect) {
-        let card = Rect::new(origin.x, origin.y, origin.w, origin.h.max(120.0));
-        paint::fill(paint.target, card, 16.0, paint.palette.card, 1.0);
-        let view = self.settings_view();
-        let viewport = Size2::new(origin.w, origin.h.max(120.0));
-        let target = paint.target;
-        let fonts = paint.fonts;
-        let palette = paint.palette;
-        let _maximum = self
-            .settings_ui
-            .paint_scrolled_at(&view, target, fonts, palette, viewport, origin.x, origin.y);
-    }
-
-    /// Dispatch one round of Ui messages into the existing Shell actions.
-    pub(super) fn apply_settings_messages(&mut self) {
-        let events = self.settings_ui.take_events();
-        for event in events {
-            match event.message {
-                UiMessage::Activate(id) => self.activate(id),
-                UiMessage::Text(id, value) => self.settings_text_changed(id, value),
-            }
-        }
-    }
-
-    fn settings_text_changed(&mut self, id: u32, value: String) {
-        match id {
-            ID_INTERVAL => self.interval_text = value,
-            ID_LOW => self.low_text = value,
-            ID_ACCENT_HEX => {
-                if value.chars().count() > 6 {
-                    return;
-                }
-                self.accent_text = value;
-                self.apply_accent_hex();
-            }
-            _ => {}
-        }
-    }
-
-    /// Pointer/keyboard ownership for the runtime page. Rail navigation stays in Shell.
-    pub(super) fn settings_active(&self) -> bool {
-        self.session.page() == "settings" && self.dialog.is_none()
-    }
-
-    pub(super) fn settings_owns_pointer(&self, x: f32, y: f32) -> bool {
-        self.settings_active()
-            && Rect::new(
-                RAIL_W + 16.0,
-                HEADER,
-                (self.last_rect.w - RAIL_W - 32.0).max(240.0),
-                (self.last_rect.h - HEADER - 12.0).max(80.0),
-            )
-            .contains(x, y)
     }
 
     pub(super) fn apply_accent_hex(&mut self) {
@@ -258,7 +199,7 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::config::ConfigStore;
-    use ningora::ui::{AccessibilityRole, TextMeasure, TextRequest, Ui};
+    use ningora::ui::{AccessibilityRole, Size2, TextMeasure, TextRequest, Ui};
 
     fn test_shell() -> std::io::Result<(tempfile::TempDir, Shell)> {
         let directory = tempfile::tempdir()?;
@@ -268,15 +209,32 @@ mod tests {
     }
 
     #[test]
+    fn settings_checks_for_updates_only_on_request() -> std::io::Result<()> {
+        let (_dir, mut shell) = test_shell()?;
+        assert!(!shell.session.busy());
+        shell.update.hint = "上次检查结果".into();
+        for from in [NAV_DEVICES, NAV_CONNECT] {
+            shell.activate(from);
+            shell.activate(NAV_SETTINGS);
+            assert_eq!(shell.session.page(), "settings");
+            assert!(!shell.session.busy() && shell.toast.is_empty());
+            assert_eq!(shell.update.hint, "上次检查结果");
+        }
+        shell.activate(ID_UPDATE);
+        assert!(shell.session.busy());
+        Ok(())
+    }
+
+    #[test]
     fn edited_number_fields_persist_through_existing_shell_actions() -> std::io::Result<()> {
         let (directory, mut shell) = test_shell()?;
-        shell.settings_text_changed(ID_INTERVAL, "90".to_owned());
+        shell.apply_message(UiMessage::Text(ID_INTERVAL, "90".to_owned()));
         shell.activate(ID_INTERVAL_APPLY);
-        shell.settings_text_changed(ID_LOW, "15".to_owned());
+        shell.apply_message(UiMessage::Text(ID_LOW, "15".to_owned()));
         shell.activate(ID_LOW_APPLY);
-        assert_eq!(shell.interval, 90);
+        assert_eq!(shell.state.interval, 90);
         assert_eq!(shell.interval_text, "90");
-        assert_eq!(shell.low, 15);
+        assert_eq!(shell.state.low, 15);
         assert_eq!(shell.low_text, "15");
         let config = ConfigStore::new(directory.path().to_path_buf()).load();
         assert_eq!(config.get("interval").and_then(Value::as_u64), Some(90));
@@ -350,9 +308,9 @@ mod tests {
     #[test]
     fn accent_text_validates_length_and_appearance_actions_persist() -> std::io::Result<()> {
         let (directory, mut shell) = test_shell()?;
-        shell.settings_text_changed(ID_ACCENT_HEX, "12abef".to_owned());
+        shell.apply_message(UiMessage::Text(ID_ACCENT_HEX, "12abef".to_owned()));
         assert_eq!(shell.theme.accent, [0x12, 0xab, 0xef]);
-        shell.settings_text_changed(ID_ACCENT_HEX, "1234567".to_owned());
+        shell.apply_message(UiMessage::Text(ID_ACCENT_HEX, "1234567".to_owned()));
         assert_eq!(shell.accent_text, "12abef");
         assert_eq!(shell.theme.accent, [0x12, 0xab, 0xef]);
         shell.activate(ID_THEME + 1);
@@ -368,10 +326,10 @@ mod tests {
         let (_directory, mut shell) = test_shell()?;
         let view = shell.settings_view();
         shell
-            .settings_ui
+            .page_ui_mut()
             .prepare_scrolled(&view, Size2::new(640.0, 260.0), &TestMeter);
         let stale = shell
-            .settings_ui
+            .page_ui_mut()
             .accessibility()
             .iter()
             .find(|node| node.role == AccessibilityRole::Button && node.enabled)
@@ -379,9 +337,9 @@ mod tests {
         let stale = stale.ok_or_else(|| std::io::Error::other("missing background button"))?;
         shell.last_rect = Rect::new(0.0, 0.0, 1000.0, 700.0);
         shell.open_dialog(DialogKind::Update);
-        shell.update_tag = "v9.0.0".to_owned();
-        shell.version = "v1.0.0".to_owned();
-        shell.update_body = "重要更新\n详情".to_owned();
+        shell.update.tag = "v9.0.0".to_owned();
+
+        shell.update.body = "重要更新\n详情".to_owned();
         shell.refresh_accessibility();
         let nodes = shell.accessibility();
         assert_eq!(nodes.len(), 3, "only the modal container and its two actions are exposed");
@@ -391,10 +349,9 @@ mod tests {
         let root = &nodes[0];
         assert_eq!(root.role, AccessibilityRole::Dialog);
         assert_eq!(root.name, "发现新版本");
-        assert!(root
-            .description
-            .as_deref()
-            .is_some_and(|text| text.contains("v9.0.0") && text.contains("v1.0.0") && text.contains("重要更新")));
+        assert!(root.description.as_deref().is_some_and(|text| text.contains("v9.0.0")
+            && text.contains(env!("CARGO_PKG_VERSION"))
+            && text.contains("重要更新")));
         assert_eq!(nodes[1].parent, Some(root.id));
         assert_eq!(nodes[1].name, "取消");
         assert!(nodes[1].focused);
@@ -512,7 +469,7 @@ mod tests {
         assert!(shell.pointer_down(mx, my));
         assert_eq!(shell.press, ID_UPDATE_CANCEL);
         assert_eq!(shell.dialog_focus, Some(ID_UPDATE_CANCEL));
-        assert!(!shell.settings_press);
+        assert!(!shell.page_press);
         assert!(shell.pointer_up(mx, my));
         assert!(shell.dialog.is_none(), "clicking cancel closes through the existing activation route");
         shell.open_dialog(DialogKind::Update);
@@ -533,7 +490,7 @@ mod tests {
             shell.open_dialog(kind);
             assert!(!shell.page_owns(NAV_CONNECT));
             assert!(!shell.page_owns(ID_ADD));
-            assert!(!shell.page_owns(ID_CARD));
+            assert!(!shell.page_owns(1000));
             for &id in Shell::dialog_actions(kind) {
                 assert!(shell.page_owns(id));
             }

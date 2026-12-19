@@ -31,30 +31,33 @@ pub const INTERVAL_CHOICES: &[(u32, &str)] = &[
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// One parsed configuration, keyed by the file's modification stamp and size.
-///
-/// A single refresh used to read and parse `config.json` four or more times
-/// (choosing devices, per-device calibration, applying results, ...). Parsing
-/// is only repeated when the file actually changes; unchanged reads just copy
-/// the cached map. The cache is process-wide because several modules create
-/// their own `ConfigStore` for the same path.
-#[derive(Clone)]
-struct CacheEntry {
+/// All readers of one file version share both the JSON and the normalized
+/// profiles. An edit invalidates both together. Readers already in flight
+/// keep their own consistent view without holding the cache lock.
+pub(crate) struct ConfigSnapshot {
     signature: (u128, u64),
-    config: Map<String, Value>,
+    pub(crate) values: Map<String, Value>,
+    profiles: OnceLock<Vec<crate::profiles::DeviceProfile>>,
 }
 
-static CONFIG_CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
-
-fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
-    CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn with_cache<R>(action: impl FnOnce(&mut HashMap<PathBuf, CacheEntry>) -> R) -> R {
-    match cache().lock() {
-        Ok(mut entries) => action(&mut entries),
-        Err(poisoned) => action(&mut poisoned.into_inner()),
+impl ConfigSnapshot {
+    fn new(signature: (u128, u64), values: Map<String, Value>) -> Self {
+        Self { signature, values, profiles: OnceLock::new() }
     }
+
+    pub(crate) fn profiles(&self) -> &[crate::profiles::DeviceProfile] {
+        self.profiles
+            .get_or_init(|| crate::profiles::profiles_from_config(&self.values))
+    }
+}
+
+type Cache = HashMap<PathBuf, Arc<ConfigSnapshot>>;
+
+fn with_cache<R>(action: impl FnOnce(&mut Cache) -> R) -> R {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut entries = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    action(&mut entries)
 }
 
 /// Cheap identity of the configuration file's current contents.
@@ -76,23 +79,8 @@ pub(crate) fn file_signature(path: &Path) -> (u128, u64) {
     }
 }
 
-fn cached_config(path: &Path, signature: (u128, u64)) -> Option<Map<String, Value>> {
-    with_cache(|entries| {
-        entries
-            .get(path)
-            .filter(|entry| entry.signature == signature)
-            .map(|entry| entry.config.clone())
-    })
-}
-
-fn remember_config(path: &Path, signature: (u128, u64), config: Map<String, Value>) {
-    with_cache(|entries| {
-        entries.insert(path.to_path_buf(), CacheEntry { signature, config });
-    });
-}
-
 /// Drops the cached value after a write so the next read sees the new file.
-fn forget_config(path: &Path) {
+pub(crate) fn forget_config(path: &Path) {
     with_cache(|entries| {
         entries.remove(path);
     });
@@ -162,13 +150,17 @@ impl ConfigStore {
     /// A malformed file is moved to `config.json.corrupt-<timestamp>` before
     /// defaults are returned, so the original data is never lost.
     pub fn load(&self) -> Map<String, Value> {
-        match self.load_strict() {
+        self.snapshot().values.clone()
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<ConfigSnapshot> {
+        match self.read_snapshot() {
             Ok(config) => config,
             Err(error) => {
                 if !self.corruption_reported.swap(true, Ordering::Relaxed) {
                     crate::diag_err!("{error}");
                 }
-                Self::normalize(Map::new())
+                Arc::new(ConfigSnapshot::new((0, 0), Self::normalize(Map::new())))
             }
         }
     }
@@ -178,17 +170,19 @@ impl ConfigStore {
     /// The corrupt file is backed up and an explicit error is returned; callers
     /// that write must not silently replace it with defaults.
     pub fn load_strict(&self) -> Result<Map<String, Value>> {
+        Ok(self.read_snapshot()?.values.clone())
+    }
+
+    fn read_snapshot(&self) -> Result<Arc<ConfigSnapshot>> {
         let path = self.path();
         let signature = file_signature(&path);
-        if let Some(config) = cached_config(&path, signature) {
-            return Ok(config);
+        if let Some(found) = with_cache(|entries| entries.get(&path).filter(|v| v.signature == signature).cloned()) {
+            return Ok(found);
         }
-        let parsed = self.parse_file(&path);
-        match &parsed {
-            Ok(config) => remember_config(&path, signature, config.clone()),
-            Err(_) => forget_config(&path),
-        }
-        parsed
+        let values = self.parse_file(&path).inspect_err(|_| forget_config(&path))?;
+        let snapshot = Arc::new(ConfigSnapshot::new(signature, values));
+        with_cache(|entries| entries.insert(path, Arc::clone(&snapshot)));
+        Ok(snapshot)
     }
 
     fn parse_file(&self, path: &Path) -> Result<Map<String, Value>> {
@@ -250,11 +244,19 @@ impl ConfigStore {
 
     /// Merges changes into the latest configuration under the same write lock.
     pub fn update(&self, changes: impl IntoIterator<Item = (String, Value)>) -> Result<()> {
+        self.edit(|config| {
+            config.extend(changes);
+            Ok(())
+        })
+    }
+
+    /// Keep read-modify-write operations under the same cross-process lock.
+    pub(crate) fn edit(&self, edit: impl FnOnce(&mut Map<String, Value>) -> Result<()>) -> Result<()> {
         #[cfg(windows)]
         let _lock = crate::platform::sync::NamedMutex::acquire(crate::platform::sync::CONFIG_MUTEX_NAME, 3000)?
             .ok_or_else(|| BatteryTrayError::Invalid("配置文件正被另一个窗口写入，请稍后重试".to_owned()))?;
         let mut config = self.load_strict()?;
-        config.extend(changes);
+        edit(&mut config)?;
         self.write_locked(&mut config)
     }
 
@@ -315,7 +317,7 @@ impl ConfigStore {
 
     /// Reads the low-battery threshold. Missing or invalid values use 20.
     pub fn low_percent(&self) -> u8 {
-        clamp_low_percent(self.load().get("low_percent"))
+        clamp_low_percent(self.snapshot().values.get("low_percent"))
     }
 
     /// Saves the low-battery threshold. `0` turns the reminder off.
@@ -334,7 +336,8 @@ impl ConfigStore {
 
     /// Reads protocol calibration values.
     pub fn calibration(&self) -> Map<String, Value> {
-        self.load()
+        self.snapshot()
+            .values
             .get("calibration")
             .and_then(Value::as_object)
             .cloned()
@@ -345,6 +348,24 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reordering_refreshes_json_and_profiles_together() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = crate::test_support::temp_dir()?;
+        let store = ConfigStore::new(dir.path().to_owned());
+        store.update([("devices".into(), serde_json::json!([{"key":"a","uid":1},{"key":"b","uid":2}]))])?;
+        let initial = store.snapshot();
+        assert_eq!(initial.profiles()[0].key, "a");
+        assert!(Arc::ptr_eq(&initial, &store.snapshot()));
+
+        crate::profiles::move_device(&store, "a", "b")?;
+        let current = store.snapshot();
+        assert_eq!(current.values["devices"][0]["key"], "b");
+        assert_eq!(current.profiles()[0].key, "b");
+        assert_eq!(initial.values["devices"][0]["key"], "a");
+        assert_eq!(initial.profiles()[0].key, "a");
+        Ok(())
+    }
 
     #[test]
     fn interval_handles_bounds_and_bad_values() {
