@@ -22,6 +22,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod release;
+mod types;
+pub(crate) use types::{CandidateState, Command, DeviceDraft, DevicePatch, OpenTarget, PanelState, Receipt};
+
 const NAV_FILE: &str = "ui.nav";
 
 struct Jobs {
@@ -46,6 +50,8 @@ enum JobKind {
     DownloadUpdate {
         url: String,
         tag: String,
+        digest: [u8; 32],
+        size: u64,
     },
 }
 
@@ -122,7 +128,20 @@ impl Session {
         self.host.hwnd = hwnd;
     }
 
-    pub(crate) fn call(&mut self, op: &str, args: Map<String, Value>) -> Value {
+    /// Executes one typed window intention and returns a typed receipt.
+    pub(crate) fn execute(&mut self, command: Command) -> Receipt {
+        let (op, args) = command_parts(command);
+        let value = self.call_legacy(op, args);
+        Receipt::decode(value)
+    }
+
+    /// Polls the currently running typed background job.
+    pub(crate) fn poll(&mut self, id: u64) -> Receipt {
+        let value = self.call_legacy("job", one("job", json!(id)));
+        Receipt::decode(value)
+    }
+
+    fn call_legacy(&mut self, op: &'static str, args: Map<String, Value>) -> Value {
         let value = dispatch(&mut self.host, Call { op: op.to_owned(), args });
         if mutates_state(op) {
             Self::touch(&mut self.host);
@@ -130,8 +149,12 @@ impl Session {
         value
     }
 
-    pub(crate) fn state(&mut self) -> Value {
-        state_value(&mut self.host)
+    pub(crate) fn state(&mut self) -> PanelState {
+        let value = state_value(&mut self.host);
+        serde_json::from_value(value).unwrap_or_else(|error| {
+            crate::diag_err!("界面状态格式不匹配：{error}");
+            PanelState::default()
+        })
     }
 
     pub(crate) fn page(&self) -> &str {
@@ -157,6 +180,83 @@ impl Session {
 
     pub(crate) fn directory(&self) -> &Path {
         self.host.store.directory()
+    }
+}
+
+fn one(key: &str, value: Value) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert(key.to_owned(), value);
+    map
+}
+
+fn args(pairs: &[(&str, Value)]) -> Map<String, Value> {
+    pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect()
+}
+
+fn draft_args(draft: DeviceDraft) -> Map<String, Value> {
+    args(&[
+        ("key", json!(draft.key)),
+        ("name", json!(draft.name)),
+        ("icon", json!(draft.icon)),
+        ("icon_path", json!(draft.icon_path)),
+        ("tray_icon", json!(draft.tray_icon)),
+        ("tray_icon_path", json!(draft.tray_icon_path)),
+        ("enabled", json!(draft.enabled)),
+        ("notify", json!(draft.notify)),
+        ("show_in_tray", json!(draft.show_in_tray)),
+        ("low_percent", json!(draft.low_percent)),
+        ("json", json!(draft.json)),
+        ("evidence", json!(draft.evidence)),
+        ("expected", json!(draft.expected)),
+        ("driver", json!(draft.driver)),
+    ])
+}
+
+/// Translates a typed intention to the legacy worker protocol in one place.
+fn command_parts(command: Command) -> (&'static str, Map<String, Value>) {
+    match command {
+        Command::Refresh => ("refresh", Map::new()),
+        Command::SetInterval(seconds) => ("set_interval", one("seconds", json!(seconds))),
+        Command::SetLow(percent) => ("set_low", one("percent", json!(percent))),
+        Command::SetAutostart(enabled) => ("autostart", one("enabled", json!(enabled))),
+        Command::SetNotify(enabled) => ("set_notify", one("enabled", json!(enabled))),
+        Command::CheckUpdate => ("check_update", Map::new()),
+        Command::DownloadUpdate { url, tag, digest, size } => (
+            "download_update",
+            args(&[
+                ("url", json!(url)),
+                ("tag", json!(tag)),
+                ("digest", json!(digest)),
+                ("size", json!(size)),
+            ]),
+        ),
+        Command::Candidates => ("candidates", Map::new()),
+        Command::Scan { vid, pid } => ("scan", args(&[("vid", json!(vid)), ("pid", json!(pid)), ("kind", json!("scan"))])),
+        Command::Test(draft) => ("test", draft_args(draft)),
+        Command::Prompt(draft) => ("prompt", draft_args(draft)),
+        Command::Save(draft) => ("save", draft_args(draft)),
+        Command::Patch { key, change } => {
+            let mut map = one("key", json!(key));
+            let (field, enabled) = match change {
+                DevicePatch::Enabled(enabled) => ("enabled", enabled),
+                DevicePatch::ShowInTray(enabled) => ("show_in_tray", enabled),
+            };
+            map.insert(field.to_owned(), Value::from(enabled));
+            ("patch", map)
+        }
+        Command::PickIcon => ("pick_icon", Map::new()),
+        Command::Open(target) => (
+            "open",
+            one(
+                "target",
+                json!(match target {
+                    OpenTarget::Project => "project",
+                    OpenTarget::Log => "log",
+                    OpenTarget::Release => "release",
+                }),
+            ),
+        ),
+        Command::Delete(key) => ("delete", one("key", json!(key))),
     }
 }
 
@@ -236,8 +336,8 @@ fn dispatch(host: &mut Host, call: Call) -> Value {
         "autostart" => set_autostart(host, &call.args),
         "set_notify" => set_notify(host, &call.args),
         "set_device_notify" => set_device_notify(host, &call.args),
-        "check_update" => check_update(host),
-        "download_update" => download_update(host, &call.args),
+        "check_update" => release::check_update(host),
+        "download_update" => release::download_update(host, &call.args),
         "open" => open_target(&call.args),
         "caption" => json!({"ok": true}),
         "patch" => patch_device(host, &call.args),
@@ -479,246 +579,6 @@ fn set_device_notify(host: &mut Host, args: &Map<String, Value>) -> Value {
         Ok(()) => ok_state(host, "设备通知已更新。"),
         Err(error) => fail(format!("保存失败：{error}")),
     }
-}
-
-/// Asks GitHub for the newest BatteryTray release and compares it with the
-/// running version. curl.exe ships with Windows, so no new dependency is
-/// pulled in for one request per button press.
-fn check_update(host: &Host) -> Value {
-    spawn_job(host, JobKind::Update)
-}
-
-fn update_result() -> Value {
-    let current = env!("CARGO_PKG_VERSION");
-    let Some(release) = fetch_latest_release() else {
-        return fail("检查更新失败：没读到 release 信息（检查网络）。");
-    };
-    let tag = release.tag;
-    if version_tuple(tag.trim_start_matches('v')) > version_tuple(current) {
-        json!({
-            "ok": true,
-            "hint": format!("发现新版本 {tag}，当前 {current}。"),
-            "new": true,
-            "tag": tag,
-            "asset": release.asset.unwrap_or_else(|| download_url(&tag)),
-            "body": release.body,
-        })
-    } else {
-        json!({
-            "ok": true,
-            "hint": format!("已是最新版本 {current}。"),
-            "new": false,
-        })
-    }
-}
-
-/// Downloads the release asset for a tag to the temp directory and verifies
-/// that something executable-sized landed there.
-fn download_update(host: &Host, args: &Map<String, Value>) -> Value {
-    let url = arg_str(args, "url");
-    let tag = arg_str(args, "tag");
-    if tag.is_empty() || !url.starts_with("https://") || !url.contains("/releases/download/") {
-        return fail("下载地址无效。");
-    }
-    spawn_job(host, JobKind::DownloadUpdate { url, tag })
-}
-
-/// Candidate download URLs for one asset: the canonical github.com URL plus
-/// mirrors that work on slow networks. Path mirrors substitute the host;
-/// proxy mirrors prepend the full github URL.
-fn download_candidates(url: &str) -> Vec<String> {
-    let mut urls = vec![url.to_owned()];
-    let Some(rest) = url.strip_prefix("https://github.com/") else {
-        return urls;
-    };
-    urls.push(format!("https://kkgithub.com/{rest}"));
-    urls.push(format!("https://githubfast.com/{rest}"));
-    urls.push(format!("https://ghfast.top/{url}"));
-    urls.push(format!("https://gh-proxy.com/{url}"));
-    urls
-}
-
-/// Measures throughput of one candidate with a short ranged fetch. Bytes that
-/// land before the deadline count; a dead mirror scores 0.
-fn probe_speed(url: &str) -> f64 {
-    use std::os::windows::process::CommandExt;
-    use std::time::Instant;
-    const NO_WINDOW: u32 = 0x0800_0000;
-    let probe = std::env::temp_dir().join("BatteryTray-speedprobe.tmp");
-    let probe_text = probe.display().to_string();
-    let started = Instant::now();
-    let _probed = std::process::Command::new("curl.exe")
-        .args(["-L", "-s", "--max-time", "5", "-r", "0-262143", "-o", &probe_text, url])
-        .creation_flags(NO_WINDOW)
-        .status()
-        .is_ok();
-    let bytes = fs::metadata(&probe).map(|meta| meta.len()).unwrap_or(0);
-    let _removed = fs::remove_file(&probe).is_ok();
-    let elapsed = started.elapsed().as_secs_f64();
-    if bytes == 0 || elapsed <= 0.0 {
-        return 0.0;
-    }
-    bytes as f64 / elapsed
-}
-
-/// Full download of one candidate. `--speed-limit/--speed-time` abort the
-/// transfer when it crawls below 20 KiB/s for 15 s, so a slow mirror is
-/// abandoned instead of stalling for the whole max-time budget.
-fn download_asset(url: &str, path_text: &str) -> bool {
-    use std::os::windows::process::CommandExt;
-    const NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("curl.exe")
-        .args([
-            "-L",
-            "-s",
-            "--max-time",
-            "300",
-            "--speed-limit",
-            "20480",
-            "--speed-time",
-            "15",
-            "-o",
-            path_text,
-            url,
-        ])
-        .creation_flags(NO_WINDOW)
-        .output();
-    let Ok(output) = output else {
-        return false;
-    };
-    output.status.success()
-}
-
-fn download_update_result(url: &str, tag: &str) -> Value {
-    let version = tag.trim_start_matches('v');
-    let path = std::env::temp_dir().join(format!("BatteryTray-{version}-x64.exe"));
-    let path_text = path.display().to_string();
-    // Probe all candidates in parallel, then download fastest first; any
-    // failed attempt falls through to the next candidate.
-    let mut scored: Vec<(f64, String)> = download_candidates(url)
-        .into_iter()
-        .filter_map(|candidate| std::thread::spawn(move || (probe_speed(&candidate), candidate)).join().ok())
-        .collect();
-    scored.sort_by(|left, right| right.0.total_cmp(&left.0));
-    for (_, candidate) in scored {
-        if !download_asset(&candidate, &path_text) {
-            continue;
-        }
-        let length = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-        if length >= 1_000_000 {
-            return json!({
-                "ok": true,
-                "path": path_text,
-                "message": "下载完成，正在准备替换。",
-            });
-        }
-    }
-    fail("下载新版本失败：所有镜像都太慢或不可用，请检查网络后重试。")
-}
-
-fn version_tuple(text: &str) -> (u64, u64, u64) {
-    let mut parts = [0u64; 3];
-    for (index, item) in text.split('.').take(3).enumerate() {
-        parts[index] = item.trim().parse::<u64>().unwrap_or(0);
-    }
-    (parts[0], parts[1], parts[2])
-}
-
-/// Tries the REST API first; when it is rate-limited or unreachable the
-/// tags feed on github.com (not behind the API rate limit) answers instead.
-struct LatestRelease {
-    tag: String,
-    asset: Option<String>,
-    body: String,
-}
-
-fn release_asset(body: &str, tag: &str) -> Option<String> {
-    let value = serde_json::from_str::<Value>(body).ok()?;
-    let wanted = format!("BatteryTray-{}-x64.exe", tag.trim_start_matches('v'));
-    let assets = value.get("assets")?.as_array()?;
-    for asset in assets {
-        let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
-        let url = asset.get("browser_download_url").and_then(Value::as_str).unwrap_or("");
-        if name.eq_ignore_ascii_case(&wanted) && !url.is_empty() {
-            return Some(url.to_owned());
-        }
-    }
-    assets.iter().find_map(|asset| {
-        let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
-        let url = asset.get("browser_download_url").and_then(Value::as_str).unwrap_or("");
-        (name.to_ascii_lowercase().ends_with(".exe") && !url.is_empty()).then(|| url.to_owned())
-    })
-}
-
-fn download_url(tag: &str) -> String {
-    format!(
-        "https://github.com/NingJuXOX/BatteryTray/releases/download/{tag}/BatteryTray-{}-x64.exe",
-        tag.trim_start_matches('v')
-    )
-}
-
-fn fetch_latest_release() -> Option<LatestRelease> {
-    let body = curl_output("https://api.github.com/repos/NingJuXOX/BatteryTray/releases/latest");
-    if let Some(body) = body {
-        let parsed = serde_json::from_str::<Value>(&body).ok();
-        if let Some(tag) = parsed
-            .as_ref()
-            .and_then(|value| value.get("tag_name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        {
-            let asset = release_asset(&body, &tag);
-            let body = parsed
-                .as_ref()
-                .and_then(|value| value.get("body"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            return Some(LatestRelease { tag, asset, body });
-        }
-    }
-    for base in ["https://github.com", "https://kkgithub.com", "https://githubfast.com"] {
-        let Some(feed) = curl_output(&format!("{base}/NingJuXOX/BatteryTray/tags.atom")) else {
-            continue;
-        };
-        if let Some(title) = feed_tag(&feed) {
-            return Some(LatestRelease { tag: title, asset: None, body: String::new() });
-        }
-    }
-    None
-}
-
-/// Reads the first entry title from a tags feed; titles read like
-/// "BatteryTray v0.7.0", so the tag is the last word.
-fn feed_tag(feed: &str) -> Option<String> {
-    let start = feed.find("<entry>")? + "<entry>".len();
-    let title_start = feed[start..].find("<title>")? + "<title>".len();
-    let title_end = feed[title_start..].find("</title>")?;
-    let title = feed[title_start..title_start + title_end]
-        .trim()
-        .rsplit_once(' ')
-        .map(|(_, tail)| tail)
-        .unwrap_or_default()
-        .to_owned();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title)
-    }
-}
-
-fn curl_output(url: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("curl.exe")
-        .args(["-s", "--max-time", "8", url])
-        .creation_flags(NO_WINDOW)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn open_target(args: &Map<String, Value>) -> Value {
@@ -1088,6 +948,7 @@ fn spawn_test(host: &Host, args: &Map<String, Value>) -> Value {
 }
 
 fn spawn_job(host: &Host, kind: JobKind) -> Value {
+    let hwnd = host.hwnd;
     let mut jobs = lock_jobs(&host.jobs);
     if jobs.running {
         return fail("已有读取在进行，等它结束再试。");
@@ -1105,6 +966,12 @@ fn spawn_job(host: &Host, kind: JobKind) -> Value {
             let mut jobs = lock_jobs(&jobs);
             jobs.running = false;
             jobs.finished.insert(id, value);
+            drop(jobs);
+            // Completion is an event, not a reason for the window to draw for
+            // the whole duration of the job. The 400 ms idle timer is fallback.
+            if hwnd != 0 {
+                let _ = ningora::frame::wake(hwnd);
+            }
         });
     match built {
         Ok(_) => json!({"ok": true, "job": id}),
@@ -1122,8 +989,11 @@ fn run_job(kind: JobKind) -> Value {
         JobKind::Candidates => list_candidates(),
         JobKind::Scan { vid, pid, mi, passive_ms } => crate::device_api::scan(vid, pid, mi, passive_ms),
         JobKind::Test { profile } => run_test(*profile),
-        JobKind::Update => update_result(),
-        JobKind::DownloadUpdate { url, tag } => download_update_result(&url, &tag),
+        // Selecting the settings tab also starts an automatic update check.
+        // Exercise the worker and its wake-up without network access in tests.
+        JobKind::Update if cfg!(test) => json!({"ok": true, "new": false, "hint": "离线测试"}),
+        JobKind::Update => release::update_result(),
+        JobKind::DownloadUpdate { url, tag, digest, size } => release::download_update_result(&url, &tag, &digest, size),
     }
 }
 
@@ -1244,8 +1114,10 @@ fn lock_jobs(jobs: &Mutex<Jobs>) -> std::sync::MutexGuard<'_, Jobs> {
 
 #[cfg(test)]
 mod tests {
-    use super::{download_candidates, download_url, merge_protocol, mutates_state, release_asset, slug, version_tuple};
+    use super::release::{release_asset, version_tuple};
+    use super::{command_parts, merge_protocol, mutates_state, slug, Command, Receipt};
     use crate::profiles::custom_profile;
+    use serde_json::{json, Value};
 
     #[test]
     fn version_tuple_orders_releases() {
@@ -1260,39 +1132,35 @@ mod tests {
             "tag_name": "v0.8.0",
             "assets": [
                 {"name": "notes.txt", "browser_download_url": "https://example/notes.txt"},
-                {"name": "BatteryTray-0.8.0-x64.exe", "browser_download_url": "https://example/BatteryTray-0.8.0-x64.exe"}
+                {"name": "BatteryTray-0.8.0-x64.exe", "browser_download_url": "https://github.com/NingJuXOX/BatteryTray/releases/download/v0.8.0/BatteryTray-0.8.0-x64.exe", "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "size": 12345}
             ]
         }"#;
-        assert_eq!(release_asset(body, "v0.8.0").as_deref(), Some("https://example/BatteryTray-0.8.0-x64.exe"));
-        assert_eq!(
-            download_url("v0.8.0"),
-            "https://github.com/NingJuXOX/BatteryTray/releases/download/v0.8.0/BatteryTray-0.8.0-x64.exe"
-        );
+        assert!(release_asset(body, "v0.8.0").is_some(), "valid release asset was rejected");
+        let Some(asset) = release_asset(body, "v0.8.0") else {
+            return;
+        };
+        assert!(asset.url.ends_with("/BatteryTray-0.8.0-x64.exe"));
+        assert_eq!(asset.size, 12345);
     }
 
     #[test]
-    fn download_candidates_keep_the_canonical_url_and_add_mirrors() {
-        let url = download_url("v0.8.0");
-        let candidates = download_candidates(&url);
-        assert_eq!(candidates[0], url, "github.com must stay first");
-        assert!(
-            candidates
-                .iter()
-                .any(|item| item.starts_with("https://kkgithub.com/NingJuXOX/")),
-            "path mirror missing: {candidates:?}"
+    fn release_asset_without_digest_or_size_cannot_feed_the_updater() {
+        let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let canonical = "https://github.com/NingJuXOX/BatteryTray/releases/download/v0.8.0/BatteryTray-0.8.0-x64.exe";
+        let missing_digest =
+            format!(r#"{{"assets":[{{"name":"BatteryTray-0.8.0-x64.exe","browser_download_url":"{canonical}","size":12345}}]}}"#);
+        let missing_size = format!(
+            r#"{{"assets":[{{"name":"BatteryTray-0.8.0-x64.exe","browser_download_url":"{canonical}","digest":"{digest}"}}]}}"#
         );
-        assert!(
-            candidates
-                .iter()
-                .any(|item| item.starts_with("https://ghfast.top/https://github.com/")),
-            "proxy mirror missing: {candidates:?}"
+        let foreign = format!(
+            r#"{{"assets":[{{"name":"BatteryTray-0.8.0-x64.exe","browser_download_url":"https://example.com/BatteryTray-0.8.0-x64.exe","digest":"{digest}","size":12345}}]}}"#
         );
-    }
-
-    #[test]
-    fn download_candidates_pass_through_foreign_urls() {
-        let foreign = "https://example.com/BatteryTray-0.8.0-x64.exe";
-        assert_eq!(download_candidates(foreign), vec![foreign.to_owned()]);
+        let zero_size = format!(
+            r#"{{"assets":[{{"name":"BatteryTray-0.8.0-x64.exe","browser_download_url":"{canonical}","digest":"{digest}","size":0}}]}}"#
+        );
+        for body in [missing_digest, missing_size, foreign, zero_size] {
+            assert!(release_asset(&body, "v0.8.0").is_none(), "unverifiable asset was accepted: {body}");
+        }
     }
 
     #[test]
@@ -1321,5 +1189,52 @@ mod tests {
         assert!(rejected.is_err(), "{rejected:?}");
         let bad_shape = merge_protocol(&seed, r#"{"match":[]}"#);
         assert!(bad_shape.is_err(), "{bad_shape:?}");
+    }
+
+    #[test]
+    fn typed_state_tolerates_null_overrides_and_decodes_typed_readings() -> Result<(), ()> {
+        let state = serde_json::from_value::<super::PanelState>(json!({
+            "notify_devices": null,
+            "profiles": [{"key": "mouse", "name": "Mouse", "protocol_json": "{}"}],
+            "readings": [{"key": "mouse", "status": "charging", "percent": 73}]
+        }))
+        .map_err(|_| ())?;
+        assert!(state.notify_devices.is_none());
+        assert_eq!(state.readings.first().and_then(|item| item.percent), Some(73));
+        assert_eq!(state.profile("mouse").map(|item| item.enabled), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn typed_commands_translate_at_the_worker_boundary() {
+        let (op, args) = command_parts(Command::Patch { key: "mouse".to_owned(), change: super::DevicePatch::ShowInTray(false) });
+        assert_eq!(op, "patch");
+        assert_eq!(args.get("key").and_then(Value::as_str), Some("mouse"));
+        assert_eq!(args.get("show_in_tray").and_then(Value::as_bool), Some(false));
+        let (op, args) = command_parts(Command::Scan { vid: 0x1234, pid: 0x5678 });
+        assert_eq!(op, "scan");
+        assert_eq!(args.get("vid").and_then(Value::as_u64), Some(0x1234));
+        assert_eq!(args.get("kind").and_then(Value::as_str), Some("scan"));
+    }
+
+    #[test]
+    fn nested_job_receipts_keep_typed_update_and_candidate_data() {
+        let receipt = Receipt::decode(json!({
+            "ok": true, "done": true,
+            "result": {
+                "ok": true, "proved": true, "new": true, "hint": "update", "tag": "v0.8.2",
+                "size": 42, "digest": "abcd", "asset": "https://example.invalid/app.exe",
+                "devices": [{"name": "Mouse", "vid": 4660, "pid": 22136, "auto": true}]
+            }
+        }));
+        assert!(receipt.done);
+        assert!(!receipt.proved, "flags from the result must not leak to its envelope");
+        let Some(result) = receipt.result else {
+            return;
+        };
+        assert!(result.proved && result.new);
+        assert_eq!(result.tag.as_deref(), Some("v0.8.2"));
+        assert_eq!(result.size, 42);
+        assert_eq!(result.devices.first().map(|item| item.pid), Some(22136));
     }
 }

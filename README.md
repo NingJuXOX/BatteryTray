@@ -119,15 +119,41 @@ cargo clippy --all-targets -- -D warnings
 | --- | --- |
 | `src/main.rs` `src/lib.rs` | 入口与模块声明（可测试部分与 Windows 实现分离） |
 | `src/platform/tray.rs` | 托盘循环、菜单、图标、请求轮询 |
-| `src/platform/gui/shell/` `studio.rs` | Win32 + Direct2D + DirectWrite 界面：`mod.rs` 场景与分发，`devices.rs` / `settings.rs` / `connect.rs` 分页 |
+| `src/platform/gui/shell/` `studio.rs` | Direct2D 面板：`shell/` 用 `ningora::ui::View` 重建并分发设备 / 设置 / 接入三页；`studio.rs` 是会话与业务入口，`studio/types.rs` 定义 `PanelState` / `Command` / `Receipt`，`studio/release.rs` 负责带摘要校验的更新下载。`update.rs` 是纯校验与更新包安全规则。 |
 | `src/platform/gui/task.rs` `mod.rs` | 后台任务、DPI 与图标、窗口分发 |
 | `src/platform/hid.rs` `sync.rs` `system.rs` | HID 读写与锁、进程单例、快捷方式与自启 |
 | `src/battery.rs` `descriptor.rs` `candidates.rs` `profiles.rs` `config.rs` | 读数调度与组合传输、标准电量字段模型与纯解析器、候选聚合与自动识别、配置与提示词、原子读写 |
 | `src/protocol.rs` `refresh.rs` `policy.rs` `snapshot.rs` | 协议结构、刷新策略、状态判定、跨进程快照 |
 | `src/icon.rs` `error.rs` `device_api.rs` `log.rs` | 图标、错误类型、命令行接口、诊断日志 |
-| UI 库 | 独立仓库 `NingJuXOX/ningora`：`paint.rs` 绘制与缓存、`widgets.rs` 控件、`anim.rs` 动画轨道、`host.rs` 窗口与帧节拍；展示页在 ningora 仓库 `cargo run --bin ningora-gallery` |
+| UI 库 | 独立仓库 `NingJuXOX/ningora`：`ui/` 声明式布局、控件运行时与受控文本编辑，`paint.rs` 绘制与缓存、`widgets/` 控件、`anim.rs` 动画轨道、`frame.rs` 统一窗口宿主与帧节拍；展示页在 ningora 仓库 `cargo run --bin ningora-gallery` |
 | `assets/app.ico` `build.rs` | 图标资源与 exe 资源段 |
 | `tests/integration.rs` | 集成测试 |
+
+**可访问性与高对比度**：面板声明式的设备、设置、接入三页把最新语义树交给 ningora 的 Windows UI Automation 提供器；宿主导航栏的“设备 / 接入 / 设置”以三个稳定的 TabItem 节点追加到同一树，公开选中状态、实际绘制区域和焦点；`SelectionItem.Select` 转到原有的 `activate → show_page`，`Focus` 在导航项上绘制焦点环。有模态弹窗时只发布模态容器和当前可操作按钮，隐藏背景页面、导航项和旧节点；`Focus` 留在弹窗内，`Click` 只映射到弹窗真实按钮并复用既有 `activate`，背景节点、过期节点和未知请求被拒绝。打开时默认聚焦“取消”，Tab/Shift+Tab 在三/两个按钮间循环，Enter/Space 触发当前按钮，Esc 走原取消路径，其他按键、滚轮和字符输入不会到达被覆盖的页面。关闭后重新发布当前页面与导航树。`Shell::accessibility_action` 将按钮/开关、滑块、受控输入以及上述导航和弹窗请求转回既有处理，不新增旁路业务写入口。宿主把自绘 toast 作为非交互 Status 节点发布：只有存在文本、reveal>0.01 且没有模态遮挡时才进入树，具有稳定 id/key、与绘制相同的窗口 DIP 区域和当前文本；不在键盘焦点顺序，也不接受 Click/Focus。库层给它 polite live 语义，真实通知由宿主周期计时自然撤回。高对比度使用系统 Window/WindowText/Highlight/HighlightText 配色；`WM_SETTINGCHANGE` 会刷新主题。
+
+**已完成的实窗验收（Windows UI Automation）**：`src/platform/gui/shell/live_uia.rs` 的 opt-in 测试让测试进程直接托管生产 `Shell`，每个场景使用独立临时配置，测试构建在后台任务中使用离线更新回执，再由外部 `UIAutomationClient` 查询和操作真实顶层窗口；它不会读取或修改已安装应用的配置。用 `cargo test --lib live_uia_exercises_all_three_migrated_pages -- --ignored --nocapture --test-threads=1` 重跑。本次观测：设备空态读到 5 个节点（含“接入一台”和 3 个导航 TabItem），Invoke 后同窗切到接入页并出现 `new-device`（10 个节点）；设置页读到 34 个节点（文本、受控输入、按钮、复选开关、分隔节点与 3 个导航项），ValuePattern 将刷新间隔 60→90，Invoke 应用后临时配置确实持久化为 90；新设备接入页读到 10 个节点（含启用的 `new-device`）。
+
+**宿主自绘导航栏的真实 UIA 验收**：同一实窗测试仅通过 `SelectionItemPattern.Select`（不模拟鼠标、不发送快捷键）遍历“设备→设置→接入→设备”。起始只选“设备”，`SetFocus` 后该项 `HasKeyboardFocus=True`；系统布置的 3 个节点均为启用的 `ControlType.TabItem`，具名“设备 / 接入 / 设置”，每个节点的 `IsSelected` 在切换前、中、后与当前页面一致。选择“设置”后真实出现 `input-220/222`，选择“接入”后出现 `new-device`，回到“设备”后重新出现“接入一台”；每次均保持同窗，单轮 UIA 测试及其余设备、设置、向导和合成 DPI 场景全部通过。
+
+**两种模态弹窗的语义与实窗验收**：宿主的更新确认和“未读取到电量”确认均把旧式自绘弹窗显式接入同一语义树。容器使用 `AccessibilityRole::Dialog`，共享绘制用的标题/正文，默认焦点在安全的“取消”；更新弹窗公开“取消 / 确定”，保存确认公开“取消 / 再次试读 / 直接保存”，节点的位置与 `widgets::dialog` 的卡片、按钮几何对应。确定性单元测试覆盖了仅三个/四个模态节点、背景与过期节点拒绝、Focus/Invoke、Tab/Shift+Tab 环绕、Enter/Space/Esc、字符与滚轮隔离以及真实绘制按钮的悬停/按下/释放；不调用会下载更新或保存设备的分支。实窗测试在临时 `Session` 上显式打开带假版本号的更新确认（只验证界面，不访问更新服务），外部 UIA 在弹窗期只读到 `dialog-update` 容器和 `dialog-cancel/dialog-confirm` 两个按钮，没有 `input-220`、导航 Tab 或背景 toast；AccessKit 在 Windows 把该角色映射为 `ControlType.Window`，其标准 `WindowPattern.Current.IsModal` 实测为 True。UIA `SetFocus` 使确认按钮的 `HasKeyboardFocus=True`，再聚焦取消也为 True；仅通过 UIA `Invoke` 取消后，真实 `input-220`、三个导航 TabItem 和背景 Status 全部恢复。“未读取到电量”场景直接在临时接入向导的显示设置步打开弹窗。UIA 只读到一个模态窗口和三个按钮，依次对“再次试读”“直接保存”“取消”设置焦点，仅调用“取消”。关闭后设备名 Probe 和导航恢复，临时目录没有生成 config.json。后台回执到达时即使已切换页面，也由活动弹窗独占按钮路由，关闭后拒绝旧按钮。
+
+**刷新间隔与提示事件**　外部 STA 客户端只监听测试窗口的子树，按事件缓存的 AutomationId 区分输入框和提示。连续输入 90 和 120 秒并分别应用，`input-220` 两次发出 `ValueProperty` 变化。第一次新增 `status-toast`，第二次在同一条提示仍可见时替换文案。两次 `LiveRegionChanged` 的缓存名称分别为“间隔已改为 90 秒。”和“间隔已改为 120 秒。”。提示自然消失后计数保持 2，临时配置最终为 120。关闭更新弹窗恢复背景提示时，独立客户端也收到一次事件。
+
+**实时状态边界**：本机 Windows/`.NET` 外部客户端用 `GetCurrentPropertyValue(AutomationElementIdentifiers.LiveSettingProperty)` 读取 Status 时返回 `System.ArgumentException: Unsupported Property.`；所以实窗只确证 StatusBar 角色和真实 `LiveRegionChanged`，不声称外部已读回 polite 属性，该元数据由库/宿主的无窗口测试确认。UIA 客户端需在 toast 出现前已激活提供器；首次激活只发布当时已有子树，不补播首帧已存在的通知，实测主动通知覆盖新增、替换文案和恢复 Status。单独订阅的 `NameProperty` 在本机没有收到回调，不能将实时事件的缓存名称等同于独立属性通知。没有运行 NVDA/Narrator 人工听读。
+
+更深入的同一实窗验收：把设置窗口请求缩到 840×560 物理像素后，窗口被钳制为 1100×800（本次桌面 125% 缩放下的 880×640 DIP 最小尺寸）。底部“检查更新”按钮在滚动前下缘为 1099，已超出窗口下缘 1021；外部 UIA `SetFocus` 后 `HasKeyboardFocus` 从 False 变 True，按钮上缘 1054→942、下缘 987，实际被滚入窗口且仍具名可用。接入向导从“JSON 导入”进入协议步，UIA `ValuePattern.SetValue` 写入 `{"name":"Probe"}` 后读回一致；Invoke“下一步”进入显示设置步（25 个节点，含 `name-input`、图标按钮和 `form-enabled/tray/notify` 复选开关），JSON 名称自动带入为 `Probe`，UIA 改成 `Probe UI` 后读回更新，`form-enabled` 从 On 切换为 Off；Invoke“上一步”回到协议步（5 个节点），协议原文完整保留。没有执行需要真实设备的“试读”或“保存”。
+
+**合成 DPI 消息的宿主验收**：同一实窗测试向窗口发送带有建议矩形的 `WM_DPICHANGED`，不改桌面缩放设置，也不冒充跨显示器切换。起始 UIA 窗口为 1418×997、设置输入框宽 120 高 42；请求 96 DPI 后窗口变为 1136×800，输入框宽 96 高 34，值仍为 `60`；请求恢复原 DPI 后窗口回到 1418×997，输入框回到 120×42，值仍为 `60`，34 个语义节点恢复完整。测试已断言缩放前后控件几何确实改变、恢复后与原值差不超过 2 像素、受控值保留。
+
+**动画节拍与耗时**　运行 `target/release/battery-tray.exe --anim-probe`，无需先启动托盘。静止进度提示由空闲计时器处理到期，任务完成后通过窗口消息唤醒。报告 `target/anim-probe.txt` 保留原有 24 段卡顿判定，另列相邻 EndDraw 的间隔、Shell 绘制（含布局与语义快照）、UIA 发布至 EndDraw 返回的耗时及两段合计，单位为微秒。合计不含等候下一帧和标题栏同步，也无法测量物理屏幕扫描。10 ms 预算统计包含首个非预热帧和跨段间隔，`over_budget` 单独计数，不改变原卡顿退出码。
+
+在本机 Windows 隔离桌面、临时空配置下，系统报告 280 Hz。旧算法将 240 Hz 上限再三分频至 80 Hz，间隔中位数 12.956 ms。现将活动帧率上限设为 144 Hz，四轮 release 测试各 24 段均通过，中位数 7.286–7.325 ms，P95 为 7.767–7.944 ms，共 3496 个间隔中有 8 个超过 10 ms，最长 13.874 ms。注入 40 ms 停顿时检测到 41.2 ms 间隔，退出码为 1。严格逐帧 10 ms 目标仍未达成。
+
+**探针退出码修正**：此前报告打印 `anim-probe exit=0`，但 Node `spawnSync` 观测到实际 Windows 退出码为 2170；同一发布程序的 `--help`、`--version` 均为 0，最小的 Windows 子系统 Rust 进程和调用 `AllocConsole` 的对照进程也都是 0。探针现在在报告和摘要输出已刷新后调用 `TerminateProcess(GetCurrentProcess(), code)`，不再让探针进入会改写状态的原退出路径；具体是哪个退出阶段回调改写未进一步定位。重建后同一 Node 测量返回 `status=0, signal=null`，报告保留 24 段通过和 `anim-probe exit=0`。这项改动只作用于 opt-in 的 `--anim-probe`，不改变正常面板退出。
+
+**真实发布窗口画面检查**：用独立 PowerShell 进程启动 release 探针，按其 PID 与标题定位真正的产品窗口，以 `PrintWindow(..., PW_RENDERFULLCONTENT)` 读取其自然尺寸 **1134×798**；未通过 Win32 强制缩小窗口。实拍可见标题栏、三项侧栏导航、设备页标题/刷新信息与两张设备卡片，卡片和首屏内容边界完整；D2D 内容不是黑帧。该次由 `Process.WaitForExit` 实测 **EXIT=0**、标准输出 **24 段通过**、stderr 为空。采集含个人设备名称/图标的截图仅作一次性验收，不纳入仓库或发布物。此检查不等于真实读屏器、高对比度切换或跨显示器人工验收。
+
+**仍待验收**：当前语义树覆盖三页内容、自绘导航、两种宿主模态弹窗的容器/按钮语义与键盘路径，以及由宿主发布的常规 toast/Status；尚未完整覆盖忙碌进度、独立名称/说明变化等更广泛的主动通知、系统标题栏、文本选区、滚动 pattern 与富文本 UIA pattern。LiveSetting 的客户端可读性与首次激活通知边界见上。NVDA/Narrator 等真实读屏器的人工听读、真实桌面高对比度切换后的截图/听读、真实跨显示器 DPI 切换仍未完成实际验收；最小窗口目前只在本机 125% 缩放下实窗验证，其他缩放比例的完整视觉验收仍需实测。合成 DPI 消息只覆盖宿主重算和缩放恢复，不替代物理屏幕变化时的 Direct2D 目视检查。
 
 项目启用严格 lint：禁止 `unwrap` / `expect` / `panic`，所有 `unsafe` 块必须写安全理由。CI 在 `windows-latest` 上跑 `cargo fmt` / `clippy` / `test` / `build --release`。仓库行尾不统一（早期 CRLF 与后来 LF 混用），改文件前先看 `git ls-files --eol`，按索引行尾写回；`cargo fmt` 会统一成 LF，跑完需恢复。
 

@@ -8,9 +8,12 @@
 mod shell;
 mod studio;
 pub(crate) mod task;
+mod update;
 
 use crate::error::Result;
+use std::io::Write;
 use windows::core::PCWSTR;
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 /// Dispatches the GUI mode selected by command-line arguments.
@@ -47,7 +50,18 @@ fn run_anim_probe() -> Result<()> {
     match studio::run_probe() {
         Ok(code) => {
             println!("anim-probe exit={code}");
-            std::process::exit(code);
+            // Do not lose the exit status while the process tears down graphics and
+            // automation state. The report and summary are already flushed and the
+            // diagnostic has no pending persistence, so terminate this process directly.
+            let status = if let Err(error) = std::io::stdout().flush() {
+                eprintln!("anim-probe flush failed: {error}");
+                1
+            } else {
+                code
+            };
+            // SAFETY: TerminateProcess accepts this process's own pseudo-handle; status is a u32 copy.
+            let _already_exited = unsafe { TerminateProcess(GetCurrentProcess(), status as u32) };
+            std::process::exit(status);
         }
         Err(error) => {
             eprintln!("anim-probe failed: {error}");
