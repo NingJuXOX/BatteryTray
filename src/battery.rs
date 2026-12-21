@@ -412,6 +412,19 @@ impl<B: HidBackend> BatteryReader<B> {
     }
 
     fn read_with_retry(&mut self, profile: &DeviceProfile, interfaces: &[HidInterface]) -> Reading {
+        // Prefer the primary transport deterministically when both are present.
+        // Never try another PID after a failed write, decode or ambiguous match.
+        if profile.alternate_protocol.is_some() && matching_interfaces(profile, interfaces).is_empty() {
+            match profile.alternate() {
+                Ok(Some(mode)) => {
+                    let mut reading = self.read_with_retry(&mode, interfaces);
+                    reading.detail.insert("connection_pid".into(), mode.match_.pid.into());
+                    return reading;
+                }
+                Err(error) => return Reading::new(profile, None, ReadingStatus::Error, error),
+                Ok(None) => {}
+            }
+        }
         let planned = match crate::profiles::query_budget(profile)
             .and_then(|ms| crate::profiles::check_response_identity(profile).map(|_| ms))
         {
@@ -758,6 +771,11 @@ fn select_profiles(profiles: Vec<DeviceProfile>, keys: Option<&[String]>) -> Vec
 /// uses this to hide the icon instead of leaving a dead 「--」 behind.
 pub fn has_matching_interface(profile: &DeviceProfile, interfaces: &[HidInterface]) -> bool {
     !matching_interfaces(profile, interfaces).is_empty()
+        || profile
+            .alternate()
+            .ok()
+            .flatten()
+            .is_some_and(|mode| !matching_interfaces(&mode, interfaces).is_empty())
 }
 
 fn matching_interfaces<'a>(profile: &DeviceProfile, interfaces: &'a [HidInterface]) -> Vec<&'a HidInterface> {
@@ -1669,6 +1687,32 @@ mod tests {
         let history = state.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(history.feature_reads, vec![(Some(6), 0), (Some(6), 6), (Some(6), 4)]);
         assert!(history.feature_writes.is_empty());
+    }
+
+    #[test]
+    fn alternate_pid_uses_one_identity_one_query_and_shared_cache() -> std::result::Result<(), String> {
+        let mut p = exchange_test_profile();
+        let mut alt = p.clone();
+        alt.match_.pid += 1;
+        alt.request.read_report_id = Some(6);
+        alt.response.invalid_raw = vec![99];
+        p.alternate_protocol = Some(crate::profiles::protocol_document(&alt).map_err(|e| e.to_string())?);
+        let primary = test_interface();
+        let backup = HidInterface { product_id: alt.match_.pid, path: "backup".into(), ..primary.clone() };
+        assert!(has_matching_interface(&p, std::slice::from_ref(&backup)));
+        let backend = ScriptedBackend::with_features([Some(vec![0, 0, 0, 75, 0, 0]), Some(vec![0, 0, 0, 99, 0, 0]), None], []);
+        let history = backend.state.clone();
+        let mut reader = BatteryReader::new(backend, ConfigStore::new(std::env::temp_dir()));
+        let fresh = reader.read_with_retry(&p, &[backup.clone(), primary]);
+        assert_eq!(fresh.percent, Some(75));
+        let invalid = reader.read_with_retry(&p, std::slice::from_ref(&backup));
+        assert_eq!(invalid.detail["failure_reason"], "invalid_raw");
+        assert_eq!(invalid.percent, Some(75));
+        let idle = reader.read_with_retry(&p, &[backup]);
+        assert_eq!(idle.key, p.key);
+        assert_eq!((idle.status, idle.percent, idle.updated), (ReadingStatus::Sleeping, Some(75), fresh.updated));
+        assert_eq!(history.lock().map_err(|_| "lock")?.feature_reads, vec![(Some(6), 0), (Some(6), 6), (Some(6), 6)]);
+        Ok(())
     }
 
     #[test]

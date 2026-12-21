@@ -32,7 +32,21 @@ pub fn brand_name(vid: u16) -> &'static str {
         0x0B05 => "ASUS",
         0x1532 => "Razer",
         0x1038 => "SteelSeries",
+        0x1b1c => "Corsair",
         _ => "Other",
+    }
+}
+
+/// Community implementations are cross-checks, never authorization to query.
+pub fn community_reference(vid: u16) -> &'static str {
+    match vid {
+        0x046d => "Solaar https://github.com/pwr-Solaar/Solaar （0x1001 电压不可直接当百分比）",
+        0x1532 => "OpenRazer https://github.com/openrazer/openrazer",
+        0x1038 => "HeadsetControl https://github.com/Sapd/HeadsetControl",
+        0x1b1c => {
+            "ckb-next https://github.com/ckb-next/ckb-next ，耳机另查 HeadsetControl https://github.com/Sapd/HeadsetControl"
+        }
+        _ => "",
     }
 }
 
@@ -49,9 +63,10 @@ pub fn brand_guide(vid: u16, pid: u16) -> Value {
             "不同 Razer 协议类并不共用一份固定报文；未完成型号调用链绑定时不自动发私有查询。电量与充电可能是两条命令，raw/255 的 floor 换算和 90/91 等长度口径须核实，不能只搜电池图标。"),
         0x1038 => (Vec::new(), "按目标耳机和接收器的官方读取路径核对声明的 Feature ID。非零 ID 显式填 request.read_report_id。",
             "请求 ID 与 response.report_id 可以不同，不遍历 ID 或套用其他型号命令。"),
+        0x1b1c => (Vec::new(),"先确认接收器 PID、型号及官方驱动的电量查询，再对照 ckb-next 或 HeadsetControl 的对应型号。","不同连接模式的报文与状态码可能不同，不按品牌套用命令。"),
         _ => (Vec::new(), "先试标准 HID Battery Strength；再依据该型号官方驱动确认传输和解码。", "没有标准字段不代表不支持电量；没有证据时不生成查询字节。"),
     };
-    json!({"brand":brand_name(vid),"sources":sources,"method":method,"limitations":limitation,
+    json!({"brand":brand_name(vid),"sources":sources,"community_reference":community_reference(vid),"method":method,"limitations":limitation,
         "device_types":["mouse","keyboard","headset","gamepad"],
         "gamepad_note":"USB 手柄可能仅暴露 XInput/私有驱动而无可读 HID 电量；此工具不会把其他控制器电量猜配给目标 VID/PID。报告此能力缺口，后续按型号评估系统电池 API。",
         "connection_note":"范围仅 USB 有线与 USB 2.4G 接收器。USB 总线证据不能证明无线终端已连接；Bluetooth 不在自动试读范围。",
@@ -163,6 +178,9 @@ pub fn markdown(report: &Value) -> String {
                 text.push_str("\n\n");
             }
         }
+        if let Some(reference) = guide["community_reference"].as_str().filter(|text| !text.is_empty()) {
+            text.push_str(&format!("社区交叉核对（以目标型号官方证据为准）　{reference}\n\n"));
+        }
         if let Some(sources) = guide["sources"].as_array() {
             for source in sources {
                 text.push_str(&format!("- {}\n", source.as_str().unwrap_or("")));
@@ -201,6 +219,11 @@ pub fn markdown(report: &Value) -> String {
                 attempt["source"]["recipe"].as_str().unwrap_or("unknown"),
                 attempt["candidate_read"]
             ));
+            if let Some(notes) = attempt["warnings"].as_array() {
+                for note in notes.iter().filter_map(Value::as_str) {
+                    text.push_str(&format!("  - 提醒　{note}\n"));
+                }
+            }
             if let Some(check) = attempt.get("freshness_check") {
                 text.push_str(&format!(
                     "  - 新鲜度：{}；解码={}；重复解码={}；查询发送数={}；对照相同={}；查询依赖现象={}\n  - {}\n  - 后续：{}\n",
@@ -338,7 +361,7 @@ mod tests {
     #[test]
     fn vendor_identity_alone_never_triggers_a_private_query() {
         assert_eq!(brand_guide(0x1038, 1)["brand"], "SteelSeries");
-        for vid in [0x046D, 0x0B05, 0x1532, 0x1038] {
+        for vid in [0x046D, 0x0B05, 0x1532, 0x1038, 0x1b1c] {
             assert!(automatic_profiles(&interface(vid, 6934), &ReportIds::default()).is_empty());
         }
         let ids = ReportIds { input: vec![0x10, 0x11], output: vec![0x10], feature: vec![] };

@@ -2,7 +2,6 @@
 //!
 //! `run` opens that window. Device, tray, and snapshot work stays here.
 
-use crate::battery::BatteryReader;
 use crate::config::{clamp_interval, clamp_low_percent, ConfigStore, CONFIG_INTERVAL_MAX, CONFIG_INTERVAL_MIN};
 use crate::error::Result;
 use crate::platform::hid::WindowsHidBackend;
@@ -75,7 +74,7 @@ impl Session {
     pub(crate) fn preview(&self, draft: &DeviceDraft, save: bool) -> std::result::Result<TestPlan, String> {
         let snapshot = self.store.snapshot();
         let p = validated_profile(snapshot.profiles(), draft)?;
-        if save && unchanged_protocol(snapshot.profiles(), &p) {
+        if save && !draft.editing_alternate && unchanged_protocol(snapshot.profiles(), &p) {
             return Ok(TestPlan::Metadata);
         }
         draft.reference_percent()?;
@@ -254,13 +253,25 @@ impl Session {
 
     fn save_device(&mut self, draft: DeviceDraft) -> Outcome {
         let mut profiles = load_profiles(&self.store);
-        let profile = validated_profile(&profiles, &draft).inspect_err(|error| crate::diag_warn!("保存未落盘：{error}"))?;
+        let mut profile = validated_profile(&profiles, &draft).inspect_err(|error| crate::diag_warn!("保存未落盘：{error}"))?;
         let tested = self.tested.take();
-        if profile.enabled && !unchanged_protocol(&profiles, &profile) && tested.as_ref() != Some(&profile) {
+        if (draft.editing_alternate || (profile.enabled && !unchanged_protocol(&profiles, &profile)))
+            && tested.as_ref() != Some(&profile)
+        {
             return Err("设备或协议已变化，请重新试读并确认电量。".into());
         }
         let key = profile.key.clone();
         if let Some(slot) = profiles.iter_mut().find(|item| item.key == key) {
+            if draft.editing_alternate && draft.prefer_alternate {
+                profile.alternate_protocol = Some(protocol_document(slot).map_err(save_error)?);
+            } else if draft.editing_alternate {
+                let doc = protocol_document(&profile).map_err(save_error)?;
+                profile.protocol.clone_from(&slot.protocol);
+                profile.match_.clone_from(&slot.match_);
+                profile.request.clone_from(&slot.request);
+                profile.response.clone_from(&slot.response);
+                profile.alternate_protocol = Some(doc);
+            }
             *slot = profile;
         } else {
             profiles.push(profile);
@@ -462,6 +473,39 @@ impl DeviceDraft {
             .ok_or_else(|| "参考电量请输入 0 到 100 的整数，或留空".into())
     }
 
+    pub(crate) fn warnings(&self) -> Vec<&'static str> {
+        let Ok(value) = serde_json::from_str::<Value>(&self.json) else {
+            return Vec::new();
+        };
+        crate::profiles::import_protocol(&custom_profile("preview", "preview", 1), &value)
+            .map(|p| crate::profiles::protocol_warnings(&p))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn begin_alternate(&mut self, target: Option<&CandidateState>) -> std::result::Result<(), String> {
+        if self.key.is_empty() || self.editing_alternate {
+            return Err("请先选择已保存的设备".into());
+        }
+        let next = if let Some(item) = target {
+            let mut doc: Value = serde_json::from_str(&self.json).map_err(|e| e.to_string())?;
+            let seed: Value = serde_json::from_str(&item.seed_json).map_err(|e| e.to_string())?;
+            if doc["match"]["vid"] != seed["match"]["vid"] || doc["match"]["pid"] == seed["match"]["pid"] {
+                return Err("请选择同一设备另一连接模式的 PID".into());
+            }
+            doc["match"] = seed["match"].clone();
+            serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+        } else if !self.alternate_json.is_empty() {
+            self.alternate_json.clone()
+        } else {
+            return Err("未绑定备用连接".into());
+        };
+        self.seed_json = std::mem::replace(&mut self.json, next);
+        self.reference.clear();
+        self.editing_alternate = true;
+        self.remove_alternate = false;
+        Ok(())
+    }
+
     pub(crate) fn blank(low_percent: u8) -> Self {
         Self {
             icon: "mouse".into(),
@@ -515,6 +559,15 @@ impl DeviceDraft {
             show_in_tray: profile.show_in_tray,
             low_percent: profile.low_percent,
             json,
+            alternate_json: profile
+                .alternate_protocol
+                .as_ref()
+                .filter(|_| editing)
+                .and_then(|doc| serde_json::to_string_pretty(doc).ok())
+                .unwrap_or_default(),
+            editing_alternate: false,
+            prefer_alternate: false,
+            remove_alternate: false,
             reference: String::new(),
             evidence: String::new(),
             seed_json: String::new(),
@@ -634,6 +687,35 @@ fn compose(profiles: &[DeviceProfile], draft: &DeviceDraft) -> std::result::Resu
         };
         merge_protocol(&seed, json_text)?
     };
+    if draft.editing_alternate {
+        let base = existing.ok_or("主设备已变化，请重新选择")?;
+        if json_text.is_empty() || profile.match_.vid != base.match_.vid || profile.match_.pid == base.match_.pid {
+            return Err("备用连接需填写同一 VID、不同 PID 的协议".into());
+        }
+        if profiles.iter().any(|item| {
+            item.key != base.key
+                && item.match_.vid == profile.match_.vid
+                && (item.match_.pid == profile.match_.pid
+                    || item
+                        .alternate()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|alt| alt.match_.pid == profile.match_.pid))
+        }) {
+            return Err("此连接的 PID 已属于其他设备，请先核对设备列表。".into());
+        }
+        if !base.enabled || !draft.enabled {
+            return Err("请先启用主设备，再单独验证备用连接".into());
+        }
+        if protocol_document(base).map_err(save_error)?
+            != serde_json::from_str::<Value>(&draft.seed_json).map_err(|e| e.to_string())?
+        {
+            return Err("主协议已变化，请重新选择设备".into());
+        }
+        profile.alternate_protocol = None;
+    } else if draft.remove_alternate {
+        profile.alternate_protocol = None;
+    }
     profile.name = name;
     profile.icon = accept_icon(draft.icon.trim(), &profile)?;
     if !draft.tray_icon.trim().is_empty() {
@@ -736,10 +818,61 @@ fn list_candidates() -> Outcome {
     Ok(Effect::Candidates(devices))
 }
 
-fn run_test(profile: DeviceProfile, reference: Option<u8>) -> Outcome {
-    let mut reader = BatteryReader::new(WindowsHidBackend::new(), ConfigStore::from_env());
-    let reading = reader.read_profile(&profile);
-    Ok(test_result(&reading, reference))
+fn run_test(mut profile: DeviceProfile, reference: Option<u8>) -> Outcome {
+    // A trial must only validate the exact protocol shown in the editor.
+    profile.alternate_protocol = None;
+    let (reading, evidence) = crate::analysis::wizard_read(WindowsHidBackend::new(), &profile);
+    let mut result = test_result(&reading, reference);
+    if let Effect::Tested { eligible: false, correction, .. } = &mut result {
+        *correction = Some(correction_prompt(&profile, &reading, reference, &evidence)?);
+    }
+    Ok(result)
+}
+
+fn correction_prompt(
+    profile: &DeviceProfile,
+    reading: &crate::protocol::Reading,
+    reference: Option<u8>,
+    evidence: &Value,
+) -> std::result::Result<String, String> {
+    let mut document = protocol_document(profile).map_err(|e| e.to_string())?;
+    if let Some(fields) = document["match"].as_object_mut() {
+        fields.remove("product_contains");
+    }
+    let report = crate::device_api::protocol_probe_result(profile, reading, reference);
+    let mut fields = json!({"protocol_json":document,"trial":evidence});
+    for key in [
+        "status",
+        "expect",
+        "percent",
+        "reference_matches",
+        "failure_reason",
+        "attempts_used",
+        "read_report_id",
+        "read_report_id_source",
+        "feature_len",
+        "warnings",
+    ] {
+        fields[key] = report[key].clone();
+    }
+    for key in ["win32_code", "ignored_reports", "matched", "valid", "battery_raw"] {
+        if let Some(value) = reading.detail.get(key) {
+            fields[key] = value.clone();
+        }
+    }
+    // Avoid free-form OS errors, paths and protocol fields not intended for sharing.
+    let hint = match report["failure_reason"].as_str() {
+        Some("invalid_status") => "请核对成功码和忙、离线规则，不把通用失败一律判为休眠。",
+        Some("invalid_raw") => "原值命中排除列表，请核实设备在线和该型号的哨兵值定义。",
+        Some("short_response") => "响应长度不足，核对 Report ID、读长度与完整报告偏移。",
+        Some("transport_error") => "先排查系统错误码、接口和报文长度，勿放宽响应校验。",
+        _ if report["reference_matches"] == false && report["decoded_read"] == true => {
+            "读数偏离参考电量，请核对响应来源、偏移、倍率和取整。"
+        }
+        _ if report["failure_reason"].is_null() => "请核对接口选择、连接状态、访问权限和报告身份。",
+        _ => report["revise"].as_str().unwrap_or_default(),
+    };
+    Ok(format!("请根据本次 BatteryTray 试读纠正协议。{hint}\n仅按目标型号官方只读查询证据修订，保留身份校验。不得遍历命令或写配置。证据不足时说明还需什么。证据充分时只返回 protocol、match、request、response 组成的单个 JSON。产品字符串条件已省略，请提醒用户保留本地限定。未记录的输入不可猜测。\n{fields}"))
 }
 
 fn test_result(reading: &crate::protocol::Reading, reference: Option<u8>) -> Effect {
@@ -758,7 +891,7 @@ fn test_result(reading: &crate::protocol::Reading, reference: Option<u8>) -> Eff
         _ if !reading.message.is_empty() => reading.message.clone(),
         _ => reading.line(),
     };
-    Effect::Tested { line, eligible: decoded && close }
+    Effect::Tested { line, eligible: decoded && close, correction: None }
 }
 
 #[cfg(test)]
@@ -869,7 +1002,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         session.worker = Some(receiver);
         assert!(session.poll().is_none());
-        sender.send(Ok(Effect::Tested { line: "done".into(), eligible: true }))?;
+        sender.send(Ok(Effect::Tested { line: "done".into(), eligible: true, correction: None }))?;
         assert!(session.execute(Command::CheckUpdate).is_err());
         assert!(matches!(session.poll(), Some(Ok(Effect::Tested { eligible: true, .. }))));
         assert!(!session.busy() && session.poll().is_none());
@@ -992,6 +1125,55 @@ mod tests {
     }
 
     #[test]
+    fn reuse_requires_new_trial_and_preserves_local_identity() -> std::result::Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut session = session(&dir);
+        let p = crate::profiles::sample_profiles().remove(0);
+        save_profiles(&session.store, std::slice::from_ref(&p))?;
+        let mut target = p.clone();
+        target.match_.pid += 1;
+        target.match_.feature_len = 91;
+        let candidate = CandidateState { seed_json: protocol_document(&target)?.to_string(), ..Default::default() };
+        let mut draft = DeviceDraft::from_profile(&p, true, true);
+        draft.begin_alternate(Some(&candidate))?;
+        assert!(session.execute(Command::Save(draft.clone())).is_err());
+        assert!(matches!(session.preview(&draft, true)?, TestPlan::Confirm(_)));
+        session.tested = Some(validated_profile(&load_profiles(&session.store), &draft)?);
+        session.execute(Command::Save(draft))?;
+        let devices = load_profiles(&session.store);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].key, p.key);
+        assert_eq!(devices[0].match_, p.match_);
+        assert_eq!(devices[0].alternate()?.ok_or("alternate missing")?.match_, target.match_);
+        assert!(protocol_document(&devices[0])?.get("alternate_protocol").is_none());
+        let mut draft = DeviceDraft::from_profile(&devices[0], true, true);
+        draft.begin_alternate(None)?;
+        draft.prefer_alternate = true;
+        session.tested = Some(validated_profile(&devices, &draft)?);
+        session.execute(Command::Save(draft))?;
+        let devices = load_profiles(&session.store);
+        assert_eq!(devices[0].match_, target.match_);
+        assert_eq!(devices[0].alternate()?.ok_or("original missing")?.match_, p.match_);
+        let mut unlink = DeviceDraft::from_profile(&devices[0], true, true);
+        unlink.remove_alternate = true;
+        session.execute(Command::Save(unlink))?;
+        assert!(load_profiles(&session.store)[0].alternate_protocol.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn correction_reports_reference_mismatch_and_excludes_local_identifiers() -> std::result::Result<(), String> {
+        let mut p = crate::profiles::sample_profiles().remove(0);
+        p.match_.product_contains = "private serial".into();
+        let mut reading = crate::protocol::Reading::new(&p, Some(2), ReadingStatus::Ok, "private device path");
+        reading.detail.insert("raw".into(), "unrelated input".into());
+        let text = correction_prompt(&p, &reading, Some(75), &json!({"wire":[{"hex":"01 02 03"}]}))?;
+        assert!(text.contains("参考电量") && text.contains("01 02 03") && text.contains("75"));
+        assert!(!text.contains("private") && !text.contains("unrelated"));
+        Ok(())
+    }
+
+    #[test]
     fn references_cache_and_confirmation_gate_enabled_saves() -> std::result::Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let mut session = session(&dir);
@@ -1024,7 +1206,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         session.pending_test = Some(tested);
         session.worker = Some(rx);
-        tx.send(Ok(Effect::Tested { line: "75%".into(), eligible: true }))?;
+        tx.send(Ok(Effect::Tested { line: "75%".into(), eligible: true, correction: None }))?;
         assert!(matches!(session.poll(), Some(Ok(Effect::Tested { eligible: true, .. }))));
         assert!(matches!(session.execute(Command::Save(enable))?, Effect::Saved));
         assert!(load_profiles(&session.store)[0].enabled);

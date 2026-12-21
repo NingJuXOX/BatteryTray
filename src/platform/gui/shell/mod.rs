@@ -77,6 +77,11 @@ const ID_UPDATE_CANCEL: u32 = 235;
 const ID_UPDATE_PLATE: u32 = 236;
 const ID_METHOD_AI: u32 = 300;
 const ID_METHOD_JSON: u32 = 301;
+const ID_REUSE: u32 = 302;
+const ID_MODE: u32 = 303;
+const ID_PREFER: u32 = 306;
+const ID_UNLINK: u32 = 304;
+const ID_CORRECTION: u32 = 305;
 const ID_SCAN: u32 = 310;
 const ID_NEXT: u32 = 311;
 const ID_BACK: u32 = 312;
@@ -164,6 +169,9 @@ pub(crate) struct Shell {
     pick: usize,
     scan_request: u64,
     save_draft: Option<DeviceDraft>,
+    trial_draft: Option<DeviceDraft>,
+    correction: Option<String>,
+    protocol_notes: Vec<&'static str>,
     review_text: String,
     delete_key: Option<String>,
     hits: Vec<Hot>,
@@ -244,6 +252,9 @@ impl Shell {
             pick: 0,
             scan_request: 0,
             save_draft: None,
+            trial_draft: None,
+            correction: None,
+            protocol_notes: Vec::new(),
             review_text: String::new(),
             delete_key: None,
             hits: Vec::new(),
@@ -312,7 +323,52 @@ impl Shell {
             .and_then(|key| self.state.cards.iter().find(|c| c.device.key == key));
         self.draft = selected.map_or_else(|| DeviceDraft::blank(self.state.low), |c| c.device.clone());
         self.step = if selected.is_some() { 2 } else { 0 };
+        self.protocol_changed();
         self.name_auto = false;
+    }
+
+    fn protocol_changed(&mut self) {
+        self.trial_draft = None;
+        self.correction = None;
+        self.protocol_notes = self.draft.warnings();
+    }
+
+    fn switch_connection(&mut self, reuse: bool) {
+        if self.session.busy() {
+            self.raise_toast("请等待当前读取结束。");
+            return;
+        }
+        if self.draft.editing_alternate {
+            self.draft.json = std::mem::take(&mut self.draft.seed_json);
+            self.draft.editing_alternate = false;
+            self.draft.prefer_alternate = false;
+            self.draft.reference.clear();
+        } else {
+            if !self
+                .state
+                .cards
+                .iter()
+                .any(|c| c.device.key == self.draft.key && c.device.json == self.draft.json)
+            {
+                self.raise_toast("请先保存主协议的修改。");
+                return;
+            }
+            let target = if reuse {
+                let Some(candidate) = self.candidates.get(self.pick) else {
+                    self.raise_toast("请先选择备用连接。");
+                    return;
+                };
+                Some(candidate)
+            } else {
+                None
+            };
+            if let Err(e) = self.draft.begin_alternate(target) {
+                self.raise_toast(&e);
+                return;
+            }
+        }
+        self.step = 2;
+        self.protocol_changed();
     }
 
     fn raise_toast(&mut self, message: &str) {
@@ -543,6 +599,8 @@ impl Shell {
         if self.session.busy() {
             return;
         }
+        self.correction = None;
+        self.trial_draft = Some(draft.clone());
         self.call(Command::Test { draft: draft.clone(), confirmed });
         self.save_draft = (save && self.session.busy()).then_some(draft);
     }
@@ -551,6 +609,10 @@ impl Shell {
         let Some(draft) = self.save_draft.take() else { return };
         if draft != self.draft {
             self.raise_toast("设备信息已变化，请重新保存。");
+            return;
+        }
+        if !eligible && draft.editing_alternate {
+            self.raise_toast("备用连接试读未通过，主协议已保留。可复制纠错提示词。");
             return;
         }
         self.save_draft = Some(draft);
@@ -585,7 +647,7 @@ impl Shell {
                     "已停用保存，启用时请重新试读。"
                 });
                 self.show_page("devices");
-                self.sync_state(false);
+                self.sync_state(true);
             }
             Ok(Effect::Prompt(text)) => {
                 self.raise_toast(if clipboard::copy(&text) {
@@ -603,7 +665,14 @@ impl Shell {
                     self.draft.icon_path = path;
                 }
             }
-            Ok(Effect::Candidates(devices)) => self.candidates = devices,
+            Ok(Effect::Candidates(mut devices)) => {
+                if self.session.focus().is_some() && self.step == 1 {
+                    let target = serde_json::from_str::<Value>(&self.draft.json).unwrap_or_default();
+                    devices.retain(|item| target["match"]["vid"] == item.vid && target["match"]["pid"] != item.pid);
+                }
+                self.pick = 0;
+                self.candidates = devices;
+            }
             Ok(Effect::Scanned { request_id, evidence }) => {
                 if request_id == self.scan_request {
                     self.draft.evidence.push('\n');
@@ -611,7 +680,9 @@ impl Shell {
                     self.raise_toast("设备证据已更新，可以复制提示词。");
                 }
             }
-            Ok(Effect::Tested { line, eligible }) => {
+            Ok(Effect::Tested { line, eligible, correction }) => {
+                self.correction = correction.filter(|_| self.trial_draft.as_ref() == Some(&self.draft));
+                self.trial_draft = None;
                 if self.save_draft.is_some() {
                     self.review_text = line;
                 } else {
@@ -720,8 +791,14 @@ impl Shell {
                 self.draft.name = value;
                 self.name_auto = false;
             }
-            UiMessage::Text(ID_REFERENCE, value) => self.draft.reference = value,
-            UiMessage::Text(ID_PROTOCOL, value) => self.draft.json = value,
+            UiMessage::Text(ID_REFERENCE, value) => {
+                self.draft.reference = value;
+                self.protocol_changed();
+            }
+            UiMessage::Text(ID_PROTOCOL, value) => {
+                self.draft.json = value;
+                self.protocol_changed();
+            }
             UiMessage::Text(ID_INTERVAL, value) => self.interval_text = value,
             UiMessage::Text(ID_LOW, value) => self.low_text = value,
             UiMessage::Text(ID_ACCENT_HEX, value) if value.chars().count() <= 6 => {
@@ -788,6 +865,11 @@ impl Shell {
                     ID_ADD
                         | ID_METHOD_AI
                         | ID_METHOD_JSON
+                        | ID_CORRECTION
+                        | ID_REUSE
+                        | ID_MODE
+                        | ID_UNLINK
+                        | ID_PREFER
                         | ID_SCAN
                         | ID_NEXT
                         | ID_BACK
@@ -873,6 +955,37 @@ impl Shell {
                     self.show_page("devices");
                 }
             }
+            ID_CORRECTION => {
+                if let Some(text) = self.correction.clone() {
+                    self.apply_result(Ok(Effect::Prompt(text)))
+                }
+            }
+            ID_REUSE if self.session.focus().is_some() && !self.draft.editing_alternate => {
+                if self.session.busy() {
+                    self.raise_toast("请等待当前读取结束。");
+                    return;
+                }
+                self.step = 1;
+                self.candidates.clear();
+                self.call(Command::Candidates);
+            }
+            ID_MODE if self.session.focus().is_some() => self.switch_connection(false),
+            ID_PREFER if self.draft.editing_alternate => {
+                self.draft.prefer_alternate = !self.draft.prefer_alternate;
+                self.raise_toast(if self.draft.prefer_alternate {
+                    "确认保存后优先使用此连接。"
+                } else {
+                    "已恢复主连接优先。"
+                });
+            }
+            ID_UNLINK if self.session.focus().is_some() && !self.draft.editing_alternate => {
+                self.draft.remove_alternate = !self.draft.remove_alternate;
+                self.raise_toast(if self.draft.remove_alternate {
+                    "保存后移除备用连接。"
+                } else {
+                    "已撤销移除。"
+                });
+            }
             ID_METHOD_AI => {
                 self.scan_request = self.scan_request.wrapping_add(1);
                 self.draft.seed_json.clear();
@@ -889,6 +1002,7 @@ impl Shell {
                 self.step = 2;
             }
             ID_SCAN => self.call(Command::Candidates),
+            ID_NEXT if self.session.focus().is_some() && self.step == 1 => self.switch_connection(true),
             ID_NEXT => {
                 if self.step == 1 {
                     self.accept_pick();
@@ -899,6 +1013,7 @@ impl Shell {
                 }
                 self.step = self.step.saturating_add(1).min(3);
             }
+            ID_BACK if self.session.focus().is_some() => self.step = 2,
             ID_BACK => {
                 self.step = match self.step {
                     1 => 0,
@@ -915,6 +1030,10 @@ impl Shell {
             }
             ID_TEST => {
                 self.adopt_json_name();
+                if self.draft.key.is_empty() && self.draft.name.trim().is_empty() && !self.draft.json.trim().is_empty() {
+                    self.draft.name = "新设备".into();
+                    self.name_auto = true;
+                }
                 let draft = self.draft.clone();
                 self.prepare_test(draft, false);
             }
@@ -1031,6 +1150,7 @@ impl Shell {
         }
         self.draft.seed_json = item.seed_json.clone();
         self.draft.evidence = evidence;
+        self.protocol_changed();
         self.scan_request = self.scan_request.wrapping_add(1);
         // The protocol box stays empty until the user pastes their own JSON;
         // the 提示词 button covers the "I need a starting point" case.
@@ -1117,11 +1237,22 @@ impl Shell {
             "settings" => "外观和电量动效仅保存在这台电脑上。".to_owned(),
             "connect" => {
                 if self.session.focus().is_some() {
-                    "修改协议或重新启用时，需试读并确认电量。".to_owned()
+                    if self.step == 1 {
+                        "选择同一设备的另一种连接模式。请核对型号和 PID。"
+                    } else if self.draft.editing_alternate {
+                        "正在编辑备用连接。确认后单独保存，返回主连接会放弃本次更改。"
+                    } else if self.draft.remove_alternate {
+                        "保存后将移除备用连接，主连接保持不变。"
+                    } else if self.draft.alternate_json.is_empty() {
+                        "可将已验证的协议复用到同一设备的另一种连接模式。"
+                    } else {
+                        "已绑定备用连接。两种连接同时存在时优先使用主连接。"
+                    }
+                    .to_owned()
                 } else {
                     match self.step {
                         0 => "先选择一种导入方式。两种方式都会验证设备是否真的能读出电量。",
-                        1 => "列表每 2 秒自动刷新，可以插拔设备确认；选中后点「下一步」。",
+                        1 => "插拔设备后点「刷新」核对列表，选中后点「下一步」。",
                         2 => {
                             if self.method == "ai" {
                                 "复制提示词交给 AI，或直接粘贴协议 JSON。可以先试读，再进入下一步。"
@@ -1565,7 +1696,9 @@ impl Scene for Shell {
         if handled || vk != 0x1B {
             return handled;
         }
-        if self.session.page() == "connect" && self.session.focus().is_none() && self.step > 0 {
+        if self.session.page() == "connect" && self.session.focus().is_some() && self.step == 1 {
+            self.step = 2;
+        } else if self.session.page() == "connect" && self.session.focus().is_none() && self.step > 0 {
             self.step -= 1;
         } else if self.session.page() != "devices" {
             self.show_page("devices");

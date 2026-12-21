@@ -510,6 +510,7 @@ fn apply_with_reader(
             "uid": profile.uid,
             "protocol": profile.protocol,
             "warning": crate::profiles::identity_warning(&profile),
+            "warnings": crate::profiles::protocol_warnings(&profile),
         }));
         match existing {
             Some(index) => profiles[index] = profile,
@@ -534,6 +535,10 @@ fn apply_with_reader(
         .filter_map(|item| item.get("key").and_then(Value::as_str))
         .filter_map(|key| profiles.iter().find(|profile| profile.key == key))
         .cloned()
+        .map(|mut p| {
+            p.alternate_protocol = None;
+            p
+        })
         .collect::<Vec<_>>();
     let results = read(&wanted);
     let passed = results.len() == wanted.len() && results.iter().all(crate::analysis::decoded_reading);
@@ -551,7 +556,7 @@ fn apply_with_reader(
         })
         .collect::<Vec<_>>();
     if !passed {
-        return json!({"ok":false,"config_written":false,"dry_run":dry_run,"test_readings":readings,"error":"有设备未通过试读，本批次未写入"});
+        return json!({"ok":false,"config_written":false,"dry_run":dry_run,"test_readings":readings,"applied":applied,"error":"有设备未通过试读，本批次未写入"});
     }
     if !dry_run {
         if load_profiles(store) != previous {
@@ -620,7 +625,7 @@ fn try_protocol_json(text: &str, expect: Option<u8>, confirm_query: bool) -> Val
     protocol_probe_result(&profile, &reading, expect)
 }
 
-fn protocol_probe_result(
+pub(crate) fn protocol_probe_result(
     profile: &crate::profiles::DeviceProfile,
     reading: &crate::protocol::Reading,
     expect: Option<u8>,
@@ -671,6 +676,7 @@ fn protocol_probe_result(
         "needs_user_freshness_check": decoded && close && check["freshness_verified"]!=true,
         "retry_recommended": !decoded && reading.status==crate::protocol::ReadingStatus::Busy,
         "warning":crate::profiles::identity_warning(profile),
+        "warnings":crate::profiles::protocol_warnings(profile),
         "read_len_scope":"feature",
         "read_report_id":selector,
         "read_report_id_source":reading.detail.get("read_report_id_source"),

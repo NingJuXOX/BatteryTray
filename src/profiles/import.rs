@@ -27,6 +27,7 @@ pub(crate) fn last_response_offset(p: &DeviceProfile) -> i32 {
                 .iter()
                 .chain(&r.busy_bytes)
                 .chain(&r.offline_bytes)
+                .chain(r.offline_any.iter().flatten())
                 .map(|rule| rule.offset)
                 .max()
                 .unwrap_or(-1),
@@ -77,6 +78,47 @@ pub fn identity_warning(p: &DeviceProfile) -> Option<&'static str> {
     Some("响应身份校验较弱，通知包可能被误读。请按响应证据用 match_bytes 匹配命令和子命令，勿照抄请求。")
 }
 
+/// Nonblocking advice shared by the editor, CLI and failure report.
+pub fn protocol_warnings(p: &DeviceProfile) -> Vec<&'static str> {
+    if p.protocol == "logitech_hidpp" {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    if identity_warning(p).is_some() {
+        notes.push("响应身份校验较弱，请用 match_bytes 核对命令和子命令。");
+    }
+    let r = &p.response;
+    if r.match_bytes.iter().any(|id| {
+        id.offset == r.valid_offset && r.valid_equals >= 0
+            || r.busy_bytes
+                .iter()
+                .chain(&r.offline_bytes)
+                .chain(r.offline_any.iter().flatten())
+                .any(|state| id.offset == state.offset && id.mask & state.mask != 0)
+    }) {
+        notes.push("身份与状态检查共用字节，请核对掩码，避免过滤忙或离线响应。");
+    }
+    let width = if r.battery_bytes == 1 { 255u16 } else { 65535 };
+    let mask = if r.battery_mask == 0 { width } else { width & r.battery_mask };
+    let max = mask >> r.battery_shift.min(15);
+    let scaled = f64::from(max) * r.battery_scale + f64::from(r.battery_adjust);
+    let upper = if r.battery_round == "floor" {
+        scaled.floor()
+    } else {
+        scaled.round()
+    };
+    if (r.battery_scale != 1.0 || r.battery_adjust != 0) && upper > 100.0 {
+        notes.push("按字段位宽换算可能超过 100%，请核对实际范围、掩码和比例。");
+    }
+    if matches!(transfer_modes(p).1, "feature" | "both") && p.request.read_report_id.is_none() && r.report_id < 0 {
+        notes.push("GetFeature 默认请求 ID 0，请核对设备声明的 Feature ID。");
+    }
+    if p.match_.vid == 0x1532 && matches!(p.match_.pid, 0x00be | 0x00bf) {
+        notes.push("有线 00BE 和接收器 00BF 需分别验证，可复用协议。");
+    }
+    notes
+}
+
 // Two conjunctions are mutually exclusive iff they disagree on a shared bit.
 fn conflict(a: &[ResponseByteMatch], b: &[ResponseByteMatch]) -> bool {
     a.iter().any(|x| {
@@ -86,11 +128,21 @@ fn conflict(a: &[ResponseByteMatch], b: &[ResponseByteMatch]) -> bool {
 }
 
 fn check_patterns(r: &ResponseConfig) -> std::result::Result<(), String> {
+    let max_raw = if r.battery_bytes == 1 { 255 } else { 65535 };
+    if r.invalid_raw.len() > 32 || r.invalid_raw.iter().any(|v| !(0..=max_raw).contains(v)) {
+        return Err(format!("invalid_raw 最多 32 项，原值必须在 0..={max_raw}"));
+    }
+    if r.offline_any.len() > 16 || r.offline_any.iter().any(Vec::is_empty) {
+        return Err("offline_any 最多 16 组非空规则，offline_bytes 中仅一项可用 values（1–16 个值）替代 value".into());
+    }
     for (name, rules) in [
         ("match_bytes", &r.match_bytes),
         ("busy_bytes", &r.busy_bytes),
         ("offline_bytes", &r.offline_bytes),
-    ] {
+    ]
+    .into_iter()
+    .chain(r.offline_any.iter().map(|g| ("offline_any", g)))
+    {
         if rules.len() > 32
             || rules.iter().any(|rule| {
                 !(0..=1023).contains(&rule.offset)
@@ -112,10 +164,17 @@ fn check_patterns(r: &ResponseConfig) -> std::result::Result<(), String> {
             ));
         }
     }
-    if (!r.busy_bytes.is_empty() || !r.offline_bytes.is_empty()) && r.report_id < 0 && r.match_bytes.is_empty() {
+    if (!r.busy_bytes.is_empty() || !r.offline_bytes.is_empty() || !r.offline_any.is_empty())
+        && r.report_id < 0
+        && r.match_bytes.is_empty()
+    {
         return Err("配置 busy_bytes 或 offline_bytes 前请用 report_id 或 match_bytes 确认响应身份".into());
     }
-    if !r.busy_bytes.is_empty() && !r.offline_bytes.is_empty() && !conflict(&r.busy_bytes, &r.offline_bytes) {
+    if !r.busy_bytes.is_empty()
+        && std::iter::once(&r.offline_bytes)
+            .chain(&r.offline_any)
+            .any(|g| !g.is_empty() && !conflict(&r.busy_bytes, g))
+    {
         return Err("busy_bytes 和 offline_bytes 可能同时匹配，请设置互斥条件".into());
     }
     Ok(())
@@ -146,6 +205,9 @@ pub(crate) fn check_response_identity(p: &DeviceProfile) -> std::result::Result<
 /// Reject malformed fields before normalize_profile can clamp them or widen a target.
 pub(crate) fn check_import(value: &Value) -> std::result::Result<(), String> {
     let obj = value.as_object().ok_or("协议 JSON 顶层必须是对象")?;
+    if obj.contains_key("alternate_protocol") {
+        return Err("备用连接请在设备编辑页单独试读并绑定，不能随协议导入".into());
+    }
     let protocol = obj
         .get("protocol")
         .and_then(Value::as_str)
@@ -374,6 +436,62 @@ mod tests {
         v["match"]["input_len"] = json!(64);
         let p = import_protocol(&seed, &v)?;
         assert!(validate_profile(&p).iter().any(|e| e.contains("64")));
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_offline_codes_and_sentinels_are_explicit_and_roundtrip() -> std::result::Result<(), String> {
+        use crate::protocol::{decode_generic_response, ReadingStatus};
+        let seed = custom_profile("test", "Test", 1);
+        let mut v = candidate();
+        v["response"] = json!({"battery_offset":3,"report_id":0,"match_bytes":[{"offset":2,"value":7}],
+            "valid_offset":1,"valid_equals":2,"busy_bytes":[{"offset":1,"value":1}],
+            "offline_bytes":[{"offset":1,"values":[3,4]},{"offset":2,"value":7}],
+            "invalid_raw":[255],"battery_scale":100.0/255.0,"battery_round":"floor"});
+        let p = import_protocol(&seed, &v)?;
+        let exported = protocol_document(&p).map_err(|e| e.to_string())?;
+        assert_eq!(import_protocol(&seed, &exported)?.response, p.response);
+        for status in [3, 4] {
+            assert_eq!(decode_generic_response(&p, &[0, status, 7]).status, ReadingStatus::Offline);
+            assert_eq!(decode_generic_response(&p, &[0, status, 8]).status, ReadingStatus::Error);
+        }
+        assert_eq!(decode_generic_response(&p, &[0, 2, 7, 255]).detail["failure_reason"], "invalid_raw");
+        assert_eq!(decode_generic_response(&p, &[0, 2, 7, 0]).percent, Some(0));
+        assert_eq!(decode_generic_response(&p, &[0, 2, 7, 193]).percent, Some(75));
+        let mut no_sentinel = p.clone();
+        no_sentinel.response.invalid_raw.clear();
+        assert_eq!(decode_generic_response(&no_sentinel, &[0, 2, 7, 255]).percent, Some(100));
+        for bad in [json!([]), json!([1, 3]), json!([256]), json!(null), json!([3, "bad"])] {
+            let mut invalid = v.clone();
+            invalid["response"]["offline_bytes"][0]["values"] = bad;
+            assert!(import_protocol(&seed, &invalid).is_err());
+        }
+        for bad in [json!([-1]), json!([256]), json!(false), json!(null)] {
+            v["response"]["invalid_raw"] = bad;
+            assert!(import_protocol(&seed, &v).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn advice_is_nonblocking_and_accounts_for_masked_ranges() -> std::result::Result<(), String> {
+        let seed = custom_profile("test", "Test", 1);
+        let mut v = candidate();
+        v["response"]["match_bytes"] = json!([{"offset":1,"value":18}]);
+        v["response"]["battery_scale"] = json!(2);
+        let mut p = import_protocol(&seed, &v)?;
+        assert!(validate_profile(&p).is_empty());
+        let notes = protocol_warnings(&p).join(" ");
+        assert!(notes.contains("身份与状态") && notes.contains("100%"));
+        p.response.battery_mask = 31;
+        assert!(!protocol_warnings(&p).join(" ").contains("100%"));
+        p.response.battery_scale = 3.25;
+        p.response.battery_round = "round".into();
+        assert!(protocol_warnings(&p).join(" ").contains("100%"));
+        p.response.battery_round = "floor".into();
+        assert!(!protocol_warnings(&p).join(" ").contains("100%"));
+        v["alternate_protocol"] = candidate();
+        assert!(import_protocol(&seed, &v).is_err());
         Ok(())
     }
 

@@ -20,7 +20,7 @@ pub(crate) use import::{check_import, private_query};
 pub(crate) use import::{
     check_response_identity, exchange_attempts, last_response_offset, query_budget, transfer_modes, QUERY_BUDGET_MS,
 };
-pub use import::{identity_warning, import_protocol};
+pub use import::{identity_warning, import_protocol, protocol_warnings};
 
 /// Current device-list schema version.
 pub const DEVICES_VERSION: u64 = 1;
@@ -186,6 +186,12 @@ pub struct ResponseConfig {
     pub busy_bytes: Vec<ResponseByteMatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub offline_bytes: Vec<ResponseByteMatch>,
+    /// Alternative conjunctions, any one of which proves offline status.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub offline_any: Vec<Vec<ResponseByteMatch>>,
+    /// Sentinel values after mask and shift, before scaling.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub invalid_raw: Vec<i32>,
     /// Optional valid-flag offset; -1 disables it.
     pub valid_offset: i32,
     /// Expected valid byte; -1 disables the check.
@@ -218,6 +224,8 @@ impl Default for ResponseConfig {
             match_bytes: Vec::new(),
             busy_bytes: Vec::new(),
             offline_bytes: Vec::new(),
+            offline_any: Vec::new(),
+            invalid_raw: Vec::new(),
             valid_offset: -1,
             valid_equals: -1,
             online_offset: -1,
@@ -265,12 +273,32 @@ pub struct DeviceProfile {
     pub request: RequestConfig,
     /// Response settings.
     pub response: ResponseConfig,
+    /// Locally verified alternate transport, never included in a shared protocol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alternate_protocol: Option<Value>,
     /// Unknown top-level fields preserved for forward compatibility.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
 
 impl DeviceProfile {
+    /// Only one additional, independently validated PID can share this identity.
+    pub fn alternate(&self) -> std::result::Result<Option<Self>, String> {
+        let Some(doc) = &self.alternate_protocol else {
+            return Ok(None);
+        };
+        let mut mode = import_protocol(self, doc)?;
+        mode.alternate_protocol = None;
+        if mode.match_.vid != self.match_.vid || mode.match_.pid == self.match_.pid {
+            return Err("备用连接必须属于同一 VID 的不同 PID".into());
+        }
+        let errors = validate_profile(&mode);
+        if !errors.is_empty() {
+            return Err(errors.join("，"));
+        }
+        Ok(Some(mode))
+    }
+
     /// Tray glyph. An empty choice keeps the panel icon.
     pub fn tray_kind(&self) -> &str {
         if self.tray_icon.is_empty() {
@@ -415,6 +443,7 @@ pub fn custom_profile(key: &str, name: &str, uid: u32) -> DeviceProfile {
         match_: MatchConfig::default(),
         request: RequestConfig::default(),
         response: ResponseConfig::default(),
+        alternate_protocol: None,
         extra: BTreeMap::new(),
     }
 }
@@ -476,6 +505,9 @@ fn normalize_response_matches(value: Option<&Value>) -> Vec<ResponseByteMatch> {
         .iter()
         .map(|item| {
             let Some(item) = item.as_object() else { return invalid() };
+            if item.contains_key("values") {
+                return invalid();
+            }
             let number = |key: &str| optional_integer(item, key).and_then(|v| i32::try_from(v).ok()).unwrap_or(-1);
             ResponseByteMatch {
                 offset: number("offset"),
@@ -486,7 +518,41 @@ fn normalize_response_matches(value: Option<&Value>) -> Vec<ResponseByteMatch> {
         .collect()
 }
 
+// Expand one "values" shorthand into canonical OR groups. Never silently drop
+// malformed status conditions: an invalid matcher blocks queries at admission.
+fn offline_patterns(data: &Map<String, Value>) -> (Vec<ResponseByteMatch>, Vec<Vec<ResponseByteMatch>>) {
+    let invalid = || (Vec::new(), vec![Vec::new()]);
+    let rules = data.get("offline_bytes");
+    let groups = match data.get("offline_any") {
+        None => Vec::new(),
+        Some(Value::Array(items)) if items.len() <= 16 => items.iter().map(|v| normalize_response_matches(Some(v))).collect(),
+        _ => return invalid(),
+    };
+    if let Some(items) = rules.and_then(Value::as_array) {
+        if let Some((index, rule)) = items.iter().enumerate().find(|(_, r)| r.get("values").is_some()) {
+            let Some(values) = rule["values"].as_array() else {
+                return invalid();
+            };
+            if !groups.is_empty() || rule.get("value").is_some() || items.len() > 32 || !(1..=16).contains(&values.len()) {
+                return invalid();
+            }
+            let mut expanded = Vec::new();
+            for value in values {
+                let mut group = items.clone();
+                if let Some(obj) = group[index].as_object_mut() {
+                    obj.remove("values");
+                    obj.insert("value".into(), value.clone());
+                }
+                expanded.push(normalize_response_matches(Some(&Value::Array(group))));
+            }
+            return (Vec::new(), expanded);
+        }
+    }
+    (normalize_response_matches(rules), groups)
+}
+
 fn normalize_response(data: &Map<String, Value>) -> ResponseConfig {
+    let (offline_bytes, offline_any) = offline_patterns(data);
     ResponseConfig {
         battery_offset: integer(data, "battery_offset", 0, -1, 1023) as i32,
         battery_bytes: integer(data, "battery_bytes", 1, 1, 2) as u8,
@@ -502,7 +568,16 @@ fn normalize_response(data: &Map<String, Value>) -> ResponseConfig {
         battery_round: text(data, "battery_round", "round"),
         match_bytes: normalize_response_matches(data.get("match_bytes")),
         busy_bytes: normalize_response_matches(data.get("busy_bytes")),
-        offline_bytes: normalize_response_matches(data.get("offline_bytes")),
+        offline_bytes,
+        offline_any,
+        invalid_raw: match data.get("invalid_raw") {
+            None => Vec::new(),
+            Some(Value::Array(items)) if items.len() <= 32 => items
+                .iter()
+                .map(|v| parse_int(v).and_then(|n| i32::try_from(n).ok()).unwrap_or(-1))
+                .collect(),
+            _ => vec![-1],
+        },
         valid_offset: integer(data, "valid_offset", -1, -1, 1023) as i32,
         valid_equals: integer(data, "valid_equals", -1, -1, 255) as i32,
         online_offset: integer(data, "online_offset", -1, -1, 1023) as i32,
@@ -533,6 +608,7 @@ pub fn normalize_profile(raw: &Value, key: Option<&str>, uid: Option<u32>) -> De
         "protocol",
         "enabled",
         "show_in_tray",
+        "alternate_protocol",
         "uid",
         "icon",
         "icon_path",
@@ -577,6 +653,7 @@ pub fn normalize_profile(raw: &Value, key: Option<&str>, uid: Option<u32>) -> De
         },
         tray_icon_path: absolute_path(&text(data, "tray_icon_path", "")),
         low_percent: integer(data, "low_percent", 20, 0, 100) as u8,
+        alternate_protocol: data.get("alternate_protocol").cloned(),
         match_: normalize_match(section("match")),
         request: normalize_request(section("request")),
         response: normalize_response(section("response")),
@@ -694,6 +771,9 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
     }
     if profile.key.trim().is_empty() {
         errors.push(format!("{name} 缺少内部 key"));
+    }
+    if let Err(e) = profile.alternate() {
+        errors.push(format!("{name} 的备用连接无效：{e}"));
     }
     if profile.match_.vid == 0 {
         errors.push(format!("{name} 的 VID 必须是 1..65535"));
@@ -962,7 +1042,7 @@ const AI_PROMPT_TEMPLATE: &str = r##"为 BatteryTray 接入向导生成 Windows 
 hid_feature 是 SetFeature→GetFeature，hid_output_input 是 Output→Input，hid_event 监听 Input（可先发 Output）。hid_exchange 的 request.write=none/feature/output，request.read=feature/input/both（先 Feature 后 Input），none 留空 bytes_hex。hid_feature、hid_output_input、hid_exchange 的 attempts 1–5（总次数，默认1，每次重发已配置的查询），settle_ms、interval_ms 0–5000，timeout_ms 50–10000，单轮累计等待≤15000 ms。
 {hidpp}
 request.read_len 和 read_report_id 仅用于 GetFeature，默认接口长度及 response.report_id（未知用0）。Input 按接口长度读取。response.report_id 校验实际 ID。主动查询有命令、子命令或槽位时，按响应证据逐项填 match_bytes（每项含 offset、mask、value），最多32项，全部满足 (响应[offset] & mask)==value，mask 1–255。不能只看 valid_offset 或照抄请求头，通知包也可能落在 0–100。
-match_bytes 仅放固定身份。若有状态码证据，成功码填 valid_offset/valid_equals，忙与离线分别用互斥的 busy_bytes/offline_bytes（同 match_bytes 格式，空数组禁用），先验身份再判状态。勿用状态码替代命令校验。
+match_bytes 仅放固定身份。若有状态码证据，成功码填 valid_offset/valid_equals，忙与离线分别用互斥的 busy_bytes/offline_bytes（同 match_bytes 格式，空数组禁用），先验身份再判状态。勿用状态码替代命令校验。offline_bytes 中一个条件可用 values 数组替换 value 表示任选其一。仅按型号证据用 invalid_raw 数组过滤掩码和移位后的无效原值，勿默认排除 0 或 255。
 电量按 battery_endian 取1或2字节，按 mask（0不掩码）、shift、scale、adjust、battery_round=round/floor 计算。valid/online 为单字节校验，-1关闭。充电判断 (byte & charging_mask) == charging_equals。官方驱动明确同一响应的偏移、掩码和含义时可先启用，标注待用户插拔线复核；或用插拔前后两组响应确认。缺证据设 charging_mask=0，勿套用独立查询偏移。
 
 【验证】
@@ -989,13 +1069,22 @@ freshness_verified=false 时 ok 仍为 false，不得绕过。decoded_read、que
 
 /// Official source routes only; fetching and hardware confirmation stay explicit.
 fn vendor_route(vid: u16, pid: u16) -> String {
-    match vid {
+    let mut guide = match vid {
         0x046D => "- 厂商取证：Logitech https://logiwebconnect.com/main.js；这是 Web Connect，不是 G HUB。追踪 Feature0000/1004/1000。0x1004 的 state_of_charge 是百分比，battery_level 是等级位，不能混用。内置 logitech_hidpp 会动态发现功能索引，不要从其他型号抄索引。双集合按声明 ID 选择，需可发 0x10 短请求（7B），核对 Input 0x10（7B）或 0x11（20B），勿仅按长度猜。".to_owned(),
         0x0B05 => format!("- 厂商取证：ASUS https://gearlink.asus.com/view/{pid}/manifest.json（PID 用十进制）；读取 version/bundleId 后定位 main/preload，再追引用 chunk 中目标型号的 getPowerInfo/fetchPowerInfo、构帧与 sendReport。鼠标/键盘及 USB/RF 布局可能不同。核对命令与子命令，区分休眠字段与充电标志。"),
         0x1532 => format!("- 厂商取证：Razer https://synapse.razer.com/dashboard/AvailableDevices.json → https://synapse.razer.com/products/{pid}/ → 页面引用的实际 JS。先确认设备/接收器 PID；追踪实际协议类的 Feature 查询。核对非零 read_report_id、忙和休眠状态码。确认可重发且存在忙响应时可用 attempts=3、interval_ms=100，等待以驱动为准。若厂商向下取整 raw×100/255，填 battery_round=floor。电量和充电可能分两条命令；当前单次配置不能合并两次响应，不能把另一条命令的充电偏移套在电量响应上。"),
         0x1038 => "- 厂商取证：SteelSeries 耳机先核对接收器与目标型号。比对声明的 Feature ID 和官方读取路径，非零 ID 显式填 request.read_report_id，另核对 response.report_id，勿遍历。".to_owned(),
+        0x1b1c => "- 厂商取证：Corsair 先核对官方驱动、模式和目标接收器 PID，再查同型号实现。".to_owned(),
         _ => "- 厂商取证：先定位该型号官方网页配置器或官方驱动；网页入口只负责展示时，继续追踪设备动态模块。不要根据品牌猜查询命令。".to_owned(),
+    };
+    let reference = crate::diagnostics::community_reference(vid);
+    if !reference.is_empty() {
+        guide.push_str(&format!(" 社区交叉核对（以目标型号官方证据为准）：{reference}。"));
     }
+    if vid == 0x1532 && matches!(pid, 0x00be | 0x00bf) {
+        guide.push_str(" DeathAdder V4 Pro 有线 0x00BE、无线接收器 0x00BF，分别试读。");
+    }
+    guide
 }
 
 /// Builds the prompt with the current executable path filled in.
@@ -1405,7 +1494,8 @@ mod tests {
             (0x046D, "logiwebconnect.com"),
             (0x0B05, "/view/190/manifest.json"),
             (0x1532, "/products/190/"),
-            (0x1038, "SteelSeries"),
+            (0x1038, "HeadsetControl"),
+            (0x1b1c, "ckb-next"),
         ] {
             profile.match_.vid = vid;
             profile.match_.pid = 190;

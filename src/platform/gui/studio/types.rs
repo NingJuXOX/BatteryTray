@@ -40,6 +40,10 @@ pub(crate) struct DeviceDraft {
     pub evidence: String,
     pub seed_json: String,
     pub reference: String,
+    pub alternate_json: String,
+    pub editing_alternate: bool,
+    pub prefer_alternate: bool,
+    pub remove_alternate: bool,
 }
 
 /// A local resource opened in the user's default application.
@@ -102,10 +106,24 @@ pub(crate) enum Effect {
     Reordered,
     Saved,
     Prompt(String),
-    Icon { tray: bool, path: String },
+    Icon {
+        tray: bool,
+        path: String,
+    },
     Candidates(Vec<CandidateState>),
-    Scanned { request_id: u64, evidence: String },
-    Tested { line: String, eligible: bool },
+    Scanned {
+        request_id: u64,
+        evidence: String,
+    },
+    Tested {
+        line: String,
+        eligible: bool,
+        correction: Option<String>,
+    },
     Update(UpdateInfo),
-    Downloaded { path: String, digest: [u8; 32], size: u64 },
+    Downloaded {
+        path: String,
+        digest: [u8; 32],
+        size: u64,
+    },
 }

@@ -58,6 +58,24 @@ BattleTray.exe --analyze --vid 0x1532 --pid 190 --interface-id 报告中的ID --
 
 这只是原始读取的字段用法，ID/VID/PID 必须取自目标实际枚举；有多接口时还须 `--interface-id`。取得原始数据后，Agent 才依据证据填写电量解码并去掉 `--raw-only` 做正常验证。
 
+## 接入向导与二轮纠错
+
+向导先查标准 Battery Strength 字段。缺少标准字段时按可用传输长度、厂商 Usage Page 和双向能力推荐接口。推荐只用于生成草稿，同一 MI 下的多个集合仍要核对 Usage、Report ID 和包长。试读遇到多个符合条件的接口会停止并列出候选。
+
+试读未解码，或读数偏离参考值超过 10 个百分点时，点击「复制纠错提示词」。该操作只复制上次试读的证据，不再发送查询，也不会自动上传。更换设备、编辑协议或修改参考电量后请重新试读。
+
+- 提示词包含协议字段、实际接口的 MI、Usage、长度、参考值、结果和可用的收发记录。成功发送的短报文按 Windows 缓冲区长度展示补零。没有成功发送时不会把配置字节冒充实发数据。
+- 提示词省略设备路径、序列号和产品字符串限定。普通键鼠 Input 及未匹配的输入帧不作为纠错材料。复制给第三方前请检查协议报文，修订后保留本地的 `product_contains` 限定。
+- 向导、`--try-protocol`、`--apply-profile` 和 `--analyze` 提供非阻断建议，JSON 字段为 `warnings`。身份规则冲突、非法偏移或超出等待预算仍会阻止读取。
+
+## 有线与无线连接
+
+在「接入」中选择已启用的设备，点击「复用协议」，选择相同 VID 下另一 PID 的设备。核实型号、目标接口和发送内容，按连接模式修订草稿，再点「保存」试读并确认。切换模式时不要假定两边使用相同的请求或解码方式。没有通过试读的备用连接不会覆盖主协议。
+
+每个设备可保存一个主连接和一个备用连接，共用一个托盘图标、缓存和通知设置。两者同时存在时主连接优先。若无线接收器长期插着，建议将有线模式设为主连接。仅当枚举中找不到主连接的匹配接口时才使用备用连接，权限失败、忙或休眠不会触发跨 PID 重发。
+
+编辑「备用连接」可以重新验证或设为主连接。「移除备用」需保存才生效。备用协议仅保存在本机配置的 `alternate_protocol` 中，导出协议只分享主连接，外部 JSON 不能直接附带备用连接。
+
 ## 重试与设备状态
 
 `hid_feature`、`hid_output_input`、`hid_exchange` 共用 `request.attempts`（1～5，默认 1）和 `request.interval_ms`（0～5000，默认 0）。每次尝试都会重新执行已配置的发送与读取，`write=none` 始终只读。确认可重发且设备会忙时，可先试 3 次、间隔 100 毫秒，再按厂商时序调整。`hid_event` 只执行一轮监听，`logitech_hidpp` 走独立事务流程。
@@ -86,6 +104,12 @@ BattleTray.exe --analyze --vid 0x1532 --pid 190 --interface-id 报告中的ID --
 4. `--try-protocol` 和 `--analyze` 的读数详情包含 `attempts_used`。执行 GetFeature 后查看 `read_report_id`、`read_report_id_source` 和 `feature_len`。优先用 `request.read_report_id`，其次用 `response.report_id`，再回退到 0。请求 ID 和实际响应 ID 可不同。若来源为 `default` 且无响应，核对声明的 Feature ID 和驱动调用，勿遍历。
 5. 根据 `failure_reason` 区分 `device_busy`、`device_offline`、`no_response`、`identity_mismatch` 与 `transport_error`。传输失败时保留 `win32_code`。身份不匹配时先核对接口和命令，勿放宽匹配。协议导入必须显式提供 `protocol`，加载已有配置时使用的兼容默认值不适用于外部 JSON。
 
+### 多个离线码与无效原值
+
+如果同一型号的两种状态码都已确认为离线，可使用 `"offline_bytes": [{"offset": 1, "values": [3, 4]}]`。仅一项可使用 `values` 替代 `value`，其他条件仍须全部匹配。保存时会展开为 `offline_any`，最多 16 组，组内全部命中、组间任一命中即可。也可直接填写 `"offline_any": [[{"offset":1,"value":3}],[{"offset":1,"value":4}]]`。所有离线组均须与忙状态互斥。通用传输失败码不一定代表设备休眠。
+
+`"invalid_raw": [255]` 可排除厂商明确标为无效的电量值。它在掩码、移位后和倍率、舍入前检查，最多 32 项。命中返回 `invalid_raw`，不会将无效值写入缓存。缺省不排除 0 或 255，两者都可能代表真实电量。
+
 ## 自动尝试的边界
 
 覆盖分析对象是 USB 有线和 USB 2.4G 接收器上的鼠标、键盘、耳机、手柄。它不意味着所有型号已有可用协议：
@@ -97,6 +121,7 @@ BattleTray.exe --analyze --vid 0x1532 --pid 190 --interface-id 报告中的ID --
 5. 手柄若仅有 XInput/私有接口，或者电量通过独立厂商服务提供，会报告能力缺口；不会把其他控制器的电量猜配给所选 HID 设备。
 6. 蓝牙不在自动试读范围；无法证明 USB 总线时也会说明跳过，而不是猜连接方式。
 7. SteelSeries 耳机核对接收器型号及非零 Feature ID。品牌提示仅提供排查方向，不会自动发送私有命令。
+8. 社区代码仅用于交叉核实型号和字段。罗技可查 [Solaar](https://github.com/pwr-Solaar/Solaar)，雷蛇可查 [OpenRazer](https://github.com/openrazer/openrazer)，赛睿及海盗船耳机可查 [HeadsetControl](https://github.com/Sapd/HeadsetControl)，海盗船键鼠可查 [ckb-next](https://github.com/ckb-next/ckb-next)。仍须核实目标型号的只读用途和各连接模式的实际协议。
 
 ## 报告怎么看
 

@@ -178,7 +178,12 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
         (&cfg.busy_bytes, ReadingStatus::Busy, "device_busy", "设备返回忙状态"),
         (&cfg.offline_bytes, ReadingStatus::Offline, "device_offline", "设备报告离线或休眠"),
     ] {
-        if !rules.is_empty() && bytes_match(rules, response) {
+        let alternative = status == ReadingStatus::Offline
+            && cfg
+                .offline_any
+                .iter()
+                .any(|group| !group.is_empty() && bytes_match(group, response));
+        if alternative || (!rules.is_empty() && bytes_match(rules, response)) {
             reading.status = status;
             reading.message = message.into();
             reading.detail.insert("failure_reason".into(), reason.into());
@@ -231,6 +236,12 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
     };
     let masked = if cfg.battery_mask == 0 { raw } else { raw & cfg.battery_mask };
     let value = masked >> cfg.battery_shift.min(15);
+    if cfg.invalid_raw.contains(&i32::from(value)) {
+        reading.message = format!("设备返回已配置的无效电量原值 {value}");
+        reading.detail.insert("failure_reason".into(), "invalid_raw".into());
+        reading.detail.insert("battery_raw".into(), value.into());
+        return reading;
+    }
     let scaled = f64::from(value) * cfg.battery_scale + f64::from(cfg.battery_adjust);
     if !scaled.is_finite() {
         reading.detail.insert("failure_reason".into(), "invalid_scale".into());

@@ -22,7 +22,13 @@ fn footer(items: &[(&str, u32, Role)]) -> View<UiMessage> {
         .width_percent(100.0)
         .justify_content(Justify::Center);
     for (label, id, role) in items {
-        let width = if label.chars().count() > 2 { 84.0 } else { 72.0 };
+        let width = match label.chars().count() {
+            0..=2 => 72.0,
+            3 => 84.0,
+            4 => 96.0,
+            5 => 116.0,
+            _ => 134.0,
+        };
         let button = View::button(*label, UiMessage::Activate(*id)).width(width).height(36.0);
         row = row.child(match *role {
             Role::Primary => button.primary(),
@@ -46,13 +52,16 @@ impl Shell {
             let count = self.candidates.len().min(24) as f32;
             count * 36.0 + (count - 1.0) * 8.0
         };
-        let minimum_h = if editing {
-            438.0
+        let note_h = self.protocol_notes.len() as f32 * 24.0;
+        let minimum_h = if editing && self.step == 1 {
+            top + list_h + GAP + FOOTER_H + 12.0
+        } else if editing {
+            438.0 + FOOTER_H + GAP + note_h
         } else {
             match self.step {
                 0 => 362.0,
                 1 => top + list_h + 16.0 + FOOTER_H + 12.0,
-                2 => top + 116.0 + 2.0 * GAP + FOOTER_H + 12.0,
+                2 => top + 116.0 + 2.0 * GAP + FOOTER_H + 12.0 + note_h,
                 _ => top + IDENTITY_H + GAP + FOOTER_H + 12.0,
             }
         };
@@ -61,17 +70,48 @@ impl Shell {
             .min(if !editing && self.step == 2 { 640.0 } else { 520.0 })
             .max(220.0);
         let body_h = (card_h - top - 12.0).max(1.0);
-        let body = if editing {
-            let text_h = (body_h - IDENTITY_H - GAP - GAP - FOOTER_H).max(80.0);
+        let body = if editing && self.step == 1 {
+            self.candidate_view(inner_w, body_h, list_h)
+        } else if editing {
+            let text_h = (body_h - IDENTITY_H - 3.0 * GAP - 2.0 * FOOTER_H).max(80.0 + note_h);
             let mut items = self.protocol_actions();
             items.push(("保存", ID_SAVE, Role::Primary));
-            items.push(("删除", ID_DELETE, Role::Danger));
+            let mut modes = Vec::new();
+            if self.draft.editing_alternate {
+                modes.push(("返回主连接", ID_MODE, Role::Subtle));
+                modes.push((
+                    if self.draft.prefer_alternate {
+                        "撤销优先"
+                    } else {
+                        "设为主连接"
+                    },
+                    ID_PREFER,
+                    Role::Subtle,
+                ));
+            } else {
+                items.push(("删除", ID_DELETE, Role::Danger));
+                if self.draft.alternate_json.is_empty() {
+                    modes.push(("复用协议", ID_REUSE, Role::Subtle));
+                } else {
+                    modes.push(("备用连接", ID_MODE, Role::Subtle));
+                    modes.push((
+                        if self.draft.remove_alternate {
+                            "撤销移除"
+                        } else {
+                            "移除备用"
+                        },
+                        ID_UNLINK,
+                        Role::Subtle,
+                    ));
+                }
+            }
             View::column()
                 .width(inner_w)
                 .height(body_h)
                 .gap(GAP)
                 .child(self.identity_view(inner_w))
-                .child(self.protocol_input(inner_w, text_h, ""))
+                .child(footer(&modes))
+                .child(self.protocol_editor(inner_w, text_h, ""))
                 .child(footer(&items))
         } else {
             match self.step {
@@ -87,18 +127,22 @@ impl Shell {
                         .height(body_h)
                         .gap(GAP)
                         .child(self.reference_input(inner_w.min(250.0)))
-                        .child(self.protocol_input(inner_w, text_h, PROTOCOL_HINT))
+                        .child(self.protocol_editor(inner_w, text_h, PROTOCOL_HINT))
                         .child(footer(&items))
                 }
                 _ => {
                     let filler = (body_h - IDENTITY_H - FOOTER_H).max(0.0);
+                    let mut items = vec![("上一步", ID_BACK, Role::Subtle), ("保存", ID_SAVE, Role::Primary)];
+                    if self.correction.is_some() {
+                        items.insert(0, ("复制纠错提示词", ID_CORRECTION, Role::Subtle));
+                    }
                     View::column()
                         .width(inner_w)
                         .height(body_h)
                         .gap(0.0)
                         .child(self.identity_view(inner_w))
                         .child(spacer(filler))
-                        .child(footer(&[("上一步", ID_BACK, Role::Subtle), ("保存", ID_SAVE, Role::Primary)]))
+                        .child(footer(&items))
                 }
             }
         };
@@ -202,7 +246,14 @@ impl Shell {
     fn candidate_view(&self, width: f32, height: f32, list_h: f32) -> View<UiMessage> {
         let mut rows = View::column().gap(8.0);
         if self.candidates.is_empty() {
-            rows = rows.child(View::caption("正在列出已经插入的设备。").height(24.0));
+            rows = rows.child(
+                View::caption(if self.session.busy() {
+                    "正在列出已经插入的设备。"
+                } else {
+                    "未找到候选，请连接设备后刷新。"
+                })
+                .height(24.0),
+            );
         }
         for (index, item) in self.candidates.iter().enumerate().take(24) {
             let label = if item.auto {
@@ -225,7 +276,23 @@ impl Shell {
             .child(rows)
             .child(spacer(GAP))
             .child(spacer(filler))
-            .child(footer(&[("上一步", ID_BACK, Role::Subtle), ("下一步", ID_NEXT, Role::Primary)]))
+            .child(footer(&[
+                ("上一步", ID_BACK, Role::Subtle),
+                ("刷新", ID_SCAN, Role::Subtle),
+                ("下一步", ID_NEXT, Role::Primary),
+            ]))
+    }
+
+    fn protocol_editor(&self, width: f32, height: f32, hint: &str) -> View<UiMessage> {
+        let mut view = View::column().width(width).height(height).gap(0.0).child(self.protocol_input(
+            width,
+            (height - 24.0 * self.protocol_notes.len() as f32).max(80.0),
+            hint,
+        ));
+        for note in &self.protocol_notes {
+            view = view.child(View::caption(*note).height(24.0).width(width));
+        }
+        view
     }
 
     fn protocol_input(&self, width: f32, height: f32, hint: &str) -> View<UiMessage> {
@@ -365,11 +432,12 @@ impl Shell {
             .child(row)
     }
 
-    /// Shared protocol actions: the prompt (only while no protocol is pasted)
-    /// then test-read; callers append their own navigation buttons.
+    /// A failed trial replaces the first-pass prompt with its own feedback.
     fn protocol_actions(&self) -> Vec<(&'static str, u32, Role)> {
         let mut items = Vec::new();
-        if self.method == "ai" || self.draft.json.trim().is_empty() {
+        if self.correction.is_some() {
+            items.push(("复制纠错提示词", ID_CORRECTION, Role::Subtle));
+        } else if self.method == "ai" || self.draft.json.trim().is_empty() {
             items.push(("提示词", ID_PROMPT, Role::Subtle));
         }
         items.push(("试读", ID_TEST, Role::Primary));
@@ -707,6 +775,62 @@ mod tests {
     }
 
     #[test]
+    fn editor_offers_reuse_and_forgets_feedback_on_switch() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (dir, mut shell) = test_shell()?;
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        let profiles = crate::profiles::sample_profiles();
+        crate::profiles::save_profiles(&store, &profiles)?;
+        shell.session.set_focus(Some(profiles[0].key.clone()));
+        shell.sync_state(true);
+        let mut target = profiles[0].clone();
+        target.match_.pid += 1;
+        let candidate = CandidateState {
+            name: "Receiver".into(),
+            vid: target.match_.vid,
+            pid: target.match_.pid,
+            seed_json: crate::profiles::protocol_document(&target)?.to_string(),
+            ..Default::default()
+        };
+        let original = shell.draft.clone();
+        shell.step = 1;
+        shell.apply_result(Ok(Effect::Candidates(vec![candidate])));
+        shell.activate(ID_NEXT);
+        assert!(shell.draft.editing_alternate);
+        shell.activate(ID_PREFER);
+        assert!(shell.draft.prefer_alternate);
+        shell.activate(ID_MODE);
+        assert_eq!(shell.draft, original);
+        shell.correction = Some("private feedback".into());
+        let mut ui = Ui::<UiMessage>::new();
+        let view = shell.connect_view(Rect::new(0., 0., 756., 532.));
+        ui.prepare_scrolled(&view, Size2::new(756., 532.), &TestMeter);
+        for label in ["复用协议", "复制纠错提示词", "试读", "保存"] {
+            assert!(ui.accessibility().iter().any(|node| node.name == label && node.enabled), "{label}");
+        }
+        shell.apply_message(UiMessage::SelectDevice(profiles[1].key.clone()));
+        assert!(shell.correction.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn correction_action_is_bound_to_the_failed_trial() -> std::io::Result<()> {
+        let (_dir, mut shell) = test_shell()?;
+        shell.step = 2;
+        shell.method = "json".into();
+        shell.draft.json = "{}".into();
+        shell.trial_draft = Some(shell.draft.clone());
+        shell.apply_result(Ok(Effect::Tested { line: "失败".into(), eligible: false, correction: Some("feedback".into()) }));
+        assert!(shell.protocol_actions().iter().any(|item| item.1 == ID_CORRECTION));
+        shell.apply_message(UiMessage::Text(ID_PROTOCOL, "edited".into()));
+        assert!(shell.correction.is_none());
+        shell.trial_draft = Some(shell.draft.clone());
+        shell.apply_message(UiMessage::Text(ID_REFERENCE, "75".into()));
+        shell.apply_result(Ok(Effect::Tested { line: "失败".into(), eligible: false, correction: Some("stale".into()) }));
+        assert!(!shell.protocol_actions().iter().any(|item| item.1 == ID_CORRECTION));
+        Ok(())
+    }
+
+    #[test]
     fn confirm_send_and_read_cannot_silently_save() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let (dir, mut shell) = test_shell()?;
         let p = crate::profiles::sample_profiles().remove(0);
@@ -719,14 +843,14 @@ mod tests {
         shell.activate(ID_SAVE_CANCEL);
         assert!(shell.save_draft.is_none());
         shell.save_draft = Some(shell.draft.clone());
-        shell.apply_result(Ok(Effect::Tested { line: "试读 75%".into(), eligible: true }));
+        shell.apply_result(Ok(Effect::Tested { line: "试读 75%".into(), eligible: true, correction: None }));
         assert!(matches!(shell.dialog, Some(DialogKind::ConfirmRead)));
         assert!(shell.dialog_text(DialogKind::ConfirmRead).1.contains("75%"));
         assert_eq!(shell.dialog_focus, Some(ID_SAVE_CANCEL));
         shell.activate(ID_SAVE_CANCEL);
         assert!(!dir.path().join("config.json").exists());
         shell.save_draft = Some(shell.draft.clone());
-        shell.apply_result(Ok(Effect::Tested { line: "试读 2%，参考 75%。".into(), eligible: false }));
+        shell.apply_result(Ok(Effect::Tested { line: "试读 2%，参考 75%。".into(), eligible: false, correction: None }));
         assert!(matches!(shell.dialog, Some(DialogKind::SaveUnread)));
         shell.activate(ID_SAVE_FORCE);
         let store = ConfigStore::new(dir.path().to_path_buf());

@@ -195,6 +195,78 @@ impl<B: HidBackend> HidBackend for ScopedBackend<B> {
     }
 }
 
+/// Capture just the user's single wizard trial. Do not run the extra
+/// baseline or second verification read performed by --analyze.
+pub(crate) fn wizard_read<B: HidBackend>(mut backend: B, profile: &DeviceProfile) -> (Reading, Value) {
+    let interfaces = match backend.enumerate() {
+        Ok(items) => items,
+        Err(e) => {
+            return (
+                Reading::new(profile, None, ReadingStatus::Error, format!("枚举失败：{e}")),
+                json!({"reason":"enumeration_failed"}),
+            )
+        }
+    };
+    let interface = match crate::battery::select_interface(profile, &interfaces) {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            return (
+                Reading::new(profile, None, ReadingStatus::NotFound, "未找到匹配接口，请核对连接模式与 PID"),
+                json!({"reason":"not_found"}),
+            )
+        }
+        Err(e) => {
+            return (
+                Reading::new(profile, None, ReadingStatus::Error, e.clone()),
+                json!({"reason":"interface_selection","hint":e}),
+            )
+        }
+    };
+    let trace = Trace::default();
+    let scoped = ScopedBackend { inner: backend, interface: interface.clone(), profile: profile.clone(), trace: trace.clone() };
+    let reading = BatteryReader::new(scoped, ConfigStore::from_env()).read_profile(profile);
+    let events = trace.lock().unwrap_or_else(|e| e.into_inner());
+    let mut wire = Vec::new();
+    for event in events.iter() {
+        let op = event["operation"].as_str().unwrap_or_default();
+        if !matches!(op, "input" | "get_feature" | "set_feature" | "output") {
+            continue;
+        }
+        if op == "input"
+            && (event["hex"].is_null()
+                || interface.usage_page < 0xff00
+                || if profile.protocol == "logitech_hidpp" {
+                    !reading
+                        .detail
+                        .get("exchanges")
+                        .and_then(Value::as_array)
+                        .is_some_and(|exchanges| exchanges.iter().any(|x| x["received_hex"] == event["hex"]))
+                } else {
+                    profile.response.match_bytes.is_empty()
+                })
+        {
+            continue;
+        }
+        let hex = if event["ok"] != true {
+            Value::Null
+        } else if op == "output" {
+            event["prepared_buffer_hex"].clone()
+        } else if op == "set_feature" {
+            let mut bytes = crate::protocol::parse_hex(&profile.request.bytes_hex).unwrap_or_default();
+            bytes.resize(bytes.len().max(usize::from(interface.feature_len)).min(4096), 0);
+            hex_dump(&bytes).into()
+        } else {
+            event["hex"].clone()
+        };
+        wire.push(json!({"operation":op,"ok":event["ok"],"hex":hex,"win32_code":event["win32_code"]}));
+    }
+    let evidence = json!({"interface":{"vid":interface.vendor_id,"pid":interface.product_id,"mi":interface.interface_number,
+        "usage_page":interface.usage_page,"usage":interface.usage,"input_len":interface.input_len,
+        "output_len":interface.output_len,"feature_len":interface.feature_len},
+        "wire":wire,"trace_limit_reached":events.len()>=96});
+    (reading, evidence)
+}
+
 pub(crate) fn decoded_reading(reading: &Reading) -> bool {
     matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging)
         && reading.percent.is_some_and(|percent| percent <= 100)
@@ -299,7 +371,7 @@ fn candidate_attempt<B: HidBackend>(backend: B, interface: &HidInterface, mut pr
     let wire = trace.lock().map(|trace| trace.clone()).unwrap_or_default();
     let check = freshness_check(&readings, &wire, baseline.as_ref());
     json!({"source":source,"candidate_read":check["freshness_verified"],"decoded_read":check["decoded_read"],
-        "requires_user_confirmation":true,"protocol":protocol_document(&profile).ok(),"freshness_check":check,
+        "requires_user_confirmation":true,"protocol":protocol_document(&profile).ok(),"warnings":crate::profiles::protocol_warnings(&profile),"freshness_check":check,
         "baseline":baseline,"baseline_skip_reason":if baseline.is_none() {Some("无可安全单独对照的 Feature 查询；不额外发送或消费 Input")} else {None},
         "readings":readings,"wire_trace":wire,"trace_limit":96,"trace_truncated":wire.len()>=96,
         "interpretation":"解码结果与设备数据新鲜度分开；新鲜度未证实时不标记 candidate_read、不自动添加。对照不相等也不能证明实时采样。"})
@@ -1128,6 +1200,27 @@ mod tests {
         let backend = Backend { reads: Arc::default(), writes: Arc::default(), code: None, answer: true, requires_query: false };
         (interface, profile, backend)
     }
+    #[test]
+    fn wizard_records_a_single_real_attempt_without_identifiers_or_extra_reads() {
+        let (mut interface, mut profile, backend) = fixture();
+        interface.serial = "PRIVATE_SERIAL".into();
+        interface.path = "PRIVATE_DEVICE_PATH".into();
+        profile.request.write = "feature".into();
+        profile.request.bytes_hex = "03 07".into();
+        profile.request.settle_ms = 0;
+        profile.response.report_id = 4;
+        let reads = backend.reads.clone();
+        let writes = backend.writes.clone();
+        let scoped = ScopedBackend { inner: backend, interface, profile: profile.clone(), trace: Trace::default() };
+        let (r, evidence) = wizard_read(scoped, &profile);
+        assert_eq!(r.detail["failure_reason"], "identity_mismatch");
+        assert_eq!(evidence["wire"][0]["hex"], "03 07 00 00");
+        assert_eq!(evidence["wire"][1]["hex"], "03 00 49 00");
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        assert!(!evidence.to_string().contains("PRIVATE"));
+    }
+
     #[test]
     fn repeated_cached_receiver_values_are_evidence_not_verified_success() {
         let (interface, profile, backend) = fixture();

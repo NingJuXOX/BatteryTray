@@ -94,12 +94,19 @@ impl DeviceCandidate {
 
     /// The interface most likely to serve battery queries.
     pub fn best_interface(&self) -> Option<&HidInterface> {
-        self.interfaces
-            .iter()
-            .find(|item| item.usage_page >= 0xFF00 && item.input_len > 0 && item.output_len > 0)
-            .or_else(|| self.interfaces.iter().find(|item| item.feature_len > 0))
-            .or_else(|| self.interfaces.iter().find(|item| item.input_len > 0 && item.output_len > 0))
-            .or_else(|| self.interfaces.first())
+        self.interfaces.iter().max_by_key(|item| {
+            let pair = item.input_len.min(item.output_len);
+            let capacity = pair.max(item.feature_len);
+            // Size is evidence of a control channel even on generic desktop pages.
+            // Keep known short vendor channels ahead of small keyboard reports.
+            let tier = match capacity {
+                64.. => 3,
+                16.. => 2,
+                1.. => 1,
+                _ => 0,
+            };
+            (tier, item.usage_page >= 0xff00, capacity, pair > 0, std::cmp::Reverse(&item.path))
+        })
     }
 
     /// Builds a profile pre-filled with everything already known about the
@@ -115,7 +122,8 @@ impl DeviceCandidate {
             profile.match_.input_len = interface.input_len;
             profile.match_.output_len = interface.output_len;
             profile.match_.feature_len = interface.feature_len;
-            profile.protocol = if interface.feature_len > 0 {
+            let pair = interface.input_len.min(interface.output_len);
+            profile.protocol = if interface.feature_len > 0 && interface.feature_len >= pair {
                 "hid_feature".to_owned()
             } else {
                 "hid_output_input".to_owned()
@@ -275,6 +283,31 @@ mod tests {
             feature_len: 0,
             interface_number,
         }
+    }
+
+    #[test]
+    fn feature_capacity_beats_first_collection_and_tiny_vendor_channels() {
+        let mut small = sample_interface("a", 0x1532, 190, "Mouse", "", 0);
+        small.feature_len = 1;
+        let mut large = small.clone();
+        large.path = "b".into();
+        large.feature_len = 91;
+        large.usage = 2;
+        let mut vendor = small.clone();
+        vendor.path = "c".into();
+        vendor.usage_page = 0xff01;
+        vendor.output_len = 8;
+        let mut candidate = group_interfaces(vec![small]).remove(0);
+        candidate.interfaces.extend([large, vendor]);
+        for _ in 0..3 {
+            let p = candidate.seed_profile("mouse", 1);
+            assert_eq!(p.match_.feature_len, 91);
+            assert_eq!(p.protocol, "hid_feature");
+            candidate.interfaces.rotate_left(1);
+        }
+        candidate.interfaces[2].input_len = 65;
+        candidate.interfaces[2].output_len = 65;
+        assert_eq!(candidate.seed_profile("mouse", 1).protocol, "hid_output_input");
     }
 
     #[test]
