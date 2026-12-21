@@ -15,9 +15,16 @@ name = "battery-tray"
 path = "src/main.rs"
 
 [dependencies]
-ningora = { git = "https://github.com/NingJuXOX/ningora.git", tag = "snapshot-batterytray-1.0.0-8898fa1" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "bmp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+resvg = { version = "0.45.1", default-features = false }
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+ningora = { git = "https://github.com/NingJuXOX/ningora.git", tag = "snapshot-batterytray-1.0.0-8898fa1" }
 # Only the features the tray still uses. Deleting the legacy windows dropped
 # file-dialog, list-view, listbox, combobox, textbox, clipboard and message-window.
 native-windows-gui = { version = "1.0.12", default-features = false, features = [
@@ -28,11 +35,6 @@ native-windows-gui = { version = "1.0.12", default-features = false, features = 
     "tray-notification",
     "menu",
 ] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-resvg = { version = "0.45.1", default-features = false }
-thiserror = "2"
 windows = { version = "0.58", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
@@ -65,7 +67,7 @@ windows = { version = "0.58", features = [
 ] }
 winreg = "0.52"
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }
 
 [dev-dependencies]

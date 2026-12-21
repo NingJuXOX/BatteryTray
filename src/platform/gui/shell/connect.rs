@@ -52,7 +52,7 @@ impl Shell {
             match self.step {
                 0 => 362.0,
                 1 => top + list_h + 16.0 + FOOTER_H + 12.0,
-                2 => top + 80.0 + GAP + FOOTER_H + 12.0,
+                2 => top + 116.0 + 2.0 * GAP + FOOTER_H + 12.0,
                 _ => top + IDENTITY_H + GAP + FOOTER_H + 12.0,
             }
         };
@@ -78,7 +78,7 @@ impl Shell {
                 0 => self.method_view(inner_w, body_h),
                 1 => self.candidate_view(inner_w, body_h, list_h),
                 2 => {
-                    let text_h = (body_h - GAP - FOOTER_H).max(80.0);
+                    let text_h = (body_h - 36.0 - 2.0 * GAP - FOOTER_H).max(80.0);
                     let mut items = self.protocol_actions();
                     items.push(("上一步", ID_BACK, Role::Subtle));
                     items.push(("下一步", ID_NEXT, Role::Primary));
@@ -86,6 +86,7 @@ impl Shell {
                         .width(inner_w)
                         .height(body_h)
                         .gap(GAP)
+                        .child(self.reference_input(inner_w.min(250.0)))
                         .child(self.protocol_input(inner_w, text_h, PROTOCOL_HINT))
                         .child(footer(&items))
                 }
@@ -179,7 +180,7 @@ impl Shell {
             .child(spacer(28.0))
             .child(View::title("先选择一种导入方式").height(28.0))
             .child(spacer(4.0))
-            .child(View::text("保存时会先试读电量。若读不到，可以重试或确认后直接保存。").height(24.0))
+            .child(View::text("保存前请核对试读电量。未通过时可重试或停用保存。").height(24.0))
             .child(spacer(16.0))
             .child(
                 View::primary_button("AI 分析", UiMessage::Activate(ID_METHOD_AI))
@@ -236,14 +237,36 @@ impl Shell {
             .height(height.max(80.0))
     }
 
+    fn reference_input(&self, width: f32) -> View<UiMessage> {
+        View::text_input(self.draft.reference.clone(), "参考电量 %（可选）", |v| UiMessage::Text(ID_REFERENCE, v))
+            .key("reference-input")
+            .accessible_name("参考电量")
+            .accessible_description("设备当前电量，0 到 100 的整数，可留空")
+            .width(width)
+            .height(36.0)
+    }
+
     fn identity_view(&self, width: f32) -> View<UiMessage> {
         let name = View::text_input(self.draft.name.clone(), "设备名", |value| UiMessage::Text(ID_NAME, value))
             .key("name-input")
             .accessible_name("设备名称")
             .accessible_description("显示在设备卡片和托盘提示中的名称")
-            .width(width.min(280.0))
+            .width(if self.session.focus().is_some() {
+                (width * 0.55).min(280.0)
+            } else {
+                width.min(280.0)
+            })
             .height(36.0)
             .align_self(Align::Start);
+        let name = if self.session.focus().is_some() {
+            View::row()
+                .gap(8.0)
+                .height(36.0)
+                .child(name)
+                .child(self.reference_input(width * 0.45 - 8.0))
+        } else {
+            name
+        };
         let enabled = View::row()
             .gap(8.0)
             .align_items(Align::Center)
@@ -680,6 +703,36 @@ mod tests {
             .iter()
             .all(|node| node.role == AccessibilityRole::Button && !node.name.is_empty()));
         assert_interactive_nodes_named(&ui);
+        Ok(())
+    }
+
+    #[test]
+    fn confirm_send_and_read_cannot_silently_save() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (dir, mut shell) = test_shell()?;
+        let p = crate::profiles::sample_profiles().remove(0);
+        shell.draft.name = p.name.clone();
+        shell.draft.json = crate::profiles::protocol_document(&p)?.to_string();
+        shell.prepare_test(shell.draft.clone(), true);
+        assert!(matches!(shell.dialog, Some(DialogKind::SendQuery(true))));
+        assert!(!shell.session.busy());
+        assert!(shell.dialog_text(DialogKind::SendQuery(true)).1.contains("00 F7"));
+        shell.activate(ID_SAVE_CANCEL);
+        assert!(shell.save_draft.is_none());
+        shell.save_draft = Some(shell.draft.clone());
+        shell.apply_result(Ok(Effect::Tested { line: "试读 75%".into(), eligible: true }));
+        assert!(matches!(shell.dialog, Some(DialogKind::ConfirmRead)));
+        assert!(shell.dialog_text(DialogKind::ConfirmRead).1.contains("75%"));
+        assert_eq!(shell.dialog_focus, Some(ID_SAVE_CANCEL));
+        shell.activate(ID_SAVE_CANCEL);
+        assert!(!dir.path().join("config.json").exists());
+        shell.save_draft = Some(shell.draft.clone());
+        shell.apply_result(Ok(Effect::Tested { line: "试读 2%，参考 75%。".into(), eligible: false }));
+        assert!(matches!(shell.dialog, Some(DialogKind::SaveUnread)));
+        shell.activate(ID_SAVE_FORCE);
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        let profiles = crate::profiles::load_profiles(&store);
+        assert_eq!(profiles.len(), 1);
+        assert!(!profiles[0].enabled);
         Ok(())
     }
 }

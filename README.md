@@ -26,7 +26,7 @@
 - **主题色**可点预设色或「选色」打开系统调色板，也可在输入框粘贴 `#RGB`、`#RRGGBB` 或直接输入六位色号。确认后，主题色和调色板里的自定义色保存在本机。
 - **电量动效**可在设置里选择星轨、潮汐或脉冲。卡片在进入设备页、悬停、刷新和读数变化时播放。样式和开关仅保存在本机。
 - **托盘电量**的三种静态样式都保留设备图标，充电时在角落加闪电。默认的「底部条」在图标下方显示余量，「电量环」环绕图标，「侧边条」在右侧从下往上填充。选择后立即应用到所有托盘设备并在本机保存。没有读数时显示设备图标和空电量条。同类型设备可在接入页分别指定不同的托盘图片。
-- **向导**：接入页列出 HID 设备，用 Windows HID 原生解析器寻找标准 Battery Strength 字段并预填只读候选（标为「标准电量」）；也可以粘贴 AI 提示词或协议 JSON。必须实测读到电量并由用户确认数字后才保存；支持内置图标或本地图片（PNG / ICO / BMP / SVG）。
+- **向导**：接入页列出 HID 设备，用 Windows HID 原生解析器寻找标准 Battery Strength 字段并预填只读候选（标为「标准电量」）；也可以粘贴 AI 提示词或协议 JSON。新增、修改协议或重新启用时，请先试读并确认电量。试读失败或与参考值相差超过 10 个百分点时，只能停用保存。单改名称和图标无需试读。支持内置图标或本地图片（PNG / ICO / BMP / SVG）。
 - **架构**：托盘是唯一 HID 数据源，面板只订阅 `readings.json` 快照，避免两个进程抢同一接收器。面板空闲时低频轮询、动画用高精度定时器按刷新率分帧、隐藏时释放离屏缓冲。
 - **命令行**：枚举、扫描、协议试跑与写入均输出 JSON，方便脚本或 AI 助手调用。
 - **Agent 分析**：单 EXE 提供 USB 接口与访问错误取证、来源约束查询和 JSON/Markdown 报告；电量解码与设备数据新鲜度分开，待核验数值不算验证成功。使用方法见 [分析工具说明](docs/agent-analysis.md)。
@@ -62,11 +62,14 @@ cargo clippy --all-targets -- -D warnings
 | `--help` / `-h` | 用法 |
 | `--panel` / `--editor` / `--about` | 打开新界面的设备 / 接入 / 设置页；`--editor --key KEY` 直接编辑设备 |
 | `--analyze [--vid VID --pid PID] [--out 新报告.json]` | 单 EXE Agent 分析：总线/访问错误/原始报告/常用查询/品牌路线，生成 JSON 和 Markdown |
+| `--version` | 输出程序版本并退出 |
 | `--catalog` | JSON：配置、设备与全部 HID 接口 |
 | `--export-protocol <key>` | 打印该设备可粘贴的协议 JSON |
 | `--scan --vid 0x1234 --pid 0x5678 [--mi N] [--passive-ms N]` | 只读收集原始响应 |
-| `--send --hex "00 20 01" [--mode feature\|output] [--mi N] [--timeout-ms N] [--read-len N]` | 发一次查询报文并读响应 |
-| `--apply-profile device.json [--dry-run\|--test]` | 试读或写入协议；`-` 从 stdin 读 |
+| `--send --vid V --pid P --hex "…" --confirm-query [--mode feature\|output] [--mi N]` | 核实自定义查询后发送一次。Feature 支持 `--read-report-id N` 和 `--read-len N` |
+| `--try-protocol device.json [--expect 60] [--protocol-exit]` | 试读并输出 `.result.json`，不改配置 |
+| `--apply-profile device.json --dry-run` | 校验并试读整批设备，不写配置。`-` 代表标准输入 |
+| `--apply-profile device.json --confirm-apply` | 人工核实后再次试读，全部通过才写入。更新设备需显式提供 `key`，仅合并协议字段 |
 | `--once` / `--probe` / `--list-hid` | 单次读数 / 逐台探测 / 列出 HID 接口 |
 | `--install [--no-startup]` / `--install-desktop` | 桌面入口与开机自启 |
 
@@ -75,6 +78,12 @@ Agent 接入须先调用 `--analyze`；它的 `ok` 表示报告生成，不表�
 `--catalog` / `--scan` / `--send` / `--apply-profile` 输出带 `ok` 信封的 JSON，成功退出码 0、失败 1；`--export-protocol` 成功时直接输出协议对象。发送自定义报文前请确认它只是查询，不会改变设备持久状态。
 
 ---
+
+自定义 Feature 或 Output 命令需要在核实来源、目标与只读用途后显式添加 `--confirm-query`，包括试读和 `--dry-run`。`--test` 单独使用不能授权写入。`--analyze` 的私有查询仍需 `--evidence`。确认仅表示调用者已核实用途，程序无法从任意字节判断设备端副作用。
+
+自动化可加 `--protocol-exit`。读到有效非缓存电量且与已提供的参考值相差不超过 10 个百分点时，`protocol_ok=true`，该模式退出码为 0，停止修改协议和自动重试。若未提供参考电量，则只检查解码。默认退出码继续跟随 `ok`。设备采样新鲜度未证实时 `ok=false`，仍需人工复核。
+
+Windows 完整测试使用 `cargo test --locked`。Windows 和 Linux 均可运行 `cargo test --locked --lib`，其中 HID 模拟回归无需连接实物，Linux 不构建 Windows 托盘与面板。
 
 ## 配置与数据
 
@@ -95,12 +104,17 @@ Agent 接入须先调用 `--analyze`；它的 `ok` 表示报告生成，不表�
 }
 ```
 
-`protocol` 支持三个行为不变的旧预设与一个组合式协议，完全由 `request` / `response` 驱动：
+`protocol` 支持三种传统传输方式、组合查询和罗技 HID++。
 
 - `hid_feature`：写 Feature 后读 Feature；`hid_output_input`：写 Output 后读 Input；`hid_event`：可选 Output 控制握手后监听主动推送的 Input 事件（纯监听时 `request.bytes_hex` 可留空）。
-- `hid_exchange`：由 `request.write`（`none` / `feature` / `output`）与 `request.read`（`feature` / `input` / `both`）组合。`write=none` 时 `bytes_hex` 必须留空，绝不发送任何报文：`read=feature` 直接 GetFeature，`read=input` 只监听 Input，`read=both` 先尝试 Feature 再等待 Input。`write=feature` 或 `output` 才会在每轮先写 `bytes_hex`、等 `settle_ms`，再读取；`attempts` 限制在 1–5 轮，`interval_ms` 为轮间等待（0–5000 毫秒），默认 1 / 0。Feature 读取按 `response.report_id` 取报告，Input 读取同样按它过滤。
+- `hid_exchange`：由 `request.write`（`none` / `feature` / `output`）与 `request.read`（`feature` / `input` / `both`）组合。`write=none` 时 `bytes_hex` 必须留空，绝不发送任何报文：`read=feature` 直接 GetFeature，`read=input` 只监听 Input，`read=both` 先尝试 Feature 再等待 Input。`write=feature` 或 `output` 才会在每轮先写 `bytes_hex`、等 `settle_ms`，再读取；`attempts` 限制在 1–5 轮，`interval_ms` 为轮间等待（0–5000 毫秒），默认 1 / 0。Feature 读取优先使用 `request.read_report_id`，再取 `response.report_id`，否则用 0。`request.read_len` 仅控制 Feature 读取，Input 使用接口报告长度。`response.report_id` 用于过滤实际响应。
+- `logitech_hidpp` 在罗技厂商接口上动态发现电池功能，不接受自定义 `bytes_hex`。
 
-`response` 的偏移相对包含 Report ID 的完整响应，`-1` 表示禁用该检查。旧三种协议忽略新增字段，旧配置无需迁移或改写，也不会自动切换协议。设置页「导出协议」和 `--export-protocol` 只带 `protocol` / `match` / `request` / `response`，导入其他电脑时仍须实机读到电量。
+外部 JSON 必须明确给出 `protocol`、`match.vid` 和 `match.pid`。通用协议还要指定 `response.battery_offset`。接口选择同时核对方向、长度和显式条件，多个可用集合时停止并列出候选。`timeout_ms` 为 50–10000，`settle_ms` 为 0–5000，越界输入直接拒绝。单设备每轮计划等待总量上限 15000 ms，包含重试间隔，系统 I/O 耗时另计。
+
+对于复用 Input 的接收器，请根据返回报文填写 `response.match_bytes`。例如 P713 的 `00 12 07` 查询需设置 `report_id=0`，并用 `[{"offset":1,"mask":255,"value":18},{"offset":2,"mask":255,"value":7}]` 同时匹配命令和子命令。只检查第一个命令字节无法排除 `12 08` 通知。该示例来自模拟回归，仅适用于对应协议。
+
+`response` 的偏移相对包含 Report ID 的完整响应，`-1` 表示禁用该检查。旧配置仍按原格式加载。已知会混淆通知包的 P713 查询需补齐身份校验后才能继续读数。设置页「导出协议」和 `--export-protocol` 只带 `protocol` / `match` / `request` / `response`，导入其他电脑时仍须实机读到电量。
 
 接入向导在 Windows 上通过系统 HID 解析器（`HidD_GetPreparsedData` / `HidP_GetValueCaps`）查看已枚举接口的值能力；句柄只读，不发送报告。只接受 Usage Page `0x06` / Usage `0x20`、逻辑范围 0–100、单个报告、位宽 1–16 位的 Battery Strength 字段。系统解析器不直接给出位偏移，因此程序在本地合成报告缓冲区，用 `HidP_GetUsageValue` 找出连续的字段位并换算为 `battery_bytes` 1–2 字节，生成 `hid_exchange` + `write=none` 候选。编号报告和无编号报告（Report ID 0）都支持：Windows HID 缓冲区在两种情况下都带首字节报告 ID，后者该字节为 0。不会猜偏移，也不会自动保存：仍须实机试读并确认电量。没有该标准字段的设备仍走原来的种子 + 提示词流程。
 
@@ -142,7 +156,7 @@ Agent 接入须先调用 `--analyze`；它的 `ok` 表示报告生成，不表�
 
 **宿主自绘导航栏的真实 UIA 验收**：同一实窗测试仅通过 `SelectionItemPattern.Select`（不模拟鼠标、不发送快捷键）遍历“设备→设置→接入→设备”。起始只选“设备”，`SetFocus` 后该项 `HasKeyboardFocus=True`；系统布置的 3 个节点均为启用的 `ControlType.TabItem`，具名“设备 / 接入 / 设置”，每个节点的 `IsSelected` 在切换前、中、后与当前页面一致。选择“设置”后真实出现 `input-220/222`，选择“接入”后出现 `new-device`，回到“设备”后重新出现“接入一台”；每次均保持同窗，单轮 UIA 测试及其余设备、设置、向导和合成 DPI 场景全部通过。
 
-**两种模态弹窗的语义与实窗验收**：宿主的更新确认和“未读取到电量”确认均把旧式自绘弹窗显式接入同一语义树。容器使用 `AccessibilityRole::Dialog`，共享绘制用的标题/正文，默认焦点在安全的“取消”；更新弹窗公开“取消 / 确定”，保存确认公开“取消 / 再次试读 / 直接保存”，节点的位置与 `widgets::dialog` 的卡片、按钮几何对应。确定性单元测试覆盖了仅三个/四个模态节点、背景与过期节点拒绝、Focus/Invoke、Tab/Shift+Tab 环绕、Enter/Space/Esc、字符与滚轮隔离以及真实绘制按钮的悬停/按下/释放；不调用会下载更新或保存设备的分支。实窗测试在临时 `Session` 上显式打开带假版本号的更新确认（只验证界面，不访问更新服务），外部 UIA 在弹窗期只读到 `dialog-update` 容器和 `dialog-cancel/dialog-confirm` 两个按钮，没有 `input-220`、导航 Tab 或背景 toast；AccessKit 在 Windows 把该角色映射为 `ControlType.Window`，其标准 `WindowPattern.Current.IsModal` 实测为 True。UIA `SetFocus` 使确认按钮的 `HasKeyboardFocus=True`，再聚焦取消也为 True；仅通过 UIA `Invoke` 取消后，真实 `input-220`、三个导航 TabItem 和背景 Status 全部恢复。“未读取到电量”场景直接在临时接入向导的显示设置步打开弹窗。UIA 只读到一个模态窗口和三个按钮，依次对“再次试读”“直接保存”“取消”设置焦点，仅调用“取消”。关闭后设备名 Probe 和导航恢复，临时目录没有生成 config.json。后台回执到达时即使已切换页面，也由活动弹窗独占按钮路由，关闭后拒绝旧按钮。
+**早期版本的模态弹窗实窗验收记录**（当前试读未通过时已改为停用保存） 宿主的更新确认和“未读取到电量”确认均把旧式自绘弹窗显式接入同一语义树。容器使用 `AccessibilityRole::Dialog`，共享绘制用的标题/正文，默认焦点在安全的“取消”；更新弹窗公开“取消 / 确定”，保存确认公开“取消 / 再次试读 / 直接保存”，节点的位置与 `widgets::dialog` 的卡片、按钮几何对应。确定性单元测试覆盖了仅三个/四个模态节点、背景与过期节点拒绝、Focus/Invoke、Tab/Shift+Tab 环绕、Enter/Space/Esc、字符与滚轮隔离以及真实绘制按钮的悬停/按下/释放；不调用会下载更新或保存设备的分支。实窗测试在临时 `Session` 上显式打开带假版本号的更新确认（只验证界面，不访问更新服务），外部 UIA 在弹窗期只读到 `dialog-update` 容器和 `dialog-cancel/dialog-confirm` 两个按钮，没有 `input-220`、导航 Tab 或背景 toast；AccessKit 在 Windows 把该角色映射为 `ControlType.Window`，其标准 `WindowPattern.Current.IsModal` 实测为 True。UIA `SetFocus` 使确认按钮的 `HasKeyboardFocus=True`，再聚焦取消也为 True；仅通过 UIA `Invoke` 取消后，真实 `input-220`、三个导航 TabItem 和背景 Status 全部恢复。“未读取到电量”场景直接在临时接入向导的显示设置步打开弹窗。UIA 只读到一个模态窗口和三个按钮，依次对“再次试读”“直接保存”“取消”设置焦点，仅调用“取消”。关闭后设备名 Probe 和导航恢复，临时目录没有生成 config.json。后台回执到达时即使已切换页面，也由活动弹窗独占按钮路由，关闭后拒绝旧按钮。
 
 **刷新间隔与提示事件**　外部 STA 客户端只监听测试窗口的子树，按事件缓存的 AutomationId 区分输入框和提示。连续输入 90 和 120 秒并分别应用，`input-220` 两次发出 `ValueProperty` 变化。第一次新增 `status-toast`，第二次在同一条提示仍可见时替换文案。两次 `LiveRegionChanged` 的缓存名称分别为“间隔已改为 90 秒。”和“间隔已改为 120 秒。”。提示自然消失后计数保持 2，临时配置最终为 120。关闭更新弹窗恢复背景提示时，独立客户端也收到一次事件。
 

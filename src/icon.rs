@@ -8,6 +8,7 @@ use crate::error::{BatteryTrayError, Result};
 use image::codecs::ico::IcoEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageEncoder, ImageReader, Rgba, RgbaImage};
+#[cfg(windows)]
 use ningora::glyph::{draw_shape, Coverage};
 use std::collections::HashMap;
 use std::fs;
@@ -163,6 +164,7 @@ fn load_svg(bytes: &[u8]) -> Result<RgbaImage> {
     RgbaImage::from_raw(width, height, rgba).ok_or_else(|| BatteryTrayError::Invalid("SVG 无法生成位图".to_owned()))
 }
 
+#[cfg(windows)]
 fn overlay(canvas: &mut RgbaImage, coverage: &Coverage, color: [u8; 3], opacity: f64) {
     for y in 0..canvas.height() as usize {
         for x in 0..canvas.width() as usize {
@@ -188,6 +190,7 @@ fn overlay(canvas: &mut RgbaImage, coverage: &Coverage, color: [u8; 3], opacity:
 }
 
 /// Static notification-area styles. Unknown preferences retain the user's device icon.
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum TrayStyle {
@@ -198,6 +201,7 @@ pub(crate) enum TrayStyle {
     Side,
 }
 
+#[cfg(windows)]
 fn ink(light: bool) -> [u8; 3] {
     if light {
         [28, 34, 44]
@@ -207,6 +211,7 @@ fn ink(light: bool) -> [u8; 3] {
 }
 
 // A translucent track can disappear after the shell scales a small HICON.
+#[cfg(windows)]
 fn track_color(light: bool) -> [u8; 3] {
     if light {
         [181, 191, 204]
@@ -215,6 +220,7 @@ fn track_color(light: bool) -> [u8; 3] {
     }
 }
 
+#[cfg(windows)]
 fn level_color(percent: Option<u8>, light: bool) -> [u8; 3] {
     // Darker fills stay distinct from a light taskbar at 16 physical pixels.
     if light {
@@ -229,6 +235,7 @@ fn level_color(percent: Option<u8>, light: bool) -> [u8; 3] {
     }
 }
 
+#[cfg(windows)]
 fn bolt(size: usize, x: f64, y: f64, h: f64) -> Coverage {
     let mut mask = Coverage::new(size, 4);
     mask.polygon(
@@ -238,6 +245,7 @@ fn bolt(size: usize, x: f64, y: f64, h: f64) -> Coverage {
     mask
 }
 
+#[cfg(windows)]
 fn draw_bar(canvas: &mut RgbaImage, percent: Option<u8>, charging: bool, light: bool, side: bool) {
     let size = canvas.width() as usize;
     let s = size as f64;
@@ -275,6 +283,7 @@ fn draw_bar(canvas: &mut RgbaImage, percent: Option<u8>, charging: bool, light: 
 }
 
 /// A missing reading always keeps the device identifiable and the track empty.
+#[cfg(windows)]
 pub(crate) fn tray_icon_rgba(
     style: TrayStyle,
     kind: &str,
@@ -339,6 +348,7 @@ pub(crate) fn tray_icon_rgba(
 }
 
 /// Renders a built-in device silhouette and battery bar to RGBA pixels.
+#[cfg(windows)]
 pub fn device_icon_rgba(kind: &str, percent: Option<u8>, size: u32, charging: bool, light_taskbar: bool) -> RgbaImage {
     let size = size.clamp(8, 256);
     let mut shape = Coverage::new(size as usize, 4);
@@ -353,6 +363,7 @@ pub fn device_icon_rgba(kind: &str, percent: Option<u8>, size: u32, charging: bo
 ///
 /// Used by the compact panel cards: the shape is the exact same one drawn for
 /// the tray icon, so a mouse/headphone/... reads consistently in both places.
+#[cfg(windows)]
 pub fn device_glyph_rgba(kind: &str, size: u32, color: [u8; 3]) -> RgbaImage {
     let size = size.clamp(8, 256) as usize;
     let scale = 4;
@@ -444,6 +455,7 @@ pub fn custom_glyph_rgba(path: &Path, size: u32) -> Result<RgbaImage> {
 }
 
 /// Renders a custom image with the same battery bar; missing images use `device`.
+#[cfg(windows)]
 pub fn custom_icon_rgba(path: &Path, percent: Option<u8>, size: u32, charging: bool, light_taskbar: bool) -> Result<RgbaImage> {
     let size = size.clamp(8, 256);
     let (resized, offset_x, offset_y) = scaled_icon(path, size, true)?;
@@ -465,6 +477,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn static_styles_preserve_unknown_readings_and_charging_at_tray_sizes() {
         for size in [16, 20, 24, 32] {
             for light in [false, true] {
@@ -485,6 +498,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn equal_levels_keep_every_device_distinct_even_while_charging() {
         for style in [TrayStyle::Device, TrayStyle::Ring, TrayStyle::Side] {
             for charging in [false, true] {
@@ -500,6 +514,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn thresholds_and_shapes_match_contract() {
         assert_eq!(percent_color(Some(100)), COLOR_GREEN);
         assert_eq!(percent_color(Some(61)), COLOR_GREEN);
@@ -518,6 +533,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn custom_glyph_keeps_the_picture_without_a_battery_bar() {
         let Some(directory) = crate::test_support::temp_dir().ok() else {
             return;
@@ -545,6 +561,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn custom_image_is_validated_and_encoded() {
         let temporary = crate::test_support::temp_dir();
         assert!(temporary.is_ok());
@@ -571,6 +588,7 @@ mod tests {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#dc1e28"/></svg>"##;
 
     #[test]
+    #[cfg(windows)]
     fn svg_icon_is_validated_rasterized_and_encoded() {
         let Some(directory) = crate::test_support::temp_dir().ok() else {
             return;
@@ -586,6 +604,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn cached_render_is_reused_and_refreshed_after_the_file_changes() {
         let Some(directory) = crate::test_support::temp_dir().ok() else {
             return;

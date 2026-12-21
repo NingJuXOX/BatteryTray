@@ -10,7 +10,7 @@ use crate::platform::sync::{NamedMutex, PANEL_MUTEX_NAME};
 use crate::platform::system::{self, AutostartState};
 use crate::profiles::{
     custom_profile, load_profiles, make_ai_prompt_for, next_uid, normalize_profile, protocol_document, save_profiles, slug,
-    unique_key, validate_profile, DeviceProfile, ICON_KINDS, MAX_PROFILES, SUPPORTED_PROTOCOLS,
+    unique_key, validate_profile, DeviceProfile, ICON_KINDS, MAX_PROFILES,
 };
 use crate::protocol::ReadingStatus;
 use crate::snapshot;
@@ -31,6 +31,8 @@ const AUTOSTART_TTL: Duration = Duration::from_secs(30);
 pub(crate) struct Session {
     store: ConfigStore,
     worker: Option<Receiver<Outcome>>,
+    pending_test: Option<DeviceProfile>,
+    tested: Option<DeviceProfile>,
     seen_nav: u64,
     page: String,
     focus: Option<String>,
@@ -55,6 +57,8 @@ impl Session {
         Self {
             store,
             worker: None,
+            pending_test: None,
+            tested: None,
             seen_nav: 0,
             page: normalize_page(page).to_owned(),
             focus,
@@ -66,6 +70,42 @@ impl Session {
 
     pub(crate) fn set_hwnd(&mut self, hwnd: isize) {
         self.hwnd = hwnd;
+    }
+
+    pub(crate) fn preview(&self, draft: &DeviceDraft, save: bool) -> std::result::Result<TestPlan, String> {
+        let snapshot = self.store.snapshot();
+        let p = validated_profile(snapshot.profiles(), draft)?;
+        if save && unchanged_protocol(snapshot.profiles(), &p) {
+            return Ok(TestPlan::Metadata);
+        }
+        draft.reference_percent()?;
+        if !crate::profiles::private_query(&p) {
+            return Ok(TestPlan::Read);
+        }
+        let bytes = crate::protocol::parse_hex(&p.request.bytes_hex).map_err(|e| e.to_string())?;
+        let header = crate::protocol::hex_dump(&bytes[..bytes.len().min(10)]);
+        let target = &p.match_;
+        let mi = if target.interface_number < 0 {
+            "自动".into()
+        } else {
+            target.interface_number.to_string()
+        };
+        let caution = if crate::profiles::identity_warning(&p).is_some() {
+            "匹配弱，请补齐 match_bytes 并核实只读用途。"
+        } else {
+            "请对照协议原文核实来源和只读用途。"
+        };
+        Ok(TestPlan::Confirm(format!(
+            "{:04X}:{:04X} MI={} · {} {} 字节\n{}{}\n{}",
+            target.vid,
+            target.pid,
+            mi,
+            crate::profiles::transfer_modes(&p).0,
+            bytes.len(),
+            header,
+            if bytes.len() > 10 { " …" } else { "" },
+            caution
+        )))
     }
 
     pub(crate) fn execute(&mut self, command: Command) -> Outcome {
@@ -132,9 +172,17 @@ impl Session {
                     }
                 })?
             }
-            Command::Test(draft) => {
+            Command::Test { draft, confirmed } => {
                 let profile = validated_profile(self.store.snapshot().profiles(), &draft)?;
-                self.start(move || run_test(profile))?
+                if crate::profiles::private_query(&profile) && !confirmed {
+                    return Err("请先确认自定义查询报文".into());
+                }
+                let reference = draft.reference_percent()?;
+                let target = profile.clone();
+                let started = self.start(move || run_test(profile, reference))?;
+                self.tested = None;
+                self.pending_test = Some(target);
+                started
             }
             Command::Prompt(draft) => {
                 if self.busy() {
@@ -151,7 +199,8 @@ impl Session {
                     }
                     seed
                 });
-                Effect::Prompt(make_ai_prompt_for(&profile, draft.evidence.trim(), "", ""))
+                draft.reference_percent()?;
+                Effect::Prompt(make_ai_prompt_for(&profile, draft.evidence.trim(), &draft.reference, ""))
             }
             Command::Save(draft) => self.save_device(draft)?,
             Command::MoveDevice { key, target } => {
@@ -200,6 +249,10 @@ impl Session {
     fn save_device(&mut self, draft: DeviceDraft) -> Outcome {
         let mut profiles = load_profiles(&self.store);
         let profile = validated_profile(&profiles, &draft).inspect_err(|error| crate::diag_warn!("保存未落盘：{error}"))?;
+        let tested = self.tested.take();
+        if profile.enabled && !unchanged_protocol(&profiles, &profile) && tested.as_ref() != Some(&profile) {
+            return Err("设备或协议已变化，请重新试读并确认电量。".into());
+        }
         let key = profile.key.clone();
         if let Some(slot) = profiles.iter_mut().find(|item| item.key == key) {
             *slot = profile;
@@ -246,6 +299,9 @@ impl Session {
             Err(TryRecvError::Disconnected) => Err("后台读取异常退出".into()),
         };
         self.worker = None;
+        if let Some(profile) = self.pending_test.take() {
+            self.tested = matches!(outcome, Ok(Effect::Tested { eligible: true, .. })).then_some(profile);
+        }
         Some(outcome)
     }
 
@@ -370,7 +426,36 @@ impl Session {
     }
 }
 
+pub(crate) enum TestPlan {
+    Metadata,
+    Read,
+    Confirm(String),
+}
+
+fn unchanged_protocol(profiles: &[DeviceProfile], p: &DeviceProfile) -> bool {
+    profiles.iter().any(|old| {
+        old.key == p.key
+            && (!p.enabled || old.enabled)
+            && old.protocol == p.protocol
+            && old.match_ == p.match_
+            && old.request == p.request
+            && old.response == p.response
+    })
+}
+
 impl DeviceDraft {
+    fn reference_percent(&self) -> std::result::Result<Option<u8>, String> {
+        let text = self.reference.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        text.parse::<u8>()
+            .ok()
+            .filter(|n| *n <= 100)
+            .map(Some)
+            .ok_or_else(|| "参考电量请输入 0 到 100 的整数，或留空".into())
+    }
+
     pub(crate) fn blank(low_percent: u8) -> Self {
         Self {
             icon: "mouse".into(),
@@ -424,6 +509,7 @@ impl DeviceDraft {
             show_in_tray: profile.show_in_tray,
             low_percent: profile.low_percent,
             json,
+            reference: String::new(),
             evidence: String::new(),
             seed_json: String::new(),
         }
@@ -618,28 +704,7 @@ fn allocate_identity(profiles: &[DeviceProfile], name: &str) -> (String, u32) {
 fn merge_protocol(seed: &DeviceProfile, text: &str) -> std::result::Result<DeviceProfile, String> {
     let incoming: Value =
         serde_json::from_str(text).map_err(|error| format!("JSON 格式错误：第 {} 行第 {} 列", error.line(), error.column()))?;
-    let Some(incoming) = incoming.as_object() else {
-        return Err("JSON 顶层必须是对象".to_owned());
-    };
-    let mut value = seed.to_value().map_err(|_| "设备结构序列化失败".to_owned())?;
-    let Some(target) = value.as_object_mut() else {
-        return Err("设备结构序列化失败".to_owned());
-    };
-    for field in ["match", "request", "response"] {
-        if let Some(item) = incoming.get(field) {
-            if !item.is_object() {
-                return Err(format!("{field} 必须是对象"));
-            }
-            target.insert(field.to_owned(), item.clone());
-        }
-    }
-    if let Some(protocol) = incoming.get("protocol").and_then(Value::as_str) {
-        if !SUPPORTED_PROTOCOLS.contains(&protocol) {
-            return Err(format!("不支持的协议：{protocol}"));
-        }
-        target.insert("protocol".to_owned(), Value::String(protocol.to_owned()));
-    }
-    Ok(normalize_profile(&value, Some(seed.key.as_str()), Some(seed.uid)))
+    crate::profiles::import_protocol(seed, &incoming)
 }
 
 fn list_candidates() -> Outcome {
@@ -665,11 +730,29 @@ fn list_candidates() -> Outcome {
     Ok(Effect::Candidates(devices))
 }
 
-fn run_test(profile: DeviceProfile) -> Outcome {
+fn run_test(profile: DeviceProfile, reference: Option<u8>) -> Outcome {
     let mut reader = BatteryReader::new(WindowsHidBackend::new(), ConfigStore::from_env());
     let reading = reader.read_profile(&profile);
-    let proved = reading.percent.is_some() && matches!(reading.status, ReadingStatus::Ok | ReadingStatus::Charging);
-    Ok(Effect::Tested { line: reading.line(), proved })
+    Ok(test_result(&reading, reference))
+}
+
+fn test_result(reading: &crate::protocol::Reading, reference: Option<u8>) -> Effect {
+    let decoded = crate::analysis::decoded_reading(reading);
+    let close = reading.percent.zip(reference).is_none_or(|(a, b)| a.abs_diff(b) <= 10);
+    let line = match (decoded, reading.percent, reference) {
+        (true, Some(n), Some(r)) if !close => format!("试读 {n}%，参考 {r}%，相差超过 10 个百分点。"),
+        (true, Some(n), _) => format!(
+            "试读 {n}%{}。请核对设备当前电量及在线状态。",
+            if reading.status == ReadingStatus::Charging {
+                "（充电中）"
+            } else {
+                ""
+            }
+        ),
+        _ if !reading.message.is_empty() => reading.message.clone(),
+        _ => reading.line(),
+    };
+    Effect::Tested { line, eligible: decoded && close }
 }
 
 #[cfg(test)]
@@ -780,9 +863,9 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         session.worker = Some(receiver);
         assert!(session.poll().is_none());
-        sender.send(Ok(Effect::Tested { line: "done".into(), proved: true }))?;
+        sender.send(Ok(Effect::Tested { line: "done".into(), eligible: true }))?;
         assert!(session.execute(Command::CheckUpdate).is_err());
-        assert!(matches!(session.poll(), Some(Ok(Effect::Tested { proved: true, .. }))));
+        assert!(matches!(session.poll(), Some(Ok(Effect::Tested { eligible: true, .. }))));
         assert!(!session.busy() && session.poll().is_none());
         Ok(())
     }
@@ -893,6 +976,46 @@ mod tests {
         assert!(prompt.contains("passive feature response"));
         assert!(prompt.contains("向导推荐接口 MI=2"));
         assert!(prompt.contains("/view/6934/manifest.json"));
+        Ok(())
+    }
+
+    #[test]
+    fn references_cache_and_confirmation_gate_enabled_saves() -> std::result::Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut session = session(&dir);
+        let p = crate::profiles::sample_profiles().remove(0);
+        let mut draft = DeviceDraft::from_profile(&p, true, true);
+        draft.key.clear();
+        draft.reference = "101".into();
+        assert!(session.preview(&draft, true).is_err());
+        draft.reference = "75".into();
+        assert!(matches!(session.preview(&draft, true)?, TestPlan::Confirm(_)));
+        assert!(session
+            .execute(Command::Test { draft: draft.clone(), confirmed: false })
+            .is_err());
+        assert!(session.execute(Command::Save(draft.clone())).is_err());
+        assert!(!session.store.path().exists());
+        let mut r = crate::protocol::Reading::new(&p, Some(65), ReadingStatus::Charging, "");
+        assert!(matches!(test_result(&r, Some(75)), Effect::Tested { eligible: true, .. }));
+        assert!(matches!(test_result(&r, Some(76)), Effect::Tested { eligible: false, .. }));
+        r.detail.insert("cached".into(), true.into());
+        assert!(matches!(test_result(&r, None), Effect::Tested { eligible: false, .. }));
+        draft.enabled = false;
+        session.execute(Command::Save(draft))?;
+        let saved = load_profiles(&session.store);
+        assert!(!saved[0].enabled);
+        let mut enable = DeviceDraft::from_profile(&saved[0], true, true);
+        enable.enabled = true;
+        assert!(matches!(session.preview(&enable, true)?, TestPlan::Confirm(_)));
+        assert!(session.execute(Command::Save(enable.clone())).is_err());
+        let tested = validated_profile(&saved, &enable)?;
+        let (tx, rx) = mpsc::channel();
+        session.pending_test = Some(tested);
+        session.worker = Some(rx);
+        tx.send(Ok(Effect::Tested { line: "75%".into(), eligible: true }))?;
+        assert!(matches!(session.poll(), Some(Ok(Effect::Tested { eligible: true, .. }))));
+        assert!(matches!(session.execute(Command::Save(enable))?, Effect::Saved));
+        assert!(load_profiles(&session.store)[0].enabled);
         Ok(())
     }
 }

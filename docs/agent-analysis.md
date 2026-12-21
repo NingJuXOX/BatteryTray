@@ -96,8 +96,11 @@ BattleTray.exe --analyze --vid 0x0B05 --pid 0x1ACE --interface-id 控制集合ID
 - 分析使用两个独立读取器/句柄生命周期，保留每轮查询与原始包，避免本软件内存缓存影响第二轮。Feature-only 主动查询还会先做一次无发送对照，放在 `baseline`；Input 不额外消费，不凭空增加初始化命令。
 - `freshness_check` 记录重复性、完整原始包是否相同、查询成功发送数、对照结果、查询依赖现象和后续检查。`query_dependency_observed` 只表示“对照无有效解码、发送后有有效解码”，不证明实时采样；失败对照也可能只是暂时通信失败。
 - 两次相同值可能是正常稳定电量，也可能来自旧状态；变化值、已发送查询、静态身份匹配、与参考电量一致，同样不能单独排除设备缓存。不能把这些现象判成成功或确定陈旧。
+- 自动化试读建议使用 `--try-protocol 候选.json --protocol-exit`，有参考电量时加 `--expect 75`。涉及私有写报文时，须先核实目标接口和只读用途，再显式加 `--confirm-query`。没有来源证据就停止。不要代用户调用 `--apply-profile`。
+- `protocol_ok=true` 表示解码有效且已提供的参考值在 ±10 个百分点以内，此时 `--protocol-exit` 返回 0。未提供参考值时 `reference_matches=null`。遇到 `decoded_unverified` 且 `needs_user_freshness_check=true` 时停止修改 JSON 和自动重试，请用户手动核对。`reference_mismatch` 表示超出容差，`no_valid_reading` 表示无有效读数，`rejected` 表示未通过前置检查。
+- 自定义 Output→Input 要根据实际回包的命令、子命令和槽位设置 `response.match_bytes`。收到 `warning` 时先核对命令身份。独立充电查询的字段不能移植到电量回包。若官方实现明确使用同一响应的偏移、掩码和比较值，可先启用并注明待插拔复核。
 - 当前适配器未提供设备采样时间/有效动态关联等新鲜度证明，保守返回 `freshness_verified=false`、`candidate_read=false`。`--try-protocol` 同样返回 `ok=false`，另有 `decoded_read`、`reference_matches`、`verification_status`，避免另一条验证入口绕过门槛。不是所有协议都不支持，表示当前工具不能自动证明其新鲜度。
-- `--try-protocol` 新鲜度未确认时退出码为 1，仍会写 `.result.json`。必须读报告区分“已解码、待核验”和真正的访问/传输错误；缺少逐次原始包时 `identical_responses=null`，不能解读成包已变化。
+- `--try-protocol` 默认在新鲜度未确认时返回退出码 1，仍会写 `.result.json`。必须读报告区分“已解码、待核验”和真正的访问/传输错误；缺少逐次原始包时 `identical_responses=null`，不能解读成包已变化。
 - 用户可手动唤醒、重连或冷启动设备后重新枚举并另存报告，对照官方实时电量/在线状态，交维护者复核；工具不会把这些未执行步骤写成已通过，程序重启也不算设备冷启动。禁止模拟输入或自动重置。托盘现有轮询和用户保存的协议不受此诊断门槛影响。
 
 `--analyze` 的 `ok` 仍只表示生成了报告，不表示验证通过。新鲜度未确认时必须反馈报告和缺少的证据，不自动添加设备。

@@ -547,11 +547,11 @@ mod tests {
         shell.open_dialog(DialogKind::SaveUnread);
         shell.refresh_accessibility();
         let names: Vec<String> = shell.accessibility().iter().skip(1).map(|node| node.name.clone()).collect();
-        assert_eq!(names, ["取消", "再次试读", "直接保存"]);
+        assert_eq!(names, ["取消", "再次试读", "停用保存"]);
         let root = &shell.accessibility()[0];
         assert_eq!(root.role, AccessibilityRole::Dialog);
-        assert_eq!(root.name, "未读取到电量");
-        assert_eq!(root.description.as_deref(), Some("试读没读到电量。仍要保存这台设备的协议吗？"));
+        assert_eq!(root.name, "试读未通过");
+        assert_eq!(root.description.as_deref(), Some("只能保存为停用设备，重新启用时需试读。"));
         let card = root.bounds;
         for (index, offset) in [324.0, 220.0, 116.0].into_iter().enumerate() {
             let button = &shell.accessibility()[index + 1];

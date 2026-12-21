@@ -9,7 +9,9 @@
 use crate::battery::{HidBackend, HidInterface, OpenOptions};
 use crate::config::ConfigStore;
 use crate::platform::hid::{enumerate_hid, WindowsHidBackend};
-use crate::profiles::{load_profiles, next_uid, normalize_profile, protocol_document, save_profiles, slug};
+use crate::profiles::{
+    custom_profile, import_protocol, load_profiles, next_uid, private_query, protocol_document, save_profiles, slug,
+};
 use crate::protocol::{hex_dump, parse_hex};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -271,6 +273,8 @@ pub struct SendSpec {
     pub settle_ms: u32,
     pub timeout_ms: u32,
     pub read_len: u16,
+    pub read_report_id: u8,
+    pub confirm_query: bool,
 }
 
 /// Sends one read-only query and returns the raw reports.
@@ -279,12 +283,28 @@ pub struct SendSpec {
 /// sends bytes supplied by the caller. Firmware upgrade, pairing and factory
 /// reset commands must never be issued through this entry point.
 pub fn send(spec: &SendSpec) -> Value {
+    if !spec.confirm_query {
+        return json!({"ok":false,"error":"请核实目标及只读命令后显式提供 --confirm-query"});
+    }
+    if !matches!(spec.mode.as_str(), "feature" | "output")
+        || spec.vid == 0
+        || spec.pid == 0
+        || spec.settle_ms > 5000
+        || !(50..=10000).contains(&spec.timeout_ms)
+        || spec.read_len > 4096
+        || spec.mi.is_some_and(|mi| !(0..=255).contains(&mi))
+    {
+        return json!({"ok":false,"error":"请检查 VID/PID、MI、mode、等待时间或长度"});
+    }
+    if spec.mode == "output" && (spec.read_len != 0 || spec.read_report_id != 0) {
+        return json!({"ok":false,"error":"--read-len 和 --read-report-id 仅适用于 Feature"});
+    }
     let payload = match parse_hex(&spec.hex) {
         Ok(payload) if !payload.is_empty() => payload,
         Ok(_) => return json!({"ok": false, "error": "请求字节为空"}),
         Err(error) => return json!({"ok": false, "error": error.to_string()}),
     };
-    let interface = match pick_interface(spec.vid, spec.pid, spec.mi, &spec.mode) {
+    let interface = match pick_interface(spec) {
         Ok(interface) => interface,
         Err(error) => {
             return json!({"ok": false, "error": error});
@@ -317,7 +337,7 @@ pub fn send(spec: &SendSpec) -> Value {
         match device.write_output(&payload) {
             Ok(true) => {
                 std::thread::sleep(Duration::from_millis(u64::from(spec.settle_ms)));
-                let deadline = Instant::now() + Duration::from_millis(u64::from(spec.timeout_ms.max(100)));
+                let deadline = Instant::now() + Duration::from_millis(u64::from(spec.timeout_ms));
                 let mut last_error = None;
                 while Instant::now() < deadline {
                     let remaining = deadline
@@ -352,7 +372,7 @@ pub fn send(spec: &SendSpec) -> Value {
             Ok(true) => {
                 std::thread::sleep(Duration::from_millis(u64::from(spec.settle_ms)));
                 let read_len = (spec.read_len > 0).then_some(usize::from(spec.read_len));
-                match device.get_feature(read_len, 0) {
+                match device.get_feature(read_len, spec.read_report_id) {
                     Ok(Some(bytes)) => responses.push(json!({
                         "kind": "feature",
                         "hex": hex_dump(&bytes),
@@ -382,32 +402,44 @@ pub fn send(spec: &SendSpec) -> Value {
     })
 }
 
-fn pick_interface(vid: u16, pid: u16, mi: Option<i16>, mode: &str) -> std::result::Result<HidInterface, String> {
-    let interfaces = enumerate_hid().map_err(|error| format!("HID 枚举失败：{error}"))?;
-    let mut matches = interfaces
-        .into_iter()
-        .filter(|item| item.vendor_id == vid && item.product_id == pid && mi.is_none_or(|wanted| item.interface_number == wanted))
-        .collect::<Vec<_>>();
-    if matches.is_empty() {
-        return Err(format!("没有找到 VID=0x{vid:04X} PID=0x{pid:04X} 的接口"));
+fn pick_interface(spec: &SendSpec) -> std::result::Result<HidInterface, String> {
+    let interfaces = enumerate_hid().map_err(|e| format!("HID 枚举失败：{e}"))?;
+    let mut p = custom_profile("send", "原始查询", 1);
+    p.match_.vid = spec.vid;
+    p.match_.pid = spec.pid;
+    p.match_.interface_number = spec.mi.unwrap_or(-1);
+    p.protocol = if spec.mode == "feature" {
+        "hid_feature"
+    } else {
+        "hid_output_input"
     }
-    // Prefer the interface that actually supports the requested transfer.
-    matches.sort_by_key(|item| {
-        let suitable = if mode == "feature" {
-            item.feature_len > 0
-        } else {
-            item.output_len > 0 && item.input_len > 0
-        };
-        !suitable
-    });
-    Ok(matches.remove(0))
+    .into();
+    p.request.bytes_hex = spec.hex.clone();
+    p.request.read_len = spec.read_len;
+    crate::battery::select_interface(&p, &interfaces)?
+        .cloned()
+        .ok_or_else(|| "未找到目标 HID 接口".into())
 }
 
-/// Validates, merges and persists one or more device profiles.
-///
-/// Input is a JSON object or array. Existing devices are replaced by key; new
-/// ones get the next free tray UID. Nothing is written when validation fails.
-pub fn apply_profile_json(text: &str, test: bool, dry_run: bool) -> Value {
+/// Validate the entire batch before I/O. A missing confirmation never writes config.
+fn apply_profile_json(text: &str, dry_run: bool, confirm_apply: bool, confirm_query: bool) -> Value {
+    let store = ConfigStore::from_env();
+    apply_with_reader(&store, text, dry_run, confirm_apply, confirm_query, |wanted| {
+        crate::battery::BatteryReader::new(WindowsHidBackend::new(), store.clone()).read_profiles(wanted)
+    })
+}
+
+fn apply_with_reader(
+    store: &ConfigStore,
+    text: &str,
+    dry_run: bool,
+    confirm_apply: bool,
+    confirm_query: bool,
+    read: impl FnOnce(&[crate::profiles::DeviceProfile]) -> Vec<crate::protocol::Reading>,
+) -> Value {
+    if !dry_run && !confirm_apply {
+        return json!({"ok":false,"config_written":false,"error":"请先 --dry-run，核实读数后显式提供 --confirm-apply 才能写入配置"});
+    }
     let parsed: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(error) => return json!({"ok": false, "error": format!("JSON 解析失败：{error}")}),
@@ -421,8 +453,8 @@ pub fn apply_profile_json(text: &str, test: bool, dry_run: bool) -> Value {
         return json!({"ok": false, "error": "没有设备配置"});
     }
 
-    let store = ConfigStore::from_env();
-    let mut profiles = load_profiles(&store);
+    let previous = load_profiles(store);
+    let mut profiles = previous.clone();
     let mut applied = Vec::new();
     let mut errors = Vec::new();
 
@@ -438,10 +470,35 @@ pub fn apply_profile_json(text: &str, test: bool, dry_run: bool) -> Value {
         let existing_key = object.get("key").and_then(Value::as_str).map(str::to_owned);
         let key = existing_key.unwrap_or_else(|| slug(&name));
         let existing = profiles.iter().position(|item| item.key == key);
+        if existing.is_some() && !object.contains_key("key") {
+            errors.push(format!("设备 {key} 已存在，更新协议必须显式指定 key"));
+            continue;
+        }
+        if existing.is_none() && profiles.len() >= crate::profiles::MAX_PROFILES {
+            errors.push("设备数量已达上限".into());
+            continue;
+        }
         let uid = existing
             .map(|index| profiles[index].uid)
             .unwrap_or_else(|| next_uid(&profiles));
-        let profile = normalize_profile(value, Some(&key), Some(uid));
+        if applied.iter().any(|item: &Value| item["key"] == key) {
+            errors.push(format!("重复的设备 key：{key}"));
+            continue;
+        }
+        let seed = existing
+            .map(|i| profiles[i].clone())
+            .unwrap_or_else(|| custom_profile(&key, &name, uid));
+        let profile = match import_protocol(&seed, value) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("第 {} 项：{e}", index + 1));
+                continue;
+            }
+        };
+        if private_query(&profile) && !confirm_query {
+            errors.push(format!("{key} 涉及自定义写报文，核实只读用途后需 --confirm-query"));
+            continue;
+        }
         let item_errors = crate::profiles::validate_profile(&profile);
         if !item_errors.is_empty() {
             errors.extend(item_errors);
@@ -452,6 +509,7 @@ pub fn apply_profile_json(text: &str, test: bool, dry_run: bool) -> Value {
             "name": profile.name,
             "uid": profile.uid,
             "protocol": profile.protocol,
+            "warning": crate::profiles::identity_warning(&profile),
         }));
         match existing {
             Some(index) => profiles[index] = profile,
@@ -462,87 +520,60 @@ pub fn apply_profile_json(text: &str, test: bool, dry_run: bool) -> Value {
         return json!({
             "ok": false,
             "errors": errors,
+            "config_written":false,
             "hint": "修正后再提交；未写入任何配置。",
         });
     }
 
-    // A dry run validates and reads the device but leaves config.json alone,
-    // so the agent can ask the user whether the value looks right first.
-    let effective = if dry_run {
-        profiles
-    } else {
-        match save_profiles(&store, &profiles) {
-            Ok(saved) => saved,
-            Err(error) => {
-                return json!({
-                    "ok": false,
-                    "error": error.to_string(),
-                    "hint": "若命令从构建目录/受限沙箱启动，请改用桌面上的主程序再试。",
-                })
-            }
-        }
-    };
-
-    let readings = if test {
-        let wanted = applied
-            .iter()
-            .filter_map(|item| item.get("key").and_then(Value::as_str))
-            .filter_map(|key| effective.iter().find(|profile| profile.key == key))
-            .cloned()
-            .collect::<Vec<_>>();
-        // Enumerate once for the whole run instead of once per device: a
-        // SetupAPI walk is the slowest part of a test read and its result is
-        // the same for every interface.
-        let mut reader = crate::battery::BatteryReader::new(WindowsHidBackend::new(), store.clone());
-        reader
-            .read_profiles(&wanted)
-            .into_iter()
-            .map(|reading| {
-                json!({
-                    "key": reading.key,
-                    "name": reading.name,
-                    "percent": reading.percent,
-                    "status": format!("{:?}", reading.status),
-                    "message": reading.message,
-                    "source": reading.source,
-                })
+    let errors = crate::profiles::validate_profiles(&profiles);
+    if !errors.is_empty() {
+        return json!({"ok":false,"config_written":false,"errors":errors});
+    }
+    let wanted = applied
+        .iter()
+        .filter_map(|item| item.get("key").and_then(Value::as_str))
+        .filter_map(|key| profiles.iter().find(|profile| profile.key == key))
+        .cloned()
+        .collect::<Vec<_>>();
+    let results = read(&wanted);
+    let passed = results.len() == wanted.len() && results.iter().all(crate::analysis::decoded_reading);
+    let readings = results
+        .into_iter()
+        .map(|reading| {
+            json!({
+                "key": reading.key,
+                "name": reading.name,
+                "percent": reading.percent,
+                "status": format!("{:?}", reading.status),
+                "message": reading.message,
+                "source": reading.source,
             })
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-
-    json!({
-        "ok": true,
-        "config_path": store.path().display().to_string(),
-        "applied": applied,
-        "device_count": effective.len(),
-        "test_readings": readings,
-        "dry_run": dry_run,
-        "config_written": !dry_run,
-        "next_step": if dry_run {
-            "把 test_readings 里的电量告诉用户并询问是否合理；确认后去掉 --dry-run 正式写入。"
-        } else {
-            "配置已写入，托盘会在下次刷新时生效。"
-        },
-    })
+        })
+        .collect::<Vec<_>>();
+    if !passed {
+        return json!({"ok":false,"config_written":false,"dry_run":dry_run,"test_readings":readings,"error":"有设备未通过试读，本批次未写入"});
+    }
+    if !dry_run {
+        if load_profiles(store) != previous {
+            return json!({"ok":false,"config_written":false,"error":"试读期间配置已更改，请重新核对设备"});
+        }
+        if let Err(error) = save_profiles(store, &profiles) {
+            return json!({"ok":false,"error":error.to_string(),"config_written":false});
+        }
+    }
+    json!({"ok":true,"config_path":store.path().display().to_string(),"applied":applied,"device_count":profiles.len(),
+        "test_readings":readings,"dry_run":dry_run,"config_written":!dry_run,"freshness_verified":false,
+        "next_step":if dry_run{"请人工核实当前电量及在线状态，再用 --confirm-apply 写入。"}else{"配置已写入，托盘下次刷新时生效。"}})
 }
 
 /// Protocol-only exports have no display name or persisted key. Supply temporary
 /// metadata for validation without asking an agent to invent saved identities.
-fn protocol_probe_profile(value: &Value) -> crate::profiles::DeviceProfile {
-    let mut profile = normalize_profile(value, Some("protocol_probe"), Some(1));
-    if profile.name.trim().is_empty() {
-        profile.name = "协议试读".to_owned();
-    }
-    profile
+fn protocol_probe_profile(value: &Value) -> std::result::Result<crate::profiles::DeviceProfile, String> {
+    import_protocol(&custom_profile("protocol_probe", "协议试读", 1), value)
 }
 
-/// Reads one protocol on the live device and returns a revision hint.
-///
-/// Never writes `config.json`. Decode/reference agreement does not establish
-/// device-sample freshness; expose those facts separately from verified success.
-pub fn try_protocol_json(text: &str, expect: Option<u8>) -> Value {
+/// A probe never writes config. Private writes require explicit confirmation.
+fn try_protocol_json(text: &str, expect: Option<u8>, confirm_query: bool) -> Value {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(error) => {
@@ -560,18 +591,29 @@ pub fn try_protocol_json(text: &str, expect: Option<u8>) -> Value {
             expect,
         );
     }
-    let profile = protocol_probe_profile(&parsed);
+    let profile = match protocol_probe_profile(&parsed) {
+        Ok(p) => p,
+        Err(error) => return refusal(&error, "按错误修正协议 JSON。不要删除响应身份字段。", expect),
+    };
     let errors = crate::profiles::validate_profile(&profile);
     if !errors.is_empty() {
         return json!({
             "ok": false,
             "wrote_config": false,
+            "protocol_ok":false,"verification_status":"rejected","retry_recommended":false,
             "expect": expect,
             "errors": errors,
         "revise": "按 errors 改字段。protocol 只能是 hid_feature、hid_output_input、hid_event、hid_exchange 或 logitech_hidpp；新设备优先只读候选，不要写配置。",
         });
     }
 
+    if private_query(&profile) && !confirm_query {
+        return refusal(
+            "私有写报文尚未确认",
+            "核实只读来源与目标后提供 --confirm-query，或用 --analyze --protocol 和 --evidence 留存依据。",
+            expect,
+        );
+    }
     let store = ConfigStore::from_env();
     let mut reader = crate::battery::BatteryReader::new(WindowsHidBackend::new(), store);
     let reading = reader.read_profile(&profile);
@@ -592,7 +634,12 @@ fn protocol_probe_result(
         (Some(_), None) => true,
         _ => false,
     };
-    let revise = if decoded {
+    let revise = if decoded && close && expect.is_none() {
+        "已解码，未提供参考电量，新鲜度未确认。停止修改 JSON 和自动重试，请用户核对设备当前电量及在线状态。".to_owned()
+    } else if decoded && close {
+        "协议已解码，新鲜度未确认。停止修改 JSON 和自动重试，请用户核对设备当前电量、在线状态，手动唤醒或重连后再核实。"
+            .to_owned()
+    } else if decoded {
         format!("{} 新鲜度未确认，不能作为验证成功：请用 --analyze --protocol 保存独立双轮读取及可用的无发送对照；私有查询需 --evidence。不要因为读到数值而省略官方必要查询；需用户手动唤醒、重连或冷启动后另留报告。", revise_hint(reading.status, reading.percent, expect, &received, &reading.message, reading.detail.get("matched").and_then(Value::as_bool)))
     } else if reading.detail.get("win32_code").and_then(Value::as_u64) == Some(31) {
         "Win32 31 是本轮传输的通用失败，不能证明独占或休眠。保留完整候选和 --analyze 报告，核对 Output 路径、接口、Report ID 和补零后的长度；不要删除身份校验或盲目修改偏移。".to_owned()
@@ -611,8 +658,14 @@ fn protocol_probe_result(
     json!({
         "ok": decoded && close && check["freshness_verified"] == true,
         "decoded_read": decoded,
-        "reference_matches": expect.map(|_| close),
-        "verification_status": if decoded {"decoded_unverified"} else {"no_valid_reading"},
+        "protocol_ok": decoded && close,
+        "freshness_verified":check["freshness_verified"],
+        "needs_user_freshness_check": decoded && close && check["freshness_verified"]!=true,
+        "retry_recommended": !decoded && reading.status==crate::protocol::ReadingStatus::Busy,
+        "warning":crate::profiles::identity_warning(profile),
+        "read_len_scope":"feature",
+        "reference_matches": expect.map(|_| decoded && close),
+        "verification_status": if !decoded {"no_valid_reading"} else if !close {"reference_mismatch"} else {"decoded_unverified"},
         "freshness_check": check,
         "wrote_config": false,
         "expect": expect,
@@ -631,6 +684,7 @@ fn refusal(error: &str, revise: &str, expect: Option<u8>) -> Value {
     json!({
         "ok": false,
         "wrote_config": false,
+        "protocol_ok":false,"retry_recommended":false,"verification_status":"rejected",
         "expect": expect,
         "error": error,
         "revise": revise,
@@ -897,6 +951,10 @@ fn run_analysis(arguments: &[String], options: &HashMap<String, String>) -> i32 
 /// only one exe to distribute and share.
 pub fn run_command(arguments: &[String]) -> Option<i32> {
     let has = |key: &str| arguments.iter().any(|item| item == key);
+    if has("--version") {
+        println!("BatteryTray {}", env!("CARGO_PKG_VERSION"));
+        return Some(0);
+    }
     if has("--help") || has("-h") {
         print_help();
         return Some(0);
@@ -948,15 +1006,40 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
             Some(value) => value.clone(),
             None => return Some(fail("缺少参数 --hex")),
         };
-        let spec = SendSpec {
-            vid,
-            pid,
-            mi: options.get("--mi").and_then(|value| value.parse::<i16>().ok()),
-            hex,
-            mode: options.get("--mode").map(String::as_str).unwrap_or("feature").to_owned(),
-            settle_ms: number_option(&options, "--settle-ms", 50),
-            timeout_ms: number_option(&options, "--timeout-ms", 1000),
-            read_len: number_option(&options, "--read-len", 0) as u16,
+        let bounded = |key: &str, default: u16, max: u16| -> std::result::Result<u16, String> {
+            if !has(key) && !options.contains_key(key) {
+                return Ok(default);
+            }
+            let n = parse_number(options.get(key), key)?;
+            if n > max {
+                return Err(format!("{key} 必须在 0..={max}"));
+            }
+            Ok(n)
+        };
+        let parsed = (|| -> std::result::Result<SendSpec, String> {
+            Ok(SendSpec {
+                vid,
+                pid,
+                mi: if has("--mi") || options.contains_key("--mi") {
+                    Some(bounded("--mi", 0, 255)? as i16)
+                } else {
+                    None
+                },
+                hex,
+                mode: options
+                    .get("--mode")
+                    .cloned()
+                    .unwrap_or_else(|| if has("--mode") { String::new() } else { "feature".into() }),
+                settle_ms: u32::from(bounded("--settle-ms", 50, 5000)?),
+                timeout_ms: u32::from(bounded("--timeout-ms", 1000, 10000)?),
+                read_len: bounded("--read-len", 0, 4096)?,
+                read_report_id: bounded("--read-report-id", 0, 255)? as u8,
+                confirm_query: has("--confirm-query"),
+            })
+        })();
+        let spec = match parsed {
+            Ok(s) => s,
+            Err(e) => return Some(fail(&e)),
         };
         return Some(emit_json(send(&spec)));
     }
@@ -975,9 +1058,10 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
                 Ok(value) if value <= 100 => Some(value),
                 _ => return Some(fail("--expect 必须是 0 到 100 的整数")),
             },
+            None if has("--expect") => return Some(fail("缺少 --expect 参考电量")),
             None => None,
         };
-        let mut value = try_protocol_json(&text, expect);
+        let mut value = try_protocol_json(&text, expect, has("--confirm-query"));
         if path != "-" {
             let result_path = format!("{path}.result.json");
             if let Some(object) = value.as_object_mut() {
@@ -992,7 +1076,7 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
                 Err(error) => crate::diag_err!("试读结果无法序列化：{error}"),
             }
         }
-        return Some(emit_json(value));
+        return Some(emit_result(value, if has("--protocol-exit") { "protocol_ok" } else { "ok" }));
     }
     if has("--apply-profile") {
         let index = arguments.iter().position(|item| item == "--apply-profile").unwrap_or(0);
@@ -1005,8 +1089,7 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
             Err(error) => return Some(fail(&error)),
         };
         let dry_run = has("--dry-run");
-        let test = has("--test") || dry_run;
-        return Some(emit_json(apply_profile_json(&text, test, dry_run)));
+        return Some(emit_json(apply_profile_json(&text, dry_run, has("--confirm-apply"), has("--confirm-query"))));
     }
 
     // Human-readable commands inherited from the former standalone CLI.
@@ -1061,10 +1144,10 @@ fn print_help() {
     println!("  --catalog                          列出配置、设备与全部 HID 接口");
     println!("  --export-protocol <key>            打印可粘贴的协议 JSON（不含名称和图标）");
     println!("  --scan --vid 0x1234 --pid 0x5678     只读收集原始响应");
-    println!("  --send --hex \"00 20 01\" [--mode output] [--mi N] [--timeout-ms N]");
-    println!("  --try-protocol device.json [--expect 60]  实机试读，不写配置，并给出修改提示");
+    println!("  --send --confirm-query --vid VID --pid PID --hex \"00 20 01\" [--mode feature|output] [--mi N] [--read-report-id N] [--read-len N]（后两项仅 Feature）");
+    println!("  --try-protocol device.json [--expect 60] [--protocol-exit]  仅试读。--protocol-exit 按 protocol_ok 返回退出码，不证明新鲜度。");
     println!("  --apply-profile device.json --dry-run  试读电量但不写配置");
-    println!("  --apply-profile device.json --test      整份写入并实测（不走向导的字段合并）");
+    println!("  --apply-profile device.json --confirm-apply  全部试读通过后写入，仅合并协议字段，保留已有设备的名称与图标。自定义写报文均需核实后加 --confirm-query。");
     println!("--try-protocol 把同一份 JSON 再写入 device.json.result.json，终端没有回显时读这个文件。");
     println!("新鲜度未证实时 candidate_read/try-protocol 的 ok 为 false；decoded_read 仅表示解码数值，检查 freshness_check，不能据两次同值声称当前电量读取成功。");
     println!("logitech_hidpp 自动发现 0x1004/0x1000；多个配对设备时按 detail.device_indices 指定 request.device_index。");
@@ -1072,7 +1155,7 @@ fn print_help() {
     println!("--export-protocol 的标准输出就是这份 JSON，不是带 ok 字段的信封。");
     println!("  --apply-profile -                     从标准输入读取配置");
     println!();
-    println!("其它：--once / --debug / --probe / --list-hid / --install / --install-desktop");
+    println!("其它：--version / --once / --debug / --probe / --list-hid / --install / --install-desktop");
 }
 
 fn fail(message: &str) -> i32 {
@@ -1102,11 +1185,15 @@ fn print_protocol(key: &str) -> i32 {
 }
 
 fn emit_json(value: Value) -> i32 {
+    emit_result(value, "ok")
+}
+
+fn emit_result(value: Value, success_key: &str) -> i32 {
     match serde_json::to_string_pretty(&value) {
         Ok(text) => println!("{text}"),
         Err(error) => return fail(&format!("JSON 输出失败：{error}")),
     }
-    if value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+    if value.get(success_key).and_then(Value::as_bool).unwrap_or(false) {
         0
     } else {
         1
@@ -1216,6 +1303,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn version_query_does_not_launch_the_tray() {
+        assert_eq!(run_command(&["--version".to_owned()]), Some(0));
+    }
+
+    #[test]
     fn slug_matches_expected_rules() {
         assert_eq!(slug("Keychron K8 Pro"), "keychron_k8_pro");
         assert_eq!(slug("  测试鼠标 A5 "), "a5");
@@ -1224,7 +1316,7 @@ mod tests {
 
     #[test]
     fn try_protocol_rejects_bad_json_without_writing_config() {
-        let value = try_protocol_json("{", None);
+        let value = try_protocol_json("{", None, false);
         assert_eq!(value["ok"], false);
         assert_eq!(value["wrote_config"], false);
         let revise = value["revise"].as_str().unwrap_or("");
@@ -1266,6 +1358,14 @@ mod tests {
         assert_eq!(result["ok"], false);
         assert_eq!(result["decoded_read"], true);
         assert_eq!(result["reference_matches"], true);
+        assert_eq!(result["protocol_ok"], true);
+        assert_eq!(result["needs_user_freshness_check"], true);
+        assert_eq!(result["retry_recommended"], false);
+        assert_eq!(emit_result(result.clone(), "protocol_ok"), 0);
+        assert_eq!(emit_json(result.clone()), 1);
+        let mismatch = protocol_probe_result(&profile, &reading, Some(71));
+        assert_eq!(mismatch["verification_status"], "reference_mismatch");
+        assert_eq!(mismatch["protocol_ok"], false);
         assert_eq!(result["verification_status"], "decoded_unverified");
         assert_eq!(result["freshness_check"]["freshness_verified"], false);
         assert!(result["revise"].as_str().unwrap_or("").contains("新鲜度未确认"));
@@ -1307,7 +1407,7 @@ mod tests {
     #[test]
     fn protocol_only_document_can_be_probed_without_saved_metadata() {
         let source = json!({"protocol":"hid_exchange","match":{"vid":2821,"pid":6934},"request":{"write":"none","read":"feature"},"response":{"battery_offset":5,"report_id":3}});
-        let profile = protocol_probe_profile(&source);
+        let profile = protocol_probe_profile(&source).unwrap_or_else(|_| unreachable!());
         assert!(crate::profiles::validate_profile(&profile).is_empty());
         assert_eq!(profile.key, "protocol_probe");
         assert_eq!(source.get("key"), None);
@@ -1413,5 +1513,62 @@ mod tests {
             assert_eq!(parsed.feature_id, Some(7));
             assert_eq!(parsed.listen_ms, 1000);
         }
+    }
+
+    #[test]
+    fn private_writes_require_explicit_confirmation() {
+        let profile = crate::profiles::sample_profiles().remove(0);
+        let text = profile.to_value().unwrap_or_default().to_string();
+        let report = try_protocol_json(&text, None, false);
+        assert_eq!(report["wrote_config"], false);
+        assert!(report["revise"].as_str().is_some_and(|v| v.contains("--confirm-query")));
+        let spec = SendSpec {
+            vid: 1,
+            pid: 2,
+            mi: None,
+            hex: "00 00".into(),
+            mode: "feature".into(),
+            settle_ms: 0,
+            timeout_ms: 50,
+            read_len: 8,
+            read_report_id: 7,
+            confirm_query: false,
+        };
+        assert_eq!(send(&spec)["ok"], false);
+        assert_eq!(try_protocol_json("{}", None, true)["protocol_ok"], false);
+    }
+
+    #[test]
+    fn apply_checks_before_writing_and_preserves_local_metadata() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::protocol::{Reading, ReadingStatus};
+        let temp = tempfile::tempdir()?;
+        let store = ConfigStore::new(temp.path().to_path_buf());
+        let initial = crate::profiles::sample_profiles();
+        save_profiles(&store, &initial)?;
+        let original = std::fs::read(store.path())?;
+        let mut changed = initial[0].to_value()?;
+        changed["name"] = "external".into();
+        changed["request"]["settle_ms"] = 32.into();
+        let text = changed.to_string();
+        for (dry, save, query) in [(false, false, true), (false, true, false), (true, false, false)] {
+            let result = apply_with_reader(&store, &text, dry, save, query, |_| unreachable!());
+            assert_eq!(result["ok"], false);
+        }
+        let batch = json!([changed, initial[1].to_value()?]).to_string();
+        let failed = apply_with_reader(&store, &batch, false, true, true, |ps| {
+            vec![
+                Reading::new(&ps[0], Some(60), ReadingStatus::Ok, ""),
+                Reading::new(&ps[1], None, ReadingStatus::Offline, ""),
+            ]
+        });
+        assert_eq!(failed["config_written"], false);
+        let ok = |ps: &[crate::profiles::DeviceProfile]| vec![Reading::new(&ps[0], Some(60), ReadingStatus::Ok, "")];
+        assert_eq!(apply_with_reader(&store, &text, true, false, true, ok)["config_written"], false);
+        assert_eq!(std::fs::read(store.path())?, original);
+        assert_eq!(apply_with_reader(&store, &text, false, true, true, ok)["config_written"], true);
+        let after = load_profiles(&store);
+        assert_eq!(after[0].name, initial[0].name);
+        assert_eq!(after[0].request.settle_ms, 32);
+        Ok(())
     }
 }

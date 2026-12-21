@@ -39,6 +39,7 @@ pub(crate) struct DeviceDraft {
     pub json: String,
     pub evidence: String,
     pub seed_json: String,
+    pub reference: String,
 }
 
 /// A local resource opened in the user's default application.
@@ -61,7 +62,7 @@ pub(crate) enum Command {
     DownloadUpdate { tag: String, asset: ReleaseAsset },
     Candidates,
     Scan { vid: u16, pid: u16, request_id: u64 },
-    Test(DeviceDraft),
+    Test { draft: DeviceDraft, confirmed: bool },
     Prompt(DeviceDraft),
     Save(DeviceDraft),
     MoveDevice { key: String, target: String },
@@ -104,7 +105,7 @@ pub(crate) enum Effect {
     Icon { tray: bool, path: String },
     Candidates(Vec<CandidateState>),
     Scanned { request_id: u64, evidence: String },
-    Tested { line: String, proved: bool },
+    Tested { line: String, eligible: bool },
     Update(UpdateInfo),
     Downloaded { path: String, digest: [u8; 32], size: u64 },
 }

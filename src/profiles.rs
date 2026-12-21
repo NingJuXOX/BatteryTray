@@ -14,6 +14,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod import;
+#[cfg(windows)]
+pub(crate) use import::{check_import, private_query};
+pub(crate) use import::{check_response_identity, last_response_offset, query_budget, transfer_modes, QUERY_BUDGET_MS};
+pub use import::{identity_warning, import_protocol};
+
 /// Current device-list schema version.
 pub const DEVICES_VERSION: u64 = 1;
 
@@ -710,6 +716,9 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
             errors.push(format!("{name} 的 HID++ 查询由程序生成，bytes_hex 必须留空"));
         }
     }
+    if let Err(error) = query_budget(profile) {
+        errors.push(error);
+    }
     if profile.protocol == "hid_exchange" {
         if !EXCHANGE_WRITE_MODES.contains(&profile.request.write.as_str()) {
             errors.push(format!("{name} 的 request.write 必须是 none、feature 或 output"));
@@ -756,26 +765,17 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
         if profile.response.battery_scale == 0.0 || !profile.response.battery_scale.is_finite() {
             errors.push(format!("{name} 的 battery_scale 不能为 0"));
         }
-        let max_offset = (profile.response.battery_offset + i32::from(profile.response.battery_bytes.max(1)) - 1)
-            .max(profile.response.valid_offset)
-            .max(profile.response.online_offset)
-            .max(profile.response.charging_offset)
-            .max(
-                profile
-                    .response
-                    .match_bytes
-                    .iter()
-                    .map(|rule| rule.offset)
-                    .max()
-                    .unwrap_or(-1),
-            );
-        let match_len = profile
-            .match_
-            .input_len
-            .max(profile.match_.output_len)
-            .max(profile.match_.feature_len) as i32;
-        if match_len > 0 && max_offset >= match_len {
-            errors.push(format!("{name} 的响应偏移 {max_offset} 超出接口长度 {match_len}"));
+        let offset = last_response_offset(profile);
+        let (_, read) = transfer_modes(profile);
+        let feature = if profile.request.read_len > 0 {
+            profile.request.read_len
+        } else {
+            profile.match_.feature_len
+        };
+        for (kind, len) in [("input", profile.match_.input_len), ("feature", feature)] {
+            if (read == kind || read == "both") && len > 0 && offset >= i32::from(len) {
+                errors.push(format!("{name} 的响应偏移 {offset} 超出接口长度 {len}（{kind}）"));
+            }
         }
     }
     errors
@@ -913,6 +913,7 @@ pub(crate) fn save_profiles_with_notification(
 }
 
 /// Move the original JSON object, keeping protocol extensions and icon paths intact.
+#[cfg(any(windows, test))]
 pub(crate) fn move_device(store: &ConfigStore, key: &str, target: &str) -> Result<()> {
     store.edit(|config| {
         check_devices_version(config)?;
@@ -940,57 +941,32 @@ pub(crate) fn move_device(store: &ConfigStore, key: &str, target: &str) -> Resul
 /// plus `match`, `request` and `response`.
 /// `{program_path}` resolves to the running executable at copy time.
 /// `{device_block}` carries the evidence for the device the user selected.
-const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows HID 只读电量协议分析助手，为 BatteryTray 接入向导生成协议 JSON。用户会粘贴后点「读取并导入」，实机试读并确认数字后才保存；只合并 protocol、match、request、response。不要自己写配置，不要执行 --apply-profile。
-
-【目标】
-- 设备：{name}；{vid_pid}
+const AI_PROMPT_TEMPLATE: &str = r##"为 BatteryTray 接入向导生成 Windows HID 只读电量协议。用户粘贴后试读并核对电量，确认后保存。不要写配置，不要执行 --apply-profile。
+设备 {name}，{vid_pid}
 {device_block}
-- Windows 10/11；程序：{program_path}
-- 用户看到的电量大约：{expected_percent}
-- 官方驱动：{driver_source}
-- {interface_lock}
+用户看到的电量大约：{expected_percent}
+官方驱动：{driver_source}
+{interface_lock}
 {vendor_route}
 
-【必须先用本 EXE 诊断】
-所有实机枚举、读取和查询必须通过本 EXE 完成；不得另写 hidapi/pyusb/Windows HID 脚本或让网页读设备。官方 JS 只作静态取证。
+【取证】
+只用此 EXE 实机诊断，勿另写 HID 脚本或让网页操作设备。先执行
 "{program_path}" --analyze {analyze_target}
-等待进程退出后读取 %APPDATA%\BatteryTray\diagnostics 下的 JSON 和 .json.md；--out 可指定新.json文件。无终端回显不代表失败；analyze的ok仅表示诊断完成，decoded_read只代表解码数值，不能称为当前电量读取成功。
-先尝试报告中的已知候选；无候选则按 brand_guide 继续查目标型号。补读已声明 Feature 用 --feature-id N --passive-only；监听厂商 Input 用 --listen-ms 1000。偏移未知时用 --protocol 查询.json --raw-only，仅填 hid_exchange 的 match/request 和已知响应身份，不编造 battery_offset；此模式只取原始包，不生成电量协议。取得新协议后用同一 EXE --analyze {analyze_target} --protocol 候选.json 重试；发送私有 Feature/Output 查询还必须加 --evidence 来源.json，记录 source/function/read_only_reason（可附sha256）。没有本工具证据，不能声称独占或实测成功。
-32/33=共享冲突但所有者未知；5=拒绝访问；超时/无报告不能证明独占；batterytray_internal_contention=本程序锁冲突。相关进程不是占用者证据。普通键鼠集合拒绝不影响继续分析可读厂商接口。目标电量接口访问失败则停止猜命令，报告访问模式、阶段及原码，交用户转维护者；不退出厂商软件、不改服务或提权。
+等待退出后读 %APPDATA%\BatteryTray\diagnostics 的 JSON 和 .json.md，--out 指定新文件。ok 仅表示完成诊断。优先原样试读标准字段「自动识别」候选。按 brand_guide 查该型号官方驱动或静态 JS 的完整调用链，记录 URL、SHA-256、查询构帧、传输与解码函数。区分 USB/RF 与接收器下游型号。设备或接口不唯一先问。
+可加 --feature-id N --passive-only 或 --listen-ms 1000。新候选加 --protocol 候选.json，私有查询还需 --evidence 来源.json（source/function/read_only_reason）。偏移未知用 --raw-only 仅采单轮 hid_exchange 原始包，勿猜电量。多集合对照见 --help 的 --input-interface-ids、--output-method。32/33 共享冲突、5 拒绝访问、31 通用失败，batterytray_internal_contention 为本程序锁冲突。仅凭超时或进程名不能声称独占。保留阶段、原码和报告，不退出厂商软件、不改服务、不提权。
+只发有官方依据的最小电量查询，禁止穷举、升级、配对、复位、写存储和自动唤醒或模拟输入。需唤醒请用户手动操作。优先 write=none（不发送任何报文），但保留官方必要查询，单读 GetFeature 可能是旧状态。
 
-【安全与取证】
-未经用户明确允许，绝对禁止通过指令触发按键、鼠标移动/点击、模拟输入或其他操作来唤醒设备；更不得编写或运行自动化输入脚本。需要唤醒时，只能提醒用户手动唤醒，或建议用户自行将设备设为永不休眠；不得代改休眠设置。用户授权读取电量不代表授权唤醒或输入。
-1. 只允许电量读取和有官方依据的最小查询；严禁升级、恢复出厂、配对清除、重启或写存储。优先 write="none"（不发送任何报文），但官方链路需要状态查询时必须保留；不能因 GetFeature 曾读到数值就删掉查询，它可能只返回先前状态。未验证重连/冷启动时应明确稳定性未知。不得猜测、穷举写命令。不支持串口或私有 IOCTL。
-2. 标准字段「自动识别」候选优先原样试读；其 Report ID、位偏移、范围来自系统 HID 解析器，本地推算不发送报告。其他推荐接口不是接口锁：依据官方代码改 MI 时，同步核实 Usage 和长度限制，match 各条件同时满足。型号/连接方式不清楚或多台设备无法区分时先问。
-3. 自行下载官方 JS 静态分析，不让网页连接设备。追踪目标型号的完整调用链：协议类→查询→构帧→传输→解码，记录 URL、SHA-256 和相关函数片段。图标、消息名或共享 bundle 关键词不能证明兼容。
-4. WebHID 的 Report ID 参数与 payload 分离；本程序 bytes_hex、长度和偏移均包含 Report ID。payload 偏移移植时通常加 1；USB/RF 分别核实。WebSocket class_id 不是 HID 报文。
-5. 缺必需的请求、偏移或接口证据时，列出缺少项，不输出猜测 JSON；不能用 0 凑成协议。可选标志不确认则关闭。不得伪造响应或实测成功。单次配置不能合并多条命令结果；动态索引用内置适配器，不能照抄其他型号索引。
+【契约】
+明确填写 protocol、match.vid/pid 和响应 battery_offset。MI、usage_page、usage、包长同时匹配，勿混用同 MI 的集合。完整包含 Report ID（无编号为00），WebHID payload 偏移通常加1。Output 短包补零，超长拒绝。
+hid_feature 是 SetFeature→GetFeature，hid_output_input 是 Output→Input，hid_event 监听 Input（可先发 Output）。hid_exchange 的 request.write=none/feature/output，request.read=feature/input/both（先 Feature 后 Input），none 留空 bytes_hex。attempts 1–5，settle_ms、interval_ms 0–5000，timeout_ms 50–10000，单轮累计等待≤15000 ms。
+{hidpp}
+request.read_len 和 read_report_id 仅用于 GetFeature，默认接口长度及 response.report_id（未知用0）。Input 按接口长度读取。response.report_id 校验实际 ID。主动查询有命令、子命令或槽位时，按响应证据逐项填 match_bytes（每项含 offset、mask、value），最多32项，全部满足 (响应[offset] & mask)==value，mask 1–255。不能只看 valid_offset 或照抄请求头，通知包也可能落在 0–100。
+电量按 battery_endian 取1或2字节，按 mask（0不掩码）、shift、scale、adjust、battery_round=round/floor 计算。valid/online 为单字节校验，-1关闭。充电判断 (byte & charging_mask) == charging_equals。官方驱动明确同一响应的偏移、掩码和含义时可先启用，标注待用户插拔线复核；或用插拔前后两组响应确认。缺证据设 charging_mask=0，勿套用独立查询偏移。
 
-【协议契约】
-- protocol：hid_feature、hid_output_input、hid_event、hid_exchange 或 logitech_hidpp。
-- hid_feature：SetFeature 后 GetFeature，bytes_hex 必填。
-- hid_output_input：Output 后在超时内等匹配的 Input。
-- hid_event：监听 Input；bytes_hex 可空，非空则先发有依据的 Output 查询。
-- hid_exchange：request.write=none/feature/output，request.read=feature/input/both。none 要求 bytes_hex 为空；feature/output 每轮发送同一报文，等 settle_ms 后读。both 先读 Feature，无有效电量再听 Input。attempts=1–5，interval_ms=0–5000，仅重复同一查询，不能表达多步握手。旧模式勿无故改写。
-- logitech_hidpp：仅 VID 0x046D 的厂商 Output/Input 接口。程序确认 HID++ 2.x 并动态发现 0x1004（须支持百分比）或 0x1000。bytes_hex 必须空；response 静态偏移不使用。request.device_index=null 自动查找255直连及1–6接收器；多设备时根据 detail.device_indices 确认槽位，不能猜。成功后可把 detail.device_index 写回候选以减少轮询；其他电池功能不在支持范围。
-- bytes_hex：含 ID 的完整十六进制报文，无编号时首字节00。feature_len/read_len：完整长度，0跟随接口。
-- Output 短报文会自动补零到接口 output_len，超长则本地拒绝。wire_trace 的 length 是传入长度，buffer_length/prepared_buffer_hex 才是准备传输的缓冲区；不同短长度可能得到相同报文，不能据此排除长度问题。Win32 31 是通用失败，还需核对传输路径/接口/设备状态，不能断言独占或休眠。
-- 修订号3支持显式传输对照：仅在 --raw-only --protocol 查询.json --evidence 来源.json 下，加 --output-method interrupt 使用有超时的重叠WriteFile（control为原IOCTL）；--input-interface-ids 事件接口ID 可增加最多3个同物理USB厂商输入集合，先挂输入再发一次。仅采原始包，不解码/导入；不自动换路径重发。接口ID必须来自新枚举，WebHID逻辑设备含多个集合时按声明Report ID选择Windows接口；发送前包不能作为查询响应。
-- request.read_report_id：GetFeature 选择的 ID，0–255或null；省略时取 response.report_id，仍未知时用0。response.report_id：校验实际返回ID，-1不限制；Feature/Input都校验。
-- response.match_bytes：最多32项 {"offset":整数,"mask":1–255,"value":0–255}，全部满足 (完整响应[offset] & mask)==value；value不能含mask以外位。用于命令、子命令、槽位等身份，先于状态解码；无依据留空。
-- battery_offset：完整响应偏移；battery_bytes=1或2；battery_endian=le/be。raw按字节序组合，value=(raw & battery_mask)>>battery_shift（mask=0时不掩码，仍移位）；percent=value*battery_scale+battery_adjust，再按 battery_round=round/floor 取整；默认round。必须0–100；官网floor(raw/255*100)应保留floor。
-- valid_offset/valid_equals、online_offset/online_equals：-1关闭；启用则校验单字节。valid失败不可当休眠电量。缓存只能作旧读数，不能证明本轮成功。
-- charging_mask=0关闭充电判断；启用时比较 (byte & charging_mask) == charging_equals，byte来自charging_offset，没有额外移位。确认充电位需插线前后两组响应；独立充电查询的偏移不能套在电量响应上。
-- product_contains留空；不添加模板以外字段。模板空报文和-1不是查询协议，不要照抄。
-
-【用程序验证】
-把候选存文件，执行：
-"{program_path}" --try-protocol 候选.json --expect <用户看到的整数>
-不知道百分比则省略 --expect。命令不写配置，结果同时写「候选.json.result.json」，无终端回显时读此文件；新鲜度未确认也会退出码1，必须读报告，不能据退出码断言访问失败。
-若程序 panic 或未生成结果，保留完整候选和错误交维护者；不得靠删除 match_bytes 等身份校验字段绕过。接收器需确认下游型号、控制/事件接口及 Report ID；hasPowerInfo=false 不能代替对下游设备的分析。
-根据 decoded_read、verification_status、freshness_check、sent_hex、received_hex、detail、revise 判断；HID++逐次交换在detail.exchanges。无匹配响应先核对接口；疑似休眠只提醒用户手动唤醒，不盲改偏移。修订号4用独立读取器双轮验证，并为Feature查询记录发送前无发送对照；见baseline和wire_trace.phase。两次同值/不同值、发送成功、静态身份匹配、参考电量接近均不能排除接收器旧状态。query_dependency_observed只代表对照现象，不是实时采样证明。
-freshness_verified=false或decoded_unverified时，工具强制candidate_read/try-protocol的ok为false；不得绕过、把status=ok解释成新鲜度已通过，或把同值直接断言为旧数据。当前适配器均无设备采样新鲜度证明，不能仅凭本工具自动宣称接入成功。保留官方必要查询，请用户手动唤醒，并由用户自行重连/冷启动后重新枚举、另存报告，对照官方实时电量及在线状态；程序重启不等于设备冷启动。充电位另做插拔线对照。最多3轮，只按证据修改。
-能执行则自行验证，否则请用户运行 --analyze 并反馈两份报告。新鲜度待核验时报告已解码数值、缺少的证明、后续步骤与报告路径；验证失败不给猜测配置、不声称成功。证据充分且用户确认后才输出单个协议JSON。
+【验证】
+"{program_path}" --try-protocol 候选.json --protocol-exit --expect <用户看到的整数>
+未知时省略 --expect。私有写报文需用户核实来源和只读用途后加 --confirm-query。读候选.json.result.json。protocol_ok=true（退出码0）即停止修改和重试，交用户核对。参考差超过10个百分点或无有效解码时看 message、received_hex、detail、revise，仅按新证据修订，最多3轮。无结果保留错误，禁止删除身份校验。
+freshness_verified=false 时 ok 仍为 false，不得绕过。decoded_read、query_dependency_observed、两次同值或变化均无法证明实时采样。请用户手动唤醒、重连或冷启动后重新枚举留报告，核对官方实时电量和在线状态。程序重启不等于设备冷启动。缺证据列出待确认项，不猜配置。证据充分且用户确认后输出单个 JSON，模板不要照抄。
 
 【JSON 模板】
 {
@@ -1000,7 +976,7 @@ freshness_verified=false或decoded_unverified时，工具强制candidate_read/tr
     "output_len": 0, "feature_len": 0},
   "request": {"bytes_hex": "", "settle_ms": 50, "timeout_ms": 1000,
     "feature_len": 0, "read_len": 0, "write": "none", "read": "feature",
-    "attempts": 1, "interval_ms": 0, "read_report_id": null, "device_index": null},
+    "attempts": 1, "interval_ms": 0, "read_report_id": null{slot}},
   "response": {"battery_offset": -1, "battery_bytes": 1, "battery_endian": "le",
     "battery_mask": 0, "battery_shift": 0, "battery_scale": 1, "battery_adjust": 0,
     "battery_round": "round", "match_bytes": [], "valid_offset": -1,
@@ -1071,7 +1047,10 @@ pub fn make_ai_prompt_for(profile: &DeviceProfile, evidence: &str, expected_perc
             device_block.push_str(&candidate);
         }
     }
+    let logitech = profile.match_.vid == 0x046d;
     AI_PROMPT_TEMPLATE
+        .replace("{hidpp}",if logitech{"logitech_hidpp 仅用厂商 Output/Input，bytes_hex 为空，无需静态偏移。HID++ 2.x 动态发现 0x1004/0x1000，device_index=null 自动查找，255 直连或 1–6 槽位，多设备按 detail.device_indices 确认。"}else{""})
+        .replace("{slot}",if logitech{r#", "device_index": null"#}else{""})
         .replace("{name}", name)
         .replace("{vid_pid}", &vid_pid)
         .replace("{program_path}", &program_path)
@@ -1333,7 +1312,9 @@ mod tests {
     fn prompt_contains_protocol_contract() {
         let prompt = make_ai_prompt(&sample_profiles()[0]);
         for token in [
-            "读取并导入",
+            "protocol_ok=true",
+            "--protocol-exit",
+            "--confirm-query",
             "battery_offset",
             "bytes_hex",
             "(byte & charging_mask) == charging_equals",
@@ -1341,7 +1322,7 @@ mod tests {
             "官方驱动",
             "--try-protocol",
             ".result.json",
-            ".exe",
+            "--analyze",
             "hid_exchange",
             "request.write",
             "request.read",
@@ -1426,7 +1407,8 @@ mod tests {
             profile.match_.pid = 190;
             let prompt = make_ai_prompt(&profile);
             assert!(prompt.contains(needle));
-            for field in ["match_bytes", "read_report_id", "battery_round", "device_index", "完整调用链"] {
+            assert_eq!(prompt.contains("device_index"), vid == 0x046D);
+            for field in ["match_bytes", "read_report_id", "battery_round", "完整调用链"] {
                 assert!(prompt.contains(field));
             }
             assert!(!prompt.contains("{vendor_route}"));

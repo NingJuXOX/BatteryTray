@@ -12,6 +12,16 @@ fn main() {
 
     println!("cargo:rerun-if-changed=assets/app.ico");
 
+    #[cfg(not(windows))]
+    if let Err(error) = windres_icon() {
+        println!("cargo:warning=无法嵌入应用图标：{error}");
+    }
+    #[cfg(windows)]
+    embed_resource();
+}
+
+#[cfg(windows)]
+fn embed_resource() {
     let mut resource = winresource::WindowsResource::new();
     resource.set_icon("assets/app.ico");
     resource.set("FileDescription", "BatteryTray");

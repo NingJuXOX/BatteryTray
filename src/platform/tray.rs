@@ -1082,7 +1082,7 @@ impl TrayState {
                 continue;
             }
             // A zero reading is the sleep signature: never a low battery.
-            if reading.percent == Some(0) {
+            if !crate::analysis::decoded_reading(reading) || reading.percent == Some(0) {
                 continue;
             }
             if !self.device_notify(&reading.key) {

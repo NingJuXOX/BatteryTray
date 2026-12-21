@@ -3,7 +3,9 @@
 //! All three pages render from the typed PanelState through a declarative
 //! ningora Ui. Theme is local; there is no theme operation.
 
-use super::studio::{CandidateState, Command, DeviceDraft, Effect, OpenTarget, Outcome, PanelState, Session, UpdateInfo};
+use super::studio::{
+    CandidateState, Command, DeviceDraft, Effect, OpenTarget, Outcome, PanelState, Session, TestPlan, UpdateInfo,
+};
 use super::update;
 use crate::error::{BatteryTrayError, Result};
 use crate::icon::TrayStyle;
@@ -92,6 +94,7 @@ const ID_DELETE_CONFIRM: u32 = 348;
 const ID_DELETE_CANCEL: u32 = 349;
 const ID_DELETE_PLATE: u32 = 351;
 const ID_NAME: u32 = 350;
+const ID_REFERENCE: u32 = 352;
 const ID_FORM_ENABLED: u32 = 360;
 const ID_FORM_TRAY: u32 = 361;
 const ID_FORM_NOTIFY: u32 = 362;
@@ -112,6 +115,8 @@ const ID_PROTOCOL: u32 = 370;
 enum DialogKind {
     Update,
     SaveUnread,
+    SendQuery(bool),
+    ConfirmRead,
     Delete,
 }
 
@@ -159,6 +164,7 @@ pub(crate) struct Shell {
     pick: usize,
     scan_request: u64,
     save_draft: Option<DeviceDraft>,
+    review_text: String,
     delete_key: Option<String>,
     hits: Vec<Hot>,
     hover: u32,
@@ -238,6 +244,7 @@ impl Shell {
             pick: 0,
             scan_request: 0,
             save_draft: None,
+            review_text: String::new(),
             delete_key: None,
             hits: Vec::new(),
             hover: 0,
@@ -333,7 +340,9 @@ impl Shell {
     fn dialog_track(kind: DialogKind) -> TrackId {
         match kind {
             DialogKind::Update => TrackId::new(UPDATE_DIALOG_ID, CH_REVEAL),
-            DialogKind::SaveUnread => TrackId::new(ID_SAVE_CANCEL, CH_REVEAL),
+            DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead => {
+                TrackId::new(ID_SAVE_CANCEL, CH_REVEAL)
+            }
             DialogKind::Delete => TrackId::new(ID_DELETE_CONFIRM, CH_REVEAL),
         }
     }
@@ -358,7 +367,18 @@ impl Shell {
                     ),
                 )
             }
-            DialogKind::SaveUnread => ("未读取到电量", "试读没读到电量。仍要保存这台设备的协议吗？".to_owned()),
+            DialogKind::SaveUnread => {
+                let mut reason = self.review_text.chars().take(42).collect::<String>();
+                if self.review_text.chars().count() > 42 {
+                    reason.push('…')
+                }
+                if !reason.is_empty() {
+                    reason.push('\n')
+                }
+                ("试读未通过", format!("{reason}只能保存为停用设备，重新启用时需试读。"))
+            }
+            DialogKind::SendQuery(_) => ("确认发送自定义查询", self.review_text.clone()),
+            DialogKind::ConfirmRead => ("确认设备电量", format!("{}\n接收器可能返回旧值。读数一致后再保存。", self.review_text)),
             DialogKind::Delete => {
                 let name = self
                     .state
@@ -408,7 +428,7 @@ impl Shell {
     fn dialog_plate_id(kind: DialogKind) -> u32 {
         match kind {
             DialogKind::Update => ID_UPDATE_PLATE,
-            DialogKind::SaveUnread => ID_SAVE_CANCEL,
+            DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead => ID_SAVE_CANCEL,
             DialogKind::Delete => ID_DELETE_PLATE,
         }
     }
@@ -416,7 +436,7 @@ impl Shell {
     fn dialog_cancel_id(kind: DialogKind) -> u32 {
         match kind {
             DialogKind::Update => ID_UPDATE_CANCEL,
-            DialogKind::SaveUnread => ID_SAVE_CANCEL,
+            DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead => ID_SAVE_CANCEL,
             DialogKind::Delete => ID_DELETE_CANCEL,
         }
     }
@@ -426,6 +446,7 @@ impl Shell {
         match kind {
             DialogKind::Update => &[ID_UPDATE_CANCEL, ID_UPDATE_OK],
             DialogKind::SaveUnread => &[ID_SAVE_CANCEL, ID_SAVE_RETRY, ID_SAVE_FORCE],
+            DialogKind::SendQuery(_) | DialogKind::ConfirmRead => &[ID_SAVE_CANCEL, ID_SAVE_FORCE],
             DialogKind::Delete => &[ID_DELETE_CANCEL, ID_DELETE_CONFIRM],
         }
     }
@@ -442,10 +463,10 @@ impl Shell {
                 ID_UPDATE_CANCEL => Some(A11Y_DIALOG_CANCEL),
                 _ => None,
             },
-            DialogKind::SaveUnread => match action_id {
+            DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead => match action_id {
                 ID_SAVE_FORCE => Some(A11Y_DIALOG_CONFIRM),
                 ID_SAVE_CANCEL => Some(A11Y_DIALOG_CANCEL),
-                ID_SAVE_RETRY => Some(A11Y_DIALOG_EXTRA),
+                ID_SAVE_RETRY if kind == DialogKind::SaveUnread => Some(A11Y_DIALOG_EXTRA),
                 _ => None,
             },
         }
@@ -456,7 +477,7 @@ impl Shell {
         let action_id = match node {
             A11Y_DIALOG_CONFIRM => match kind {
                 DialogKind::Update => ID_UPDATE_OK,
-                DialogKind::SaveUnread => ID_SAVE_FORCE,
+                DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead => ID_SAVE_FORCE,
                 DialogKind::Delete => ID_DELETE_CONFIRM,
             },
             A11Y_DIALOG_CANCEL => Self::dialog_cancel_id(kind),
@@ -472,7 +493,7 @@ impl Shell {
         };
         match vk {
             0x1B => {
-                if kind == DialogKind::SaveUnread {
+                if matches!(kind, DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead) {
                     self.save_draft = None;
                 }
                 self.close_dialog();
@@ -501,25 +522,43 @@ impl Shell {
 
     // Keep the draft separate from one-shot window actions. Only a test
     // accepted by the single worker may arm a save.
-    fn test_before_save(&mut self, draft: DeviceDraft) {
+    fn prepare_test(&mut self, draft: DeviceDraft, save: bool) {
         if self.session.busy() {
             self.raise_toast("已有读取在进行，等它结束再试。");
             return;
         }
-        self.call(Command::Test(draft.clone()));
-        self.save_draft = self.session.busy().then_some(draft);
+        match self.session.preview(&draft, save) {
+            Err(e) => self.raise_toast(&e),
+            Ok(TestPlan::Metadata) => self.call(Command::Save(draft)),
+            Ok(TestPlan::Read) => self.start_test(draft, save, false),
+            Ok(TestPlan::Confirm(text)) => {
+                self.review_text = text;
+                self.save_draft = Some(draft);
+                self.open_dialog(DialogKind::SendQuery(save));
+            }
+        }
     }
 
-    fn finish_save_test(&mut self, proved: bool) {
+    fn start_test(&mut self, draft: DeviceDraft, save: bool, confirmed: bool) {
+        if self.session.busy() {
+            return;
+        }
+        self.call(Command::Test { draft: draft.clone(), confirmed });
+        self.save_draft = (save && self.session.busy()).then_some(draft);
+    }
+
+    fn finish_save_test(&mut self, eligible: bool) {
         let Some(draft) = self.save_draft.take() else { return };
         if draft != self.draft {
             self.raise_toast("设备信息已变化，请重新保存。");
-        } else if proved {
-            self.call(Command::Save(draft));
-        } else {
-            self.save_draft = Some(draft);
-            self.open_dialog(DialogKind::SaveUnread);
+            return;
         }
+        self.save_draft = Some(draft);
+        self.open_dialog(if eligible {
+            DialogKind::ConfirmRead
+        } else {
+            DialogKind::SaveUnread
+        });
     }
 
     fn call(&mut self, command: Command) {
@@ -540,7 +579,11 @@ impl Shell {
                 self.sync_state(false);
             }
             Ok(Effect::Saved) => {
-                self.raise_toast("已保存。托盘下一次刷新会用到。");
+                self.raise_toast(if self.draft.enabled {
+                    "已保存。托盘下一次刷新会用到。"
+                } else {
+                    "已停用保存，启用时请重新试读。"
+                });
                 self.show_page("devices");
                 self.sync_state(false);
             }
@@ -568,9 +611,13 @@ impl Shell {
                     self.raise_toast("设备证据已更新，可以复制提示词。");
                 }
             }
-            Ok(Effect::Tested { line, proved }) => {
-                self.raise_toast(&line);
-                self.finish_save_test(proved);
+            Ok(Effect::Tested { line, eligible }) => {
+                if self.save_draft.is_some() {
+                    self.review_text = line;
+                } else {
+                    self.raise_toast(&line);
+                }
+                self.finish_save_test(eligible);
             }
             Ok(Effect::Update(info)) => {
                 self.update = info;
@@ -673,6 +720,7 @@ impl Shell {
                 self.draft.name = value;
                 self.name_auto = false;
             }
+            UiMessage::Text(ID_REFERENCE, value) => self.draft.reference = value,
             UiMessage::Text(ID_PROTOCOL, value) => self.draft.json = value,
             UiMessage::Text(ID_INTERVAL, value) => self.interval_text = value,
             UiMessage::Text(ID_LOW, value) => self.low_text = value,
@@ -749,6 +797,7 @@ impl Shell {
                         | ID_DELETE
                         | ID_PICK
                         | ID_PICK_TRAY
+                        | ID_REFERENCE
                         | ID_NAME
                         | ID_FORM_ENABLED
                         | ID_FORM_TRAY
@@ -867,18 +916,16 @@ impl Shell {
             ID_TEST => {
                 self.adopt_json_name();
                 let draft = self.draft.clone();
-                self.call(Command::Test(draft));
+                self.prepare_test(draft, false);
             }
             ID_PROMPT => {
                 let draft = self.draft.clone();
                 self.call(Command::Prompt(draft));
             }
             ID_SAVE => {
-                // Save is gated behind a test-read: proved saves go straight
-                // through, a failed read asks the user in a dialog.
                 self.adopt_json_name();
                 let draft = self.draft.clone();
-                self.test_before_save(draft);
+                self.prepare_test(draft, true);
             }
             ID_SAVE_CANCEL => {
                 self.save_draft = None;
@@ -887,13 +934,29 @@ impl Shell {
             ID_SAVE_RETRY => {
                 self.close_dialog();
                 if let Some(draft) = self.save_draft.take() {
-                    self.test_before_save(draft);
+                    self.prepare_test(draft, true);
                 }
             }
             ID_SAVE_FORCE => {
+                let kind = self.dialog;
                 self.close_dialog();
-                if let Some(draft) = self.save_draft.take() {
-                    self.call(Command::Save(draft));
+                if let Some(mut draft) = self.save_draft.take() {
+                    if draft != self.draft {
+                        self.raise_toast("设备信息已变化，请重新试读。");
+                        return;
+                    }
+                    match kind {
+                        Some(DialogKind::SendQuery(save)) => self.start_test(draft, save, true),
+                        Some(DialogKind::ConfirmRead) => self.call(Command::Save(draft)),
+                        Some(DialogKind::SaveUnread) => {
+                            draft.enabled = false;
+                            draft.show_in_tray = false;
+                            self.draft.enabled = false;
+                            self.draft.show_in_tray = false;
+                            self.call(Command::Save(draft));
+                        }
+                        _ => {}
+                    }
                 }
             }
             ID_DELETE => {
@@ -962,6 +1025,9 @@ impl Shell {
         if self.draft.name.is_empty() || self.name_auto {
             self.draft.name = name;
             self.name_auto = true;
+        }
+        if self.draft.seed_json != item.seed_json {
+            self.draft.reference.clear();
         }
         self.draft.seed_json = item.seed_json.clone();
         self.draft.evidence = evidence;
@@ -1051,7 +1117,7 @@ impl Shell {
             "settings" => "外观和电量动效仅保存在这台电脑上。".to_owned(),
             "connect" => {
                 if self.session.focus().is_some() {
-                    "改名称、图标和协议。保存时会先试读电量。".to_owned()
+                    "修改协议或重新启用时，需试读并确认电量。".to_owned()
                 } else {
                     match self.step {
                         0 => "先选择一种导入方式。两种方式都会验证设备是否真的能读出电量。",
@@ -1124,6 +1190,8 @@ impl Shell {
             let root_key = match kind {
                 DialogKind::Update => "dialog-update",
                 DialogKind::SaveUnread => "dialog-save-unread",
+                DialogKind::SendQuery(_) => "dialog-query",
+                DialogKind::ConfirmRead => "dialog-confirm-read",
                 DialogKind::Delete => "dialog-delete",
             };
             let mut nodes = vec![AccessibilityNode {
@@ -1165,7 +1233,9 @@ impl Shell {
                 button(A11Y_DIALOG_EXTRA, "dialog-retry", ID_SAVE_RETRY, "再次试读", extra);
             }
             let (confirm_action, confirm_label) = match kind {
-                DialogKind::SaveUnread => (ID_SAVE_FORCE, "直接保存"),
+                DialogKind::SaveUnread => (ID_SAVE_FORCE, "停用保存"),
+                DialogKind::SendQuery(_) => (ID_SAVE_FORCE, "确认发送"),
+                DialogKind::ConfirmRead => (ID_SAVE_FORCE, "一致，保存"),
                 DialogKind::Update => (ID_UPDATE_OK, "确定"),
                 DialogKind::Delete => (ID_DELETE_CONFIRM, "删除"),
             };
@@ -1601,9 +1671,11 @@ impl Scene for Shell {
                     let (danger, confirm_label, ok_id, extra) = match kind {
                         DialogKind::Update => (false, "", ID_UPDATE_OK, None),
                         DialogKind::Delete => (true, "删除", ID_DELETE_CONFIRM, None),
+                        DialogKind::SendQuery(_) => (true, "确认发送", ID_SAVE_FORCE, None),
+                        DialogKind::ConfirmRead => (false, "一致，保存", ID_SAVE_FORCE, None),
                         DialogKind::SaveUnread => (
                             true,
-                            "直接保存",
+                            "停用保存",
                             ID_SAVE_FORCE,
                             Some(("再次试读", Role::Primary, self.visual(ID_SAVE_RETRY), ID_SAVE_RETRY)),
                         ),

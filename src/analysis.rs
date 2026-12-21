@@ -595,22 +595,45 @@ fn analyze_inner(options: &AnalyzeOptions) -> Value {
     let mut diagnosed = Vec::new();
     let mut sharing_conflict = false;
     let mut manual = None;
+    let mut manual_path = None;
     if let Some(value) = &options.protocol {
-        let mut profile = normalize_profile(value, Some("analysis_probe"), Some(1));
-        if profile.name.trim().is_empty() {
-            profile.name = "Agent candidate".to_owned();
-        }
-        let matches = selected.iter().filter(|item| scope_matches(&profile, item)).count();
-        if options.raw_only {
-            profile.response.battery_offset = 0;
-        }
-        let errors = validate_profile(&profile);
-        let sends_private = match profile.protocol.as_str() {
-            "hid_feature" | "hid_output_input" => true,
-            "hid_event" => !profile.request.bytes_hex.trim().is_empty(),
-            "hid_exchange" => profile.request.write != "none",
-            _ => false,
+        let candidate = if options.raw_only {
+            crate::profiles::check_import(value).map(|()| {
+                let mut p = normalize_profile(value, Some("analysis_probe"), Some(1));
+                p.name = "原始查询".into();
+                p.response.battery_offset = 0;
+                p
+            })
+        } else {
+            crate::profiles::import_protocol(&crate::profiles::custom_profile("analysis_probe", "协议试读", 1), value)
         };
+        let profile = match candidate {
+            Ok(p) => p,
+            Err(error) => {
+                report["analysis_status"] = "invalid_candidate".into();
+                report["summary"] = error.into();
+                return report;
+            }
+        };
+        let mut errors = validate_profile(&profile);
+        // A raw multi-collection diagnostic may receive on a different path.
+        let target = if options.raw_only {
+            let mut matches = selected.iter().filter(|i| scope_matches(&profile, i));
+            matches.next().filter(|_| matches.next().is_none())
+        } else {
+            match crate::battery::select_interface(&profile, &selected) {
+                Ok(item) => item,
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
+            }
+        };
+        manual_path = target.map(|item| item.path.as_str());
+        if let Some(warning) = crate::profiles::identity_warning(&profile) {
+            report["identity_warning"] = warning.into();
+        }
+        let sends_private = crate::profiles::private_query(&profile);
         if sends_private && !options.evidence.as_ref().is_some_and(valid_evidence) {
             report["analysis_status"] = "source_evidence_required".into();
             report["summary"] =
@@ -629,7 +652,7 @@ fn analyze_inner(options: &AnalyzeOptions) -> Value {
             report["summary"] = "显式 Output/多集合诊断只接受 --raw-only 的单轮 Output→Input 查询。".into();
             return report;
         }
-        if matches != 1 || !errors.is_empty() {
+        if manual_path.is_none() || !errors.is_empty() {
             report["analysis_status"] = "invalid_candidate".into();
             report["summary"] = "候选必须通过校验且恰好匹配一个所选接口；不能越过目标设备。".into();
             report["errors"] = json!(errors);
@@ -691,7 +714,7 @@ fn analyze_inner(options: &AnalyzeOptions) -> Value {
         }
         summary["passive"] = collect_passive(interface, &ids, deadline, options);
         sharing_conflict |= contains_code(&summary["passive"], &[32, 33]);
-        if options.raw_only && manual.as_ref().is_some_and(|profile| scope_matches(profile, interface)) {
+        if options.raw_only && manual_path == Some(interface.path.as_str()) {
             if let Some(profile) = manual.as_ref().cloned() {
                 let payload = crate::protocol::parse_hex(&profile.request.bytes_hex).unwrap_or_default();
                 let mut declared = match profile.request.write.as_str() {
@@ -755,7 +778,7 @@ fn analyze_inner(options: &AnalyzeOptions) -> Value {
         sharing_conflict |= contains_code(&summary["passive"], &[32, 33]);
         if !sharing_conflict && !options.passive_only && Instant::now() < deadline {
             let mut candidates = Vec::new();
-            if let Some(profile) = manual.as_ref().filter(|profile| scope_matches(profile, interface)) {
+            if let Some(profile) = manual.as_ref().filter(|_| manual_path == Some(interface.path.as_str())) {
                 candidates.push((
                     profile.clone(),
                     json!({"recipe":"agent_supplied","evidence":options.evidence,"source_verified_by_tool":false}),

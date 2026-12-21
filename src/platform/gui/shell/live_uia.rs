@@ -193,9 +193,9 @@ try {
     Dump-Nodes 'BEFORE'
     if ($Mode -eq 'unread') {
         $dialog = Find-ById 'dialog-save-unread'
-        if ($null -eq $dialog -or $dialog.Current.Name -ne '未读取到电量') { throw 'missing unread confirmation' }
+        if ($null -eq $dialog -or $dialog.Current.Name -ne '试读未通过') { throw 'missing unread confirmation' }
         if (-not $dialog.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Current.IsModal) { throw 'unread dialog was not modal' }
-        $actions = [ordered]@{'dialog-retry'='再次试读'; 'dialog-confirm'='直接保存'; 'dialog-cancel'='取消'}
+        $actions = [ordered]@{'dialog-retry'='再次试读'; 'dialog-confirm'='停用保存'; 'dialog-cancel'='取消'}
         foreach ($id in $actions.Keys) {
             $button = Find-ById $id
             if ($null -eq $button -or $button.Current.Name -ne $actions[$id] -or -not $button.Current.IsEnabled) { throw "wrong unread action $id" }
@@ -418,6 +418,10 @@ try {
         $json.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
         Start-Sleep -Milliseconds 1000
         Dump-Nodes 'STEP2'
+        $reference = Find-ById 'reference-input'
+        if ($null -eq $reference) { throw 'missing reference input' }
+        $reference.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('75')
+        Start-Sleep -Milliseconds 300
         $protocol = Find-ById 'protocol-input'
         if ($null -eq $protocol) { throw 'protocol-input was missing after choosing JSON import' }
         $value = $protocol.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
@@ -454,6 +458,9 @@ try {
         $back.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
         Start-Sleep -Milliseconds 1000
         Dump-Nodes 'STEP2_AGAIN'
+        $reference = Find-ById 'reference-input'
+        $referenceValue = $reference.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        Write-Output ('REFERENCE_RETAINED=' + $referenceValue.Current.Value)
         $protocol = Find-ById 'protocol-input'
         if ($null -eq $protocol) { throw 'protocol-input was missing after Back' }
         $value = $protocol.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
@@ -727,6 +734,8 @@ fn live_uia_exercises_all_three_migrated_pages() -> Result<(), Box<dyn std::erro
     for expected in [
         "STEP2 NODE id=protocol-input type=ControlType.Edit enabled=True",
         "PROTOCOL_EDIT=OK",
+        "STEP2 NODE id=reference-input type=ControlType.Edit enabled=True",
+        "REFERENCE_RETAINED=75",
         "STEP3 NODE id=name-input type=ControlType.Edit enabled=True",
         "STEP3 NODE id=form-enabled type=ControlType.CheckBox enabled=True",
         "NAME_ADOPTED=Probe",

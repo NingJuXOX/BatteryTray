@@ -1,0 +1,283 @@
+//! Strict admission for external JSON. Loading existing config remains tolerant.
+use super::*;
+
+pub(crate) const QUERY_BUDGET_MS: u64 = 15_000;
+
+pub(crate) fn transfer_modes(p: &DeviceProfile) -> (&str, &str) {
+    match p.protocol.as_str() {
+        "hid_feature" => ("feature", "feature"),
+        "hid_exchange" => (&p.request.write, &p.request.read),
+        "hid_event" if p.request.bytes_hex.trim().is_empty() => ("none", "input"),
+        _ => ("output", "input"),
+    }
+}
+
+pub(crate) fn private_query(p: &DeviceProfile) -> bool {
+    p.protocol != "logitech_hidpp" && transfer_modes(p).0 != "none"
+}
+
+pub(crate) fn last_response_offset(p: &DeviceProfile) -> i32 {
+    let r = &p.response;
+    (r.battery_offset + i32::from(r.battery_bytes.max(1)) - 1)
+        .max(r.valid_offset)
+        .max(r.online_offset)
+        .max(r.charging_offset)
+        .max(r.match_bytes.iter().map(|rule| rule.offset).max().unwrap_or(-1))
+}
+
+// Bound planned waits before any write, including pauses between attempts.
+pub(crate) fn query_budget(p: &DeviceProfile) -> std::result::Result<u64, String> {
+    let q = &p.request;
+    let (write, read) = transfer_modes(p);
+    let count = if p.protocol == "hid_exchange" {
+        u64::from(q.attempts.max(1))
+    } else {
+        1
+    };
+    let settle = if write == "none" { 0 } else { u64::from(q.settle_ms) };
+    let listen = if read == "feature" { 0 } else { u64::from(q.timeout_ms) };
+    let total = (settle + listen) * count + u64::from(q.interval_ms) * (count - 1);
+    if total > QUERY_BUDGET_MS {
+        return Err(format!(
+            "单轮等待 {total} ms 超过 {QUERY_BUDGET_MS} ms，请减少 attempts、timeout_ms、settle_ms 或 interval_ms"
+        ));
+    }
+    Ok(total)
+}
+
+/// Warn when an unsolicited notification could share the configured response identity.
+pub fn identity_warning(p: &DeviceProfile) -> Option<&'static str> {
+    if !private_query(p) || transfer_modes(p).1 == "feature" {
+        return None;
+    }
+    let mut ids = p
+        .response
+        .match_bytes
+        .iter()
+        .filter(|r| r.offset > 0 && r.mask != 0)
+        .map(|r| r.offset);
+    let first = ids.next();
+    if ids.any(|n| Some(n) != first) {
+        return None;
+    }
+    Some("响应身份校验较弱，通知包可能被误读。请按响应证据用 match_bytes 匹配命令和子命令，勿照抄请求。")
+}
+
+// Known multiplexed receiver: 12 08 notifications carry a plausible percent at
+// the same offset. Never infer a response header from arbitrary request bytes.
+pub(crate) fn check_response_identity(p: &DeviceProfile) -> std::result::Result<(), String> {
+    if (p.match_.vid, p.match_.pid) == (0x0b05, 0x1a94)
+        && transfer_modes(p).0 == "output"
+        && transfer_modes(p).1 != "feature"
+        && crate::protocol::parse_hex(&p.request.bytes_hex).is_ok_and(|v| v.starts_with(&[0, 0x12, 7]))
+    {
+        let exact = |offset, value| {
+            p.response
+                .match_bytes
+                .iter()
+                .any(|r| r.offset == offset && r.mask == 255 && r.value == value)
+        };
+        if !(p.response.report_id == 0 || exact(0, 0)) || !exact(1, 18) || !exact(2, 7) {
+            return Err("此接收器的通知会与电量回包混淆。请设置 response.report_id=0，match_bytes 完整匹配 offset 1=18、2=7（mask=255）。".into());
+        }
+    }
+    Ok(())
+}
+
+/// Reject malformed fields before normalize_profile can clamp them or widen a target.
+pub(crate) fn check_import(value: &Value) -> std::result::Result<(), String> {
+    let obj = value.as_object().ok_or("协议 JSON 顶层必须是对象")?;
+    let protocol = obj
+        .get("protocol")
+        .and_then(Value::as_str)
+        .ok_or("缺少 protocol 或其值不是字符串")?;
+    if !SUPPORTED_PROTOCOLS.contains(&protocol) {
+        return Err(format!("不支持的协议：{protocol}"));
+    }
+    for name in ["match", "request", "response"] {
+        if obj.get(name).is_some_and(|v| !v.is_object()) {
+            return Err(format!("{name} 必须是对象"));
+        }
+    }
+    for (section, fields) in [
+        (
+            "match",
+            &[
+                ("vid", 1, 65535),
+                ("pid", 1, 65535),
+                ("interface_number", -1, 255),
+                ("usage_page", 0, 65535),
+                ("usage", 0, 65535),
+                ("input_len", 0, 4096),
+                ("output_len", 0, 4096),
+                ("feature_len", 0, 4096),
+            ][..],
+        ),
+        (
+            "request",
+            &[
+                ("timeout_ms", 50, 10000),
+                ("settle_ms", 0, 5000),
+                ("interval_ms", 0, 5000),
+                ("attempts", 1, i64::from(MAX_EXCHANGE_ATTEMPTS)),
+                ("read_len", 0, 4096),
+                ("feature_len", 0, 4096),
+                ("read_report_id", 0, 255),
+                ("device_index", 1, 255),
+                ("cmd", 0, 255),
+            ],
+        ),
+        (
+            "response",
+            &[
+                ("report_id", -1, 255),
+                ("battery_offset", -1, 1023),
+                ("battery_bytes", 1, 2),
+                ("battery_mask", 0, 65535),
+                ("battery_shift", 0, 15),
+                ("battery_adjust", -10000, 10000),
+                ("valid_offset", -1, 1023),
+                ("valid_equals", -1, 255),
+                ("online_offset", -1, 1023),
+                ("online_equals", -1, 255),
+                ("charging_offset", -1, 1023),
+                ("charging_mask", 0, 255),
+                ("charging_equals", 0, 255),
+            ],
+        ),
+    ] {
+        for &(field, min, max) in fields {
+            let Some(raw) = value[section].get(field) else { continue };
+            if raw.is_null() && matches!(field, "usage_page" | "usage" | "cmd" | "read_report_id" | "device_index") {
+                continue;
+            }
+            if !parse_int(raw).is_some_and(|n| (min..=max).contains(&n)) {
+                return Err(format!("{section}.{field} 必须为 {min}..={max} 的整数"));
+            }
+        }
+    }
+    if let Some(response) = value["response"].as_object() {
+        if response.contains_key("battery_scale") && !float(response, "battery_scale", f64::NAN).is_finite() {
+            return Err("response.battery_scale 必须是有效数字".into());
+        }
+        if response.get("battery_endian").is_some_and(|v| {
+            v.as_str()
+                .is_none_or(|s| !matches!(s.to_ascii_lowercase().as_str(), "le" | "be"))
+        }) {
+            return Err("response.battery_endian 必须是 le 或 be".into());
+        }
+        if response
+            .get("battery_round")
+            .is_some_and(|v| !matches!(v.as_str(), Some("round" | "floor")))
+        {
+            return Err("response.battery_round 必须是 round 或 floor".into());
+        }
+    }
+    if value["match"].get("vid").is_none() || value["match"].get("pid").is_none() {
+        return Err("请明确填写 match.vid 和 match.pid".into());
+    }
+    if value["request"].get("bytes_hex").is_some_and(|v| !v.is_string()) {
+        return Err("request.bytes_hex 必须是字符串".into());
+    }
+    if value["match"]
+        .get("product_contains")
+        .is_some_and(|v| v.as_str().is_none_or(|s| s.chars().count() > 80))
+    {
+        return Err("match.product_contains 必须是 80 字符以内的字符串".into());
+    }
+    Ok(())
+}
+
+/// Import only protocol fields into a local identity. Validate the composed device before use.
+pub fn import_protocol(seed: &DeviceProfile, value: &Value) -> std::result::Result<DeviceProfile, String> {
+    check_import(value)?;
+    if value["protocol"] != "logitech_hidpp" && value["response"].get("battery_offset").is_none() {
+        return Err("缺少 response.battery_offset，不能猜测电量位置".into());
+    }
+    let parsed = normalize_profile(value, Some(&seed.key), Some(seed.uid));
+    let mut result = seed.clone();
+    result.protocol = parsed.protocol;
+    result.match_ = parsed.match_;
+    result.request = parsed.request;
+    result.response = parsed.response;
+    check_response_identity(&result)?;
+    query_budget(&result)?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn candidate() -> Value {
+        json!({"protocol":"hid_exchange","match":{"vid":"0x1234","pid":1},
+            "request":{"write":"output","read":"input","bytes_hex":"00 12 07"},
+            "response":{"report_id":0,"battery_offset":5,"valid_offset":1,"valid_equals":18}})
+    }
+    #[test]
+    fn missing_protocol_and_invalid_fields_are_rejected_before_defaults() {
+        let seed = custom_profile("test", "Test", 5);
+        let mut v = candidate();
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("protocol");
+        }
+        assert_eq!(normalize_profile(&v, None, None).protocol, "hid_feature");
+        assert!(import_protocol(&seed, &v).is_err());
+        for invalid in [Value::Null, json!(1), json!("hid_exchagne"), json!("")] {
+            v["protocol"] = invalid;
+            assert!(import_protocol(&seed, &v).is_err());
+        }
+        for (key, value) in [
+            ("timeout_ms", json!(10001)),
+            ("timeout_ms", json!("bad")),
+            ("attempts", json!(0)),
+            ("attempts", json!(99)),
+            ("settle_ms", json!(-1)),
+            ("interval_ms", json!(5001)),
+            ("read_report_id", json!(256)),
+        ] {
+            let mut v = candidate();
+            v["request"][key] = value;
+            assert!(import_protocol(&seed, &v).is_err_and(|e| e.contains(key)));
+        }
+        let mut v = candidate();
+        v["request"]["timeout_ms"] = json!(10000);
+        v["request"]["attempts"] = json!(2);
+        assert!(import_protocol(&seed, &v).is_err_and(|e| e.contains("15000")));
+        v["request"]["attempts"] = json!(1);
+        v["match"]["usage_page"] = json!("wrong");
+        assert!(import_protocol(&seed, &v).is_err());
+    }
+    #[test]
+    fn import_keeps_local_identity_and_warns_for_weak_input() -> std::result::Result<(), String> {
+        let mut seed = custom_profile("test", "Keep", 5);
+        seed.icon = "mouse".into();
+        seed.request.bytes_hex = "00 FF".into();
+        let mut v = candidate();
+        v["key"] = json!("other");
+        v["name"] = json!("Other");
+        v["icon"] = json!("keyboard");
+        let p = import_protocol(&seed, &v)?;
+        assert_eq!(p.key, seed.key);
+        assert_eq!(p.name, seed.name);
+        assert_eq!(p.icon, seed.icon);
+        assert_eq!(p.request.bytes_hex, "00 12 07");
+        assert!(private_query(&p));
+        assert!(identity_warning(&p).is_some());
+        v["response"]["match_bytes"] = json!([{"offset":1,"mask":255,"value":18},{"offset":2,"mask":255,"value":7}]);
+        assert!(identity_warning(&import_protocol(&seed, &v)?).is_none());
+        v["request"] = json!({"write":"none","read":"input"});
+        assert!(!private_query(&import_protocol(&seed, &v)?));
+        Ok(())
+    }
+
+    #[test]
+    fn response_offsets_are_checked_against_read_direction() {
+        let mut v = candidate();
+        v["match"]["input_len"] = json!(5);
+        v["match"]["output_len"] = json!(65);
+        let p = normalize_profile(&v, Some("probe"), Some(1));
+        assert!(validate_profile(&p).iter().any(|s| s.contains("input")));
+    }
+}
