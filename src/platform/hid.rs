@@ -33,6 +33,11 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
+mod diagnostics;
+mod exchange;
+pub use diagnostics::{access_probe, report_ids, transport_evidence, usb_inventory, ReportIds};
+pub use exchange::diagnostic_exchange;
+
 const HIDP_STATUS_SUCCESS: NTSTATUS = NTSTATUS(0x0011_0000);
 const HID_LOCK_TIMEOUT_MS: u32 = 8000;
 /// Standard HID Generic Device Controls usage page and Battery Strength usage.
@@ -68,8 +73,30 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn output_report_buffer(data: &[u8], declared_len: u16) -> Result<Vec<u8>> {
+    let size = if declared_len > 0 {
+        usize::from(declared_len)
+    } else {
+        data.len()
+    };
+    if data.len() > size {
+        return Err(BatteryTrayError::Invalid(format!(
+            "Output 报文为 {} 字节，超过接口完整长度 {size}；本地拒绝，未执行传输",
+            data.len()
+        )));
+    }
+    let mut buffer = vec![0; size];
+    buffer[..data.len()].copy_from_slice(data);
+    Ok(buffer)
+}
+
 fn hid_error(operation: &str) -> BatteryTrayError {
-    BatteryTrayError::Hid(format!("{operation}：{}", std::io::Error::last_os_error()))
+    let error = std::io::Error::last_os_error();
+    BatteryTrayError::HidOperation {
+        operation: operation.to_owned(),
+        code: error.raw_os_error().unwrap_or(0) as u32,
+        message: error.to_string(),
+    }
 }
 
 fn close_handle(handle: HANDLE) {
@@ -113,6 +140,33 @@ impl HidBackend for WindowsHidBackend {
     }
 }
 
+/// Diagnostics never fall back to a potentially unbounded synchronous transfer.
+#[derive(Default)]
+pub struct DiagnosticHidBackend;
+impl HidBackend for DiagnosticHidBackend {
+    fn enumerate(&mut self) -> Result<Vec<HidInterface>> {
+        enumerate_hid()
+    }
+    fn open(&mut self, interface: &HidInterface, options: OpenOptions) -> Result<Box<dyn HidDevice>> {
+        let mut device = WindowsHidDevice::open(interface, options)?;
+        if options.write && !device.can_transfer() {
+            return Err(BatteryTrayError::HidOperation {
+                operation: "bounded_overlapped_open".to_owned(),
+                code: 50,
+                message: "无法建立有超时的传输句柄；诊断不回退同步阻塞调用".to_owned(),
+            });
+        }
+        device.bounded_only = true;
+        Ok(Box::new(device))
+    }
+    fn lock(&mut self, key: &str, timeout_ms: u32) -> Result<Option<Box<dyn HidLock>>> {
+        WindowsHidBackend::new().lock(key, timeout_ms)
+    }
+    fn duplicate(&self) -> Self {
+        Self
+    }
+}
+
 struct DeviceInfoSet(windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
 
 impl Drop for DeviceInfoSet {
@@ -126,6 +180,11 @@ impl Drop for DeviceInfoSet {
 
 /// Enumerates present HID interfaces without requesting write access.
 pub fn enumerate_hid() -> Result<Vec<HidInterface>> {
+    enumerate_hid_diagnostics().map(|(interfaces, _)| interfaces)
+}
+
+/// Keep failed metadata opens visible to diagnostics instead of claiming absence.
+pub fn enumerate_hid_diagnostics() -> Result<(Vec<HidInterface>, Vec<serde_json::Value>)> {
     // SAFETY: HidD_GetHidGuid has no parameters and returns a value-type GUID.
     let guid: GUID = unsafe { HidD_GetHidGuid() };
     // SAFETY: GUID remains alive for the call and no enumerator/window is used.
@@ -136,6 +195,7 @@ pub fn enumerate_hid() -> Result<Vec<HidInterface>> {
     }
     let info = DeviceInfoSet(info);
     let mut result = Vec::new();
+    let mut failures = Vec::new();
     for index in 0_u32..4096 {
         // SAFETY: zero is a valid initial state for this POD SetupAPI structure.
         let mut data: SP_DEVICE_INTERFACE_DATA = unsafe { zeroed() };
@@ -184,10 +244,21 @@ pub fn enumerate_hid() -> Result<Vec<HidInterface>> {
         match inspect_interface(&path) {
             Ok(Some(interface)) => result.push(interface),
             Ok(None) => {}
-            Err(error) => crate::diag_err!("读取 HID 接口信息失败：{error}"),
+            Err(error) => {
+                let lower = path.to_lowercase();
+                let id = |prefix: &str| {
+                    lower
+                        .split(prefix)
+                        .nth(1)
+                        .and_then(|text| text.get(..4))
+                        .and_then(|text| u16::from_str_radix(text, 16).ok())
+                };
+                use sha2::{Digest, Sha256};
+                failures.push(serde_json::json!({"vid":id("vid_"),"pid":id("pid_"),"interface_id":format!("{:x}",Sha256::digest(lower.as_bytes())),"stage":"metadata_open_or_inspect","error":error.to_string(),"win32_code":error.win32_code(),"classification":crate::diagnostics::classify_code(error.win32_code())}));
+            }
         }
     }
-    Ok(result)
+    Ok((result, failures))
 }
 
 fn open_raw(path: &str, access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<HANDLE> {
@@ -204,7 +275,11 @@ fn open_raw(path: &str, access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result
             None,
         )
     }
-    .map_err(|error| BatteryTrayError::Hid(format!("CreateFileW 失败：{error}")))?;
+    .map_err(|error| BatteryTrayError::HidOperation {
+        operation: "CreateFileW".to_owned(),
+        code: (error.code().0 as u32) & 0xFFFF,
+        message: error.to_string(),
+    })?;
     if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
         return Err(hid_error("CreateFileW 失败"));
     }
@@ -422,22 +497,19 @@ fn interface_number(path: &str) -> i16 {
 }
 
 fn inspect_interface(path: &str) -> Result<Option<HidInterface>> {
-    let handle = match open_raw(path, 0, FILE_FLAGS_AND_ATTRIBUTES(0)) {
-        Ok(handle) => handle,
-        Err(_) => return Ok(None),
-    };
+    let handle = open_raw(path, 0, FILE_FLAGS_AND_ATTRIBUTES(0))?;
     let result = (|| -> Result<Option<HidInterface>> {
         // SAFETY: zeroed attributes with Size initialized is required by HID.
         let mut attributes: HIDD_ATTRIBUTES = unsafe { zeroed() };
         attributes.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
         // SAFETY: handle and attributes are valid for this call.
         if !unsafe { HidD_GetAttributes(handle, &mut attributes) }.as_bool() {
-            return Ok(None);
+            return Err(hid_error("HidD_GetAttributes"));
         }
         let mut preparsed = PHIDP_PREPARSED_DATA(0);
         // SAFETY: preparsed points to writable storage of the required type.
         if !unsafe { HidD_GetPreparsedData(handle, &mut preparsed) }.as_bool() {
-            return Ok(None);
+            return Err(hid_error("HidD_GetPreparsedData"));
         }
         // SAFETY: zero is the documented initial value for HIDP_CAPS.
         let mut caps: HIDP_CAPS = unsafe { zeroed() };
@@ -448,7 +520,7 @@ fn inspect_interface(path: &str) -> Result<Option<HidInterface>> {
             return Err(hid_error("HidD_FreePreparsedData 失败"));
         }
         if status != HIDP_STATUS_SUCCESS {
-            return Ok(None);
+            return Err(BatteryTrayError::Hid(format!("HidP_GetCaps NTSTATUS={:#x}", status.0)));
         }
         Ok(Some(HidInterface {
             path: path.to_owned(),
@@ -499,11 +571,13 @@ enum ReapOutcome {
 }
 
 /// Which buffers a feature/output transfer exposes to the driver.
+#[derive(Clone, Copy)]
 enum TransferKind {
     /// The report is input-only; nothing is returned.
     Send,
     /// The report ID goes in and the driver fills the same buffer.
     Receive,
+    Interrupt,
 }
 
 /// One overlapped feature/output transfer whose buffers may outlive the call.
@@ -539,6 +613,7 @@ struct WindowsHidDevice {
     read_handle: HANDLE,
     event: HANDLE,
     last_error: u32,
+    bounded_only: bool,
     pending: Option<PendingRead>,
     pending_transfer: Option<PendingTransfer>,
 }
@@ -559,6 +634,7 @@ impl WindowsHidDevice {
             read_handle: HANDLE::default(),
             event: HANDLE::default(),
             last_error: 0,
+            bounded_only: false,
             pending: None,
             pending_transfer: None,
         };
@@ -586,8 +662,11 @@ impl WindowsHidDevice {
             // handle exactly once; closing manually would double-close.
             device.read_handle = open_raw(&interface.path, GENERIC_READ.0, FILE_FLAG_OVERLAPPED)?;
             // SAFETY: no security attributes or name; manual reset is required.
-            let event = unsafe { CreateEventW(None, true, false, None) }
-                .map_err(|error| BatteryTrayError::Hid(format!("CreateEventW 失败：{error}")))?;
+            let event = unsafe { CreateEventW(None, true, false, None) }.map_err(|error| BatteryTrayError::HidOperation {
+                operation: "CreateEventW".to_owned(),
+                code: (error.code().0 as u32) & 0xFFFF,
+                message: error.to_string(),
+            })?;
             device.event = event;
         }
         Ok(device)
@@ -721,34 +800,42 @@ impl WindowsHidDevice {
         pending.buffer.copy_from_slice(buffer);
         // SAFETY: resets the valid event before starting a new overlapped call.
         if let Err(error) = unsafe { ResetEvent(self.transfer_event) } {
-            self.last_error = error.code().0 as u32;
+            self.last_error = (error.code().0 as u32) & 0xFFFF;
             return None;
         }
         let size = buffer.len() as u32;
         let mut returned = 0_u32;
         let pointer = pending.buffer.as_mut_ptr().cast::<c_void>();
         let (output, output_size) = match kind {
-            TransferKind::Send => (None, 0),
+            TransferKind::Send | TransferKind::Interrupt => (None, 0),
             TransferKind::Receive => (Some(pointer), size),
         };
         // SAFETY: `pending.buffer` owns `size` bytes at this stable heap
         // address and stays alive until the operation completes; `pointer`
         // points into that same buffer.
         let immediate = unsafe {
-            DeviceIoControl(
-                self.transfer_handle,
-                code,
-                Some(pointer.cast_const()),
-                size,
-                output,
-                output_size,
-                Some(&mut returned),
-                Some(&mut *pending.overlapped),
-            )
+            if matches!(kind, TransferKind::Interrupt) {
+                WriteFile(self.transfer_handle, Some(&pending.buffer), Some(&mut returned), Some(&mut *pending.overlapped))
+            } else {
+                DeviceIoControl(
+                    self.transfer_handle,
+                    code,
+                    Some(pointer.cast_const()),
+                    size,
+                    output,
+                    output_size,
+                    Some(&mut returned),
+                    Some(&mut *pending.overlapped),
+                )
+            }
         };
         // Report transfers can complete inline: SET_FEATURE does exactly that on
         // real hardware instead of returning ERROR_IO_PENDING.
         if immediate.is_ok() {
+            if matches!(kind, TransferKind::Interrupt) && returned != size {
+                self.last_error = 29;
+                return None;
+            }
             buffer.copy_from_slice(&pending.buffer);
             return Some(returned);
         }
@@ -768,6 +855,10 @@ impl WindowsHidDevice {
                 return None;
             }
             buffer.copy_from_slice(&pending.buffer);
+            if matches!(kind, TransferKind::Interrupt) && count != size {
+                self.last_error = 29;
+                return None;
+            }
             return Some(count);
         }
         // Timeout or wait failure: cancel, then keep the buffers if the driver
@@ -832,6 +923,7 @@ impl Drop for WindowsHidDevice {
 
 impl HidDevice for WindowsHidDevice {
     fn set_feature(&mut self, data: &[u8]) -> Result<bool> {
+        self.last_error = 0;
         let size = if self.interface.feature_len > 0 {
             usize::from(self.interface.feature_len)
         } else {
@@ -851,7 +943,7 @@ impl HidDevice for WindowsHidDevice {
             }
             // Anything but "this device does not implement the IOCTL" is a real
             // failure; retrying synchronously would block without a bound.
-            if self.last_error != ERROR_INVALID_FUNCTION.0 {
+            if self.bounded_only || self.last_error != ERROR_INVALID_FUNCTION.0 {
                 return Ok(false);
             }
         }
@@ -864,6 +956,7 @@ impl HidDevice for WindowsHidDevice {
     }
 
     fn get_feature(&mut self, length: Option<usize>, report_id: u8) -> Result<Option<Vec<u8>>> {
+        self.last_error = 0;
         let size = length
             .filter(|value| *value > 0)
             .unwrap_or(usize::from(self.interface.feature_len));
@@ -881,7 +974,7 @@ impl HidDevice for WindowsHidDevice {
             {
                 return Ok(Some(buffer));
             }
-            if self.last_error != ERROR_INVALID_FUNCTION.0 {
+            if self.bounded_only || self.last_error != ERROR_INVALID_FUNCTION.0 {
                 return Ok(None);
             }
         }
@@ -895,16 +988,8 @@ impl HidDevice for WindowsHidDevice {
     }
 
     fn write_output(&mut self, data: &[u8]) -> Result<bool> {
-        let size = if self.interface.output_len > 0 {
-            usize::from(self.interface.output_len)
-        } else {
-            data.len()
-        };
-        if data.len() > size {
-            return Ok(false);
-        }
-        let mut buffer = vec![0_u8; size];
-        buffer[..data.len()].copy_from_slice(data);
+        self.last_error = 0;
+        let mut buffer = output_report_buffer(data, self.interface.output_len).inspect_err(|_| self.last_error = 87)?;
         if self.can_transfer() {
             if self
                 .transfer(TransferKind::Send, IOCTL_HID_SET_OUTPUT_REPORT, &mut buffer)
@@ -912,12 +997,12 @@ impl HidDevice for WindowsHidDevice {
             {
                 return Ok(true);
             }
-            if self.last_error != ERROR_INVALID_FUNCTION.0 {
+            if self.bounded_only || self.last_error != ERROR_INVALID_FUNCTION.0 {
                 return Ok(false);
             }
         }
         let mut written = 0_u32;
-        // SAFETY: buffer is readable for `size` bytes; synchronous handle means
+        // SAFETY: buffer owns its readable bytes; synchronous handle means
         // no OVERLAPPED pointer is required.
         let result = unsafe { WriteFile(self.write_handle, Some(&buffer), Some(&mut written), None) };
         if result.is_err() {
@@ -928,6 +1013,7 @@ impl HidDevice for WindowsHidDevice {
     }
 
     fn read_input(&mut self, timeout_ms: u32) -> Result<Option<Vec<u8>>> {
+        self.last_error = 0;
         if self.read_handle.is_invalid() || self.event.is_invalid() {
             return Ok(None);
         }
@@ -954,7 +1040,11 @@ impl HidDevice for WindowsHidDevice {
         let mut read = 0_u32;
         // SAFETY: resets the valid event before starting a new overlapped read.
         if let Err(error) = unsafe { ResetEvent(self.event) } {
-            return Err(BatteryTrayError::Hid(format!("ResetEvent 失败：{error}")));
+            return Err(BatteryTrayError::HidOperation {
+                operation: "ResetEvent".to_owned(),
+                code: (error.code().0 as u32) & 0xFFFF,
+                message: error.to_string(),
+            });
         }
         // SAFETY: the buffers are owned by `pending` and stay at a stable heap
         // address for as long as the operation may be in flight.
@@ -1001,6 +1091,21 @@ impl HidDevice for WindowsHidDevice {
 #[cfg(test)]
 mod tests {
     use super::probe_report_bit_offset;
+
+    #[test]
+    fn output_padding_and_local_oversize_rejection_are_distinct() -> crate::error::Result<()> {
+        let mut short = vec![0; 21];
+        short[..3].copy_from_slice(&[3, 0x12, 7]);
+        let padded = super::output_report_buffer(&short, 64)?;
+        assert_eq!(padded.len(), 64);
+        assert_eq!(padded, super::output_report_buffer(&padded, 64)?);
+        let error = super::output_report_buffer(&[0; 70], 64)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("本地拒绝") && error.contains("70") && error.contains("64"));
+        Ok(())
+    }
 
     fn bits_at(probe: &[u8], first_bit: usize, bit_size: u16) -> u32 {
         let mut value = 0_u32;

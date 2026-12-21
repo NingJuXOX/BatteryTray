@@ -87,6 +87,7 @@ impl DeviceCandidate {
         if self.interfaces.len() > MAX_PROMPT_INTERFACES {
             lines.push(format!("- 另有 {} 个接口未列出", self.interfaces.len() - MAX_PROMPT_INTERFACES));
         }
+        lines.push("- 接口仅为候选；Feature 存在不证明电量走 Feature，可依据官方调用链改选。".to_owned());
         lines.push(format!("- 接口路径：{}", self.best_interface().map(|item| item.path.clone()).unwrap_or_default()));
         lines.join("\n")
     }
@@ -95,7 +96,8 @@ impl DeviceCandidate {
     pub fn best_interface(&self) -> Option<&HidInterface> {
         self.interfaces
             .iter()
-            .find(|item| item.feature_len > 0)
+            .find(|item| item.usage_page >= 0xFF00 && item.input_len > 0 && item.output_len > 0)
+            .or_else(|| self.interfaces.iter().find(|item| item.feature_len > 0))
             .or_else(|| self.interfaces.iter().find(|item| item.input_len > 0 && item.output_len > 0))
             .or_else(|| self.interfaces.first())
     }

@@ -72,7 +72,7 @@ pub fn scan(vid: u16, pid: u16, mi: Option<i16>, passive_ms: u32) -> Value {
             return json!({
                 "ok": false,
                 "error": format!("HID 枚举失败：{error}"),
-                "hint": "设备可能未插入或已被其他程序独占，请插好设备后重试。",
+                "hint": "枚举失败不是独占证据，请用 --analyze 保存原始错误和接口诊断。",
             })
         }
     };
@@ -125,6 +125,45 @@ pub fn scan(vid: u16, pid: u16, mi: Option<i16>, passive_ms: u32) -> Value {
     })
 }
 
+/// A bounded prompt excerpt. Full raw responses remain available via --scan.
+pub(crate) fn scan_evidence(scan: &Value) -> String {
+    let mut lines = vec!["- 本次被动扫描（未发送 Output/SetFeature 查询；无报告不代表不支持电量）：".to_owned()];
+    if let Some(interfaces) = scan.get("interfaces").and_then(Value::as_array) {
+        for interface in interfaces.iter().take(12) {
+            lines.push(format!("  MI={} Usage={}:{}", interface["mi"], interface["usage_page"], interface["usage"]));
+            for kind in ["feature_reads", "passive_reports"] {
+                if let Some(reports) = interface.get(kind).and_then(Value::as_array) {
+                    for report in reports.iter().take(8) {
+                        let raw = report.get("hex").and_then(Value::as_str).unwrap_or("");
+                        let bytes = raw.split_whitespace().collect::<Vec<_>>();
+                        let excerpt = bytes.iter().take(128).copied().collect::<Vec<_>>().join(" ");
+                        lines.push(format!(
+                            "  {kind} id={} status={} hex={}{}",
+                            report["report_id"],
+                            report["status"],
+                            excerpt,
+                            if bytes.len() > 128 {
+                                " [截断：仅前128字节，不能据此推断后续偏移]"
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
+                }
+            }
+            if let Some(errors) = interface.get("errors").and_then(Value::as_array) {
+                for error in errors.iter().take(4) {
+                    lines.push(format!("  error={}", error.as_str().unwrap_or("").chars().take(180).collect::<String>()));
+                }
+            }
+        }
+        if interfaces.len() > 12 {
+            lines.push("- 另有接口未列出，请用扫描命令读取完整结果。".to_owned());
+        }
+    }
+    lines.join("\n")
+}
+
 /// Probes one interface: feature reads first, then a passive listen.
 ///
 /// Returns the JSON object stored for the interface. Split out of [`scan`] so
@@ -132,6 +171,15 @@ pub fn scan(vid: u16, pid: u16, mi: Option<i16>, passive_ms: u32) -> Value {
 fn scan_interface(interface: &HidInterface, listen_ms: u32) -> Value {
     {
         let mut backend = WindowsHidBackend::new();
+        let _lock = match backend.lock(&crate::battery::interface_lock_key(interface), 1000) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return json!({"mi":interface.interface_number,"classification":"batterytray_internal_contention","error":"本程序读取锁等待超时；不是厂商独占的证据"})
+            }
+            Err(error) => {
+                return json!({"mi":interface.interface_number,"error":error.to_string(),"win32_code":error.win32_code()})
+            }
+        };
         let mut feature = Vec::new();
         let mut passive = Vec::new();
         let mut errors = Vec::new();
@@ -243,6 +291,13 @@ pub fn send(spec: &SendSpec) -> Value {
         }
     };
     let mut backend = WindowsHidBackend::new();
+    let _lock = match backend.lock(&crate::battery::interface_lock_key(&interface), 1000) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return json!({"ok":false,"classification":"batterytray_internal_contention","hint":"请先用 --analyze 收集诊断；不要据此关闭厂商驱动"})
+        }
+        Err(error) => return json!({"ok":false,"error":error.to_string(),"win32_code":error.win32_code()}),
+    };
     let output_mode = spec.mode == "output";
     let mut device = match backend.open(&interface, OpenOptions { write: true, read: output_mode }) {
         Ok(device) => device,
@@ -250,7 +305,8 @@ pub fn send(spec: &SendSpec) -> Value {
             return json!({
                 "ok": false,
                 "error": format!("无法打开接口：{error}"),
-                "hint": "设备可能被其他程序独占，或该接口没有写权限。",
+                "hint": "打开失败不能直接归因于独占；先用 --analyze 核对各访问模式和原始错误码。",
+                "win32_code": error.win32_code(),
             })
         }
     };
@@ -472,10 +528,20 @@ pub fn apply_profile_json(text: &str, test: bool, dry_run: bool) -> Value {
     })
 }
 
+/// Protocol-only exports have no display name or persisted key. Supply temporary
+/// metadata for validation without asking an agent to invent saved identities.
+fn protocol_probe_profile(value: &Value) -> crate::profiles::DeviceProfile {
+    let mut profile = normalize_profile(value, Some("protocol_probe"), Some(1));
+    if profile.name.trim().is_empty() {
+        profile.name = "协议试读".to_owned();
+    }
+    profile
+}
+
 /// Reads one protocol on the live device and returns a revision hint.
 ///
-/// This never writes `config.json`. A fresh success is only `ok` or `charging`.
-/// When `expect` is set, the percent must also be within 5 of what the user sees.
+/// Never writes `config.json`. Decode/reference agreement does not establish
+/// device-sample freshness; expose those facts separately from verified success.
 pub fn try_protocol_json(text: &str, expect: Option<u8>) -> Value {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(value) => value,
@@ -494,7 +560,7 @@ pub fn try_protocol_json(text: &str, expect: Option<u8>) -> Value {
             expect,
         );
     }
-    let profile = normalize_profile(&parsed, None, Some(1));
+    let profile = protocol_probe_profile(&parsed);
     let errors = crate::profiles::validate_profile(&profile);
     if !errors.is_empty() {
         return json!({
@@ -502,23 +568,52 @@ pub fn try_protocol_json(text: &str, expect: Option<u8>) -> Value {
             "wrote_config": false,
             "expect": expect,
             "errors": errors,
-        "revise": "按 errors 改字段。protocol 只能是 hid_feature、hid_output_input、hid_event 或 hid_exchange；新设备优先只读候选，不要写配置。",
+        "revise": "按 errors 改字段。protocol 只能是 hid_feature、hid_output_input、hid_event、hid_exchange 或 logitech_hidpp；新设备优先只读候选，不要写配置。",
         });
     }
 
     let store = ConfigStore::from_env();
     let mut reader = crate::battery::BatteryReader::new(WindowsHidBackend::new(), store);
     let reading = reader.read_profile(&profile);
+    protocol_probe_result(&profile, &reading, expect)
+}
+
+fn protocol_probe_result(
+    profile: &crate::profiles::DeviceProfile,
+    reading: &crate::protocol::Reading,
+    expect: Option<u8>,
+) -> Value {
     let received = reading.detail.get("raw").and_then(Value::as_str).unwrap_or("").to_owned();
     let sent = profile.request.bytes_hex.clone();
-    let fresh = matches!(reading.status, crate::protocol::ReadingStatus::Ok | crate::protocol::ReadingStatus::Charging);
+    let decoded = crate::analysis::decoded_reading(reading);
+    let check = crate::analysis::freshness_check(std::slice::from_ref(reading), &[], None);
     let close = match (reading.percent, expect) {
         (Some(got), Some(want)) => (i16::from(got) - i16::from(want)).abs() <= 10,
         (Some(_), None) => true,
         _ => false,
     };
+    let revise = if decoded {
+        format!("{} 新鲜度未确认，不能作为验证成功：请用 --analyze --protocol 保存独立双轮读取及可用的无发送对照；私有查询需 --evidence。不要因为读到数值而省略官方必要查询；需用户手动唤醒、重连或冷启动后另留报告。", revise_hint(reading.status, reading.percent, expect, &received, &reading.message, reading.detail.get("matched").and_then(Value::as_bool)))
+    } else if reading.detail.get("win32_code").and_then(Value::as_u64) == Some(31) {
+        "Win32 31 是本轮传输的通用失败，不能证明独占或休眠。保留完整候选和 --analyze 报告，核对 Output 路径、接口、Report ID 和补零后的长度；不要删除身份校验或盲目修改偏移。".to_owned()
+    } else if reading.message.contains("本地拒绝") {
+        "本轮在本地长度校验时被拒绝，尚未执行设备传输。按接口完整长度修正报文；不要归因为设备占用或休眠。".to_owned()
+    } else {
+        revise_hint(
+            reading.status,
+            reading.percent,
+            expect,
+            &received,
+            &reading.message,
+            reading.detail.get("matched").and_then(Value::as_bool),
+        )
+    };
     json!({
-        "ok": fresh && close,
+        "ok": decoded && close && check["freshness_verified"] == true,
+        "decoded_read": decoded,
+        "reference_matches": expect.map(|_| close),
+        "verification_status": if decoded {"decoded_unverified"} else {"no_valid_reading"},
+        "freshness_check": check,
         "wrote_config": false,
         "expect": expect,
         "percent": reading.percent,
@@ -527,7 +622,8 @@ pub fn try_protocol_json(text: &str, expect: Option<u8>) -> Value {
         "sent_hex": sent,
         "received_hex": received,
         "received_len": received.split_whitespace().count(),
-        "revise": revise_hint(reading.status, reading.percent, expect, &received, &reading.message),
+        "detail": reading.detail,
+        "revise": revise,
     })
 }
 
@@ -562,6 +658,7 @@ fn revise_hint(
     expect: Option<u8>,
     received: &str,
     message: &str,
+    matched: Option<bool>,
 ) -> String {
     let fresh = matches!(status, crate::protocol::ReadingStatus::Ok | crate::protocol::ReadingStatus::Charging);
     if fresh {
@@ -572,21 +669,29 @@ fn revise_hint(
                 );
             }
         }
-        return "读数和用户看到的接近。把同一份 JSON 交给用户粘贴到向导，由用户再确认一次。不要写配置。".to_owned();
+        return if expect.is_some() {
+            "读数和提供的参考电量接近，仍不能证明协议正确。核对回包身份后交给向导确认，不要写配置。"
+        } else {
+            "已取得本轮读数，但未提供参考电量，尚未与实际电量核对。核对回包身份后交给向导确认，不要写配置。"
+        }
+        .to_owned();
+    }
+    if matched == Some(false) {
+        return "收到的报文未通过响应身份校验，本轮没有有效电量。先核对查询、接口、Report ID 和 match_bytes 的来源；不要为凑出电量而放宽校验或更改电量偏移。".to_owned();
     }
     match status {
         crate::protocol::ReadingStatus::NotFound => {
             "没有找到匹配接口。核对 vid、pid、interface_number。不要改电量偏移。".to_owned()
         }
-        crate::protocol::ReadingStatus::Busy => "接口被占用。请用户关掉占用该设备的程序后再试一次。不要改协议。".to_owned(),
+        crate::protocol::ReadingStatus::Busy => "本程序设备锁等待超时，不能证明厂商独占。先用 --analyze 记录诊断，不退出其他软件。".to_owned(),
         crate::protocol::ReadingStatus::Unsupported => {
-            "protocol 只能是 hid_feature、hid_output_input、hid_event 或 hid_exchange。".to_owned()
+            "protocol 只能是 hid_feature、hid_output_input、hid_event、hid_exchange 或 logitech_hidpp。".to_owned()
         }
         crate::protocol::ReadingStatus::Offline | crate::protocol::ReadingStatus::Sleeping => {
-            "设备在休眠，这次读数不能用来改协议。请用户动一下设备或按一下按键，等指示灯亮了再试。不要改 JSON。".to_owned()
+            "离线或缓存不是本轮成功读数，也不能证明休眠/独占。先用 --analyze 收集接口、访问错误和查询证据，不盲改 JSON。".to_owned()
         }
         _ if received.is_empty() => format!(
-            "没有收到响应：{message}。请用户先动一下设备或按一下按键再试。醒了仍没有 received_hex，再换查询报文，不要改解码偏移。"
+            "没有收到响应：{message}。请用户先动一下设备或按一下按键再试。醒了仍没有 received_hex，先用 --analyze 诊断；没有官方命令证据不更换报文，不改解码偏移。"
         ),
         _ => format!("收到了报文但没有解出合理电量：{message}。对照 received_hex 改 battery_offset 或 read_len。"),
     }
@@ -604,6 +709,187 @@ fn read_json_input(path: &str, kind: &str) -> std::result::Result<String, String
     }
 }
 
+fn parse_analysis_options(
+    arguments: &[String],
+    options: &HashMap<String, String>,
+) -> std::result::Result<crate::analysis::AnalyzeOptions, String> {
+    let mut seen = std::collections::HashSet::new();
+    for argument in arguments.iter().filter(|argument| argument.starts_with("--")) {
+        let key = argument.split('=').next().unwrap_or("");
+        if ![
+            "--analyze",
+            "--vid",
+            "--pid",
+            "--mi",
+            "--device-id",
+            "--interface-id",
+            "--passive-only",
+            "--raw-only",
+            "--output-method",
+            "--input-interface-ids",
+            "--feature-id",
+            "--listen-ms",
+            "--protocol",
+            "--evidence",
+            "--budget-ms",
+            "--out",
+        ]
+        .contains(&key)
+        {
+            return Err(format!("未知分析参数：{key}"));
+        }
+        if !seen.insert(key) {
+            return Err(format!("分析参数重复：{key}"));
+        }
+        if ["--analyze", "--passive-only", "--raw-only"].contains(&key) && argument.contains('=') {
+            return Err(format!("{key} 是开关，不接受参数值"));
+        }
+    }
+    let mut result = crate::analysis::AnalyzeOptions::default();
+    let has = |flag: &str| arguments.iter().any(|item| item == flag);
+    if options.contains_key("--vid") || options.contains_key("--pid") {
+        result.vid = Some(parse_number(options.get("--vid"), "VID")?);
+        result.pid = Some(parse_number(options.get("--pid"), "PID")?);
+        if result.vid == Some(0) || result.pid == Some(0) {
+            return Err("VID/PID 不能是 0".to_owned());
+        }
+    }
+    for flag in [
+        "--vid",
+        "--pid",
+        "--mi",
+        "--device-id",
+        "--interface-id",
+        "--budget-ms",
+        "--feature-id",
+        "--listen-ms",
+        "--protocol",
+        "--evidence",
+        "--out",
+        "--output-method",
+        "--input-interface-ids",
+    ] {
+        if has(flag) && !options.contains_key(flag) {
+            return Err(format!("{flag} 缺少参数值"));
+        }
+    }
+    result.mi = options
+        .get("--mi")
+        .map(|value| {
+            value
+                .parse::<i16>()
+                .ok()
+                .filter(|value| (0..=255).contains(value))
+                .ok_or_else(|| "--mi 必须是0..255".to_owned())
+        })
+        .transpose()?;
+    result.budget_ms = options
+        .get("--budget-ms")
+        .map(|value| {
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|value| (1000..=60000).contains(value))
+                .ok_or_else(|| "--budget-ms 必须在1000..60000".to_owned())
+        })
+        .transpose()?
+        .unwrap_or(20000);
+    result.device_id = options.get("--device-id").cloned();
+    result.interface_id = options.get("--interface-id").cloned();
+    result.passive_only = has("--passive-only");
+    result.raw_only = has("--raw-only");
+    result.output_method = options.get("--output-method").cloned();
+    if result
+        .output_method
+        .as_deref()
+        .is_some_and(|value| !["control", "interrupt"].contains(&value))
+    {
+        return Err("--output-method 必须是 control 或 interrupt".into());
+    }
+    if let Some(value) = options.get("--input-interface-ids") {
+        result.input_interface_ids = value.split(',').map(|id| id.trim().to_ascii_lowercase()).collect();
+        let ids = &result.input_interface_ids;
+        if ids.len() > 3
+            || ids
+                .iter()
+                .any(|id| id.len() != 16 || !id.bytes().all(|c| c.is_ascii_hexdigit()))
+            || ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len()
+        {
+            return Err("--input-interface-ids 接受最多3个不重复的16位接口ID，以逗号分隔".into());
+        }
+    }
+    result.feature_id = options
+        .get("--feature-id")
+        .map(|value| {
+            parse_number(Some(value), "Feature ID")
+                .and_then(|id| u8::try_from(id).map_err(|_| "Feature ID 必须在0..255".to_owned()))
+        })
+        .transpose()?;
+    result.listen_ms = options
+        .get("--listen-ms")
+        .map(|value| {
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|value| (50..=5000).contains(value))
+                .ok_or_else(|| "--listen-ms 必须在50..5000".to_owned())
+        })
+        .transpose()?
+        .unwrap_or(180);
+    if let Some(path) = options.get("--protocol") {
+        if result.vid.is_none() || result.passive_only {
+            return Err("--protocol 必须与明确 VID/PID 一起使用，且不能与 --passive-only 同用".to_owned());
+        }
+        let metadata = std::fs::metadata(path).map_err(|error| format!("读取候选失败：{error}"))?;
+        if metadata.len() > 131072 {
+            return Err("候选 JSON 不能超过128KiB".to_owned());
+        }
+        result.protocol =
+            Some(serde_json::from_str(&read_json_input(path, "候选")?).map_err(|error| format!("候选 JSON 错误：{error}"))?);
+    }
+    if let Some(path) = options.get("--evidence") {
+        if result.protocol.is_none() {
+            return Err("--evidence 必须与 --protocol 同用".to_owned());
+        }
+        if std::fs::metadata(path).map_err(|error| error.to_string())?.len() > 32768 {
+            return Err("来源说明不能超过32KiB".to_owned());
+        }
+        result.evidence = Some(serde_json::from_str(&read_json_input(path, "来源")?).map_err(|error| error.to_string())?);
+    }
+    if result.raw_only && result.protocol.is_none() {
+        return Err("--raw-only 必须与 --protocol 查询 JSON 同用".to_owned());
+    }
+    if (result.output_method.is_some() || !result.input_interface_ids.is_empty())
+        && (!result.raw_only || result.passive_only || result.vid.is_none())
+    {
+        return Err("显式 Output/多集合诊断需要 VID/PID、--raw-only 和 --protocol，不能配合 --passive-only".into());
+    }
+    if result.feature_id.is_some() && result.vid.is_none() {
+        return Err("--feature-id 必须指定 VID/PID".to_owned());
+    }
+    if result.vid.is_none() && (result.mi.is_some() || result.device_id.is_some() || result.interface_id.is_some()) {
+        return Err("接口/设备选择必须同时指定 VID 和 PID".to_owned());
+    }
+    Ok(result)
+}
+
+fn run_analysis(arguments: &[String], options: &HashMap<String, String>) -> i32 {
+    let parsed = parse_analysis_options(arguments, options);
+    let report = match parsed {
+        Ok(options) => crate::analysis::analyze(&options),
+        Err(error) => {
+            json!({"schema_version":1,"tool_version":env!("CARGO_PKG_VERSION"),"ok":false,"analysis_status":"input_error","summary":error,"wrote_config":false})
+        }
+    };
+    let output = options.get("--out").map(std::path::Path::new);
+    match crate::analysis::save_report(report, output) {
+        Ok(report) => emit_json(report),
+        Err(error) => emit_json(
+            json!({"ok":false,"analysis_status":"report_write_failed","error":error.to_string(),"hint":"报告输出必须是可写目录中的新 .json 文件；不要覆盖现有报告或配置。","wrote_config":false}),
+        ),
+    }
+}
+
 /// Handles all command-line work inside the main executable.
 ///
 /// Returns `Some(exit_code)` when a command was handled, or `None` when the
@@ -615,12 +901,15 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
         print_help();
         return Some(0);
     }
+    let options = parse_options(arguments);
+    if has("--analyze") {
+        return Some(run_analysis(arguments, &options));
+    }
     // GUI modes are handled by platform::gui::run.
     if has("--panel") || has("--editor") || has("--about") || has("--anim-probe") {
         return None;
     }
 
-    let options = parse_options(arguments);
     if has("--catalog") {
         return Some(emit_json(catalog()));
     }
@@ -758,6 +1047,17 @@ fn print_help() {
     println!("电量托盘 —— 用法：不带参数启动托盘；--panel / --editor / --about 打开界面");
     println!();
     println!("设备接入（输出 JSON，agent 可直接调用）：");
+    println!("  --analyze [--vid VID --pid PID] [--device-id ID] [--interface-id ID] [--mi N]");
+    println!(
+        "            [--passive-only] [--protocol candidate.json --evidence source.json] [--budget-ms 20000] [--out 新报告.json]"
+    );
+    println!("不指定目标仅枚举；指定后自动尝试已知只读路径，生成 JSON 和 Markdown。ok 表示报告生成，不代表电量验证成功。");
+    println!("原始证据：--feature-id N 只读已声明 Feature；--listen-ms 50..5000 延长厂商 Input 监听；--protocol query.json --raw-only 只采有依据的交换，不解码电量。");
+    println!("多集合原始诊断：--raw-only --protocol query.json --evidence source.json --output-method interrupt --input-interface-ids 事件集合ID；仅同一物理USB的厂商集合，先挂输入再发一次。control为IOCTL，interrupt为有超时WriteFile，不自动切换。");
+    println!("报告必须写入新的 .json 文件；默认在 APPDATA/BatteryTray/diagnostics。无终端回显时等待进程退出后读报告。");
+    println!(
+        "共享冲突保留错误码及相关软件名单，不猜占用者、不退出驱动、不写配置。USB有线/2.4G，含鼠标、键盘、耳机、手柄分析路线。"
+    );
     println!("  --catalog                          列出配置、设备与全部 HID 接口");
     println!("  --export-protocol <key>            打印可粘贴的协议 JSON（不含名称和图标）");
     println!("  --scan --vid 0x1234 --pid 0x5678     只读收集原始响应");
@@ -766,6 +1066,8 @@ fn print_help() {
     println!("  --apply-profile device.json --dry-run  试读电量但不写配置");
     println!("  --apply-profile device.json --test      整份写入并实测（不走向导的字段合并）");
     println!("--try-protocol 把同一份 JSON 再写入 device.json.result.json，终端没有回显时读这个文件。");
+    println!("新鲜度未证实时 candidate_read/try-protocol 的 ok 为 false；decoded_read 仅表示解码数值，检查 freshness_check，不能据两次同值声称当前电量读取成功。");
+    println!("logitech_hidpp 自动发现 0x1004/0x1000；多个配对设备时按 detail.device_indices 指定 request.device_index。");
     println!("向导复制的提示词要求 AI 用 --try-protocol 自测；保存仍由向导合并 protocol/match/request/response。");
     println!("--export-protocol 的标准输出就是这份 JSON，不是带 ok 字段的信封。");
     println!("  --apply-profile -                     从标准输入读取配置");
@@ -930,9 +1232,186 @@ mod tests {
     }
 
     #[test]
+    fn failed_probe_without_matched_detail_still_returns_a_report() {
+        let profile = crate::profiles::sample_profiles().remove(0);
+        for status in [
+            crate::protocol::ReadingStatus::Error,
+            crate::protocol::ReadingStatus::NotFound,
+            crate::protocol::ReadingStatus::Busy,
+        ] {
+            let mut reading = crate::protocol::Reading::new(&profile, None, status, "Output 写入失败");
+            for code in [None, Some(31)] {
+                if let Some(code) = code {
+                    reading.detail.insert("win32_code".into(), json!(code));
+                }
+                let result = protocol_probe_result(&profile, &reading, None);
+                assert_eq!(result["ok"], false);
+                assert_eq!(result["wrote_config"], false);
+                assert_eq!(result["percent"], Value::Null);
+                assert_eq!(result["detail"].get("win32_code"), code.map(|code| json!(code)).as_ref());
+                if code == Some(31) {
+                    assert!(result["revise"].as_str().unwrap_or("").contains("通用失败"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matching_reference_and_ok_status_cannot_bypass_freshness_gate() {
+        let profile = crate::profiles::sample_profiles().remove(0);
+        let mut reading = crate::protocol::Reading::new(&profile, Some(60), crate::protocol::ReadingStatus::Ok, "");
+        reading.detail.insert("raw".into(), json!("00 3C"));
+        reading.detail.insert("matched".into(), true.into());
+        let result = protocol_probe_result(&profile, &reading, Some(60));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["decoded_read"], true);
+        assert_eq!(result["reference_matches"], true);
+        assert_eq!(result["verification_status"], "decoded_unverified");
+        assert_eq!(result["freshness_check"]["freshness_verified"], false);
+        assert!(result["revise"].as_str().unwrap_or("").contains("新鲜度未确认"));
+        reading.detail.insert("cached".into(), true.into());
+        let cached = protocol_probe_result(&profile, &reading, Some(60));
+        assert_eq!(cached["ok"], false);
+        assert_eq!(cached["decoded_read"], false);
+    }
+
+    #[test]
     fn mismatch_is_not_a_successful_read() {
-        let hint = revise_hint(crate::protocol::ReadingStatus::Ok, Some(12), Some(60), "00 0c", "");
+        let hint = revise_hint(crate::protocol::ReadingStatus::Ok, Some(12), Some(60), "00 0c", "", Some(true));
         assert!(hint.contains("12%") && hint.contains("60%"), "{hint}");
         assert!(hint.contains("不要写配置"));
+    }
+
+    #[test]
+    fn probe_advice_distinguishes_unconfirmed_percent_and_unmatched_report() {
+        let unconfirmed = revise_hint(crate::protocol::ReadingStatus::Ok, Some(73), None, "00 49", "", Some(true));
+        assert!(unconfirmed.contains("未提供参考电量"));
+        assert!(!unconfirmed.contains("接近"));
+        let unmatched =
+            revise_hint(crate::protocol::ReadingStatus::Error, None, None, "00 49", "响应与电量查询不匹配", Some(false));
+        assert!(unmatched.contains("身份校验"));
+        assert!(unmatched.contains("不要为凑出电量"));
+    }
+
+    #[test]
+    fn scan_prompt_excerpt_is_bounded_and_keeps_failures_visible() {
+        let raw = vec!["AB"; 160].join(" ");
+        let scan = json!({"interfaces":[{"mi":2,"usage_page":"0xFF00","usage":"0x0001","feature_reads":[{"report_id":4,"status":"ok","hex":raw}],"passive_reports":[],"errors":["open failed"]}]});
+        let excerpt = scan_evidence(&scan);
+        assert!(excerpt.contains("id=4"));
+        assert!(excerpt.contains("截断"));
+        assert!(excerpt.contains("open failed"));
+        assert_eq!(excerpt.matches("AB").count(), 128);
+    }
+
+    #[test]
+    fn protocol_only_document_can_be_probed_without_saved_metadata() {
+        let source = json!({"protocol":"hid_exchange","match":{"vid":2821,"pid":6934},"request":{"write":"none","read":"feature"},"response":{"battery_offset":5,"report_id":3}});
+        let profile = protocol_probe_profile(&source);
+        assert!(crate::profiles::validate_profile(&profile).is_empty());
+        assert_eq!(profile.key, "protocol_probe");
+        assert_eq!(source.get("key"), None);
+    }
+
+    #[test]
+    fn explicit_output_options_parse_with_raw_query() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("query.json");
+        std::fs::write(&file, r#"{"protocol":"hid_exchange","request":{"write":"output","read":"input"}}"#)?;
+        let mut args = [
+            "--analyze",
+            "--vid",
+            "0x0B05",
+            "--pid",
+            "0x1ACE",
+            "--raw-only",
+            "--output-method",
+            "interrupt",
+            "--input-interface-ids",
+            "0123456789ABCDEF",
+            "--protocol",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        args.push(file.to_string_lossy().into_owned());
+        let options = parse_analysis_options(&args, &parse_options(&args))?;
+        assert_eq!(options.output_method.as_deref(), Some("interrupt"));
+        assert_eq!(options.input_interface_ids, vec!["0123456789abcdef"]);
+        Ok(())
+    }
+
+    #[test]
+    fn analysis_options_are_strict_and_do_not_silently_broaden_target() {
+        for args in [
+            vec!["--analyze", "--vid", "0x1532"],
+            vec!["--analyze", "--mi", "-1"],
+            vec!["--analyze", "--unknown"],
+            vec!["--analyze", "--vid", "0x1532", "--pid", "190", "--mi", "oops"],
+            vec!["--analyze", "--pid", "190", "--pid", "229"],
+            vec!["--analyze", "--budget-ms", "999999"],
+        ] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(parse_analysis_options(&args, &parse_options(&args)).is_err());
+        }
+        let args = ["--analyze", "--vid=0x1532", "--pid=190", "--passive-only"].map(str::to_owned);
+        let parsed = parse_analysis_options(&args, &parse_options(&args));
+        assert!(parsed.is_ok());
+        if let Ok(parsed) = parsed {
+            assert_eq!(parsed.vid, Some(0x1532));
+            assert_eq!(parsed.pid, Some(190));
+            assert!(parsed.passive_only);
+        }
+    }
+
+    #[test]
+    fn explicit_output_options_cannot_silently_broaden_or_change_mode() {
+        for tail in [
+            vec!["--output-method", "interrupt"],
+            vec!["--raw-only", "--output-method", "auto"],
+            vec!["--raw-only", "--output-method"],
+            vec!["--raw-only", "--input-interface-ids", ""],
+            vec!["--raw-only", "--input-interface-ids", "bad"],
+            vec!["--raw-only", "--input-interface-ids", "0123456789abcdef,0123456789abcdef"],
+            vec!["--passive-only", "--raw-only", "--output-method", "interrupt"],
+        ] {
+            let args = [vec!["--analyze", "--vid", "0x0B05", "--pid", "0x1ACE"], tail]
+                .concat()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(parse_analysis_options(&args, &parse_options(&args)).is_err());
+        }
+    }
+
+    #[test]
+    fn raw_feature_selection_is_explicit_bounded_and_targeted() {
+        for args in [
+            vec!["--analyze", "--feature-id", "7"],
+            vec!["--analyze", "--vid", "0x1532", "--pid", "190", "--feature-id", "256"],
+            vec!["--analyze", "--vid", "0x1532", "--pid", "190", "--raw-only"],
+            vec!["--analyze", "--listen-ms", "99999"],
+        ] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(parse_analysis_options(&args, &parse_options(&args)).is_err());
+        }
+        let args = [
+            "--analyze",
+            "--vid",
+            "0x1532",
+            "--pid",
+            "190",
+            "--feature-id",
+            "7",
+            "--listen-ms",
+            "1000",
+            "--passive-only",
+        ]
+        .map(str::to_owned);
+        let parsed = parse_analysis_options(&args, &parse_options(&args));
+        assert!(parsed.is_ok());
+        if let Ok(parsed) = parsed {
+            assert_eq!(parsed.feature_id, Some(7));
+            assert_eq!(parsed.listen_ms, 1000);
+        }
     }
 }

@@ -187,85 +187,165 @@ fn overlay(canvas: &mut RgbaImage, coverage: &Coverage, color: [u8; 3], opacity:
     }
 }
 
-fn battery_layers(size: usize, percent: Option<u8>, charging: bool, light: bool) -> (Coverage, Coverage, Option<Coverage>) {
-    let scale = 4;
-    let bar_height = (size as f64 * 0.16).max(2.2);
-    let bar_bottom = size as f64 - (size as f64 * 0.02).max(0.4);
-    let bar_top = bar_bottom - bar_height;
-    let left = (size as f64 * 0.07).max(0.6);
-    let mut right = size as f64 - left;
-    let bolt = if charging {
-        let height = (bar_height * 1.75).max(4.2);
-        let width = height * 0.58;
-        let bolt_left = right - width;
-        let top = bar_bottom - height;
-        let mut mask = Coverage::new(size, scale);
-        let base = [
-            (0.64, 0.0),
-            (0.16, 0.58),
-            (0.46, 0.58),
-            (0.38, 1.0),
-            (0.86, 0.42),
-            (0.55, 0.42),
-        ];
-        let points: Vec<_> = base.iter().map(|(x, y)| (bolt_left + x * width, top + y * height)).collect();
-        mask.polygon(&points);
-        right = right.min(bolt_left + width * 0.35);
-        Some(mask)
+/// Static notification-area styles. Unknown preferences retain the user's device icon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TrayStyle {
+    #[default]
+    Device,
+    Ring,
+    #[serde(alias = "battery")]
+    Side,
+}
+
+fn ink(light: bool) -> [u8; 3] {
+    if light {
+        [28, 34, 44]
+    } else {
+        [248, 250, 255]
+    }
+}
+
+// A translucent track can disappear after the shell scales a small HICON.
+fn track_color(light: bool) -> [u8; 3] {
+    if light {
+        [181, 191, 204]
+    } else {
+        [82, 96, 114]
+    }
+}
+
+fn level_color(percent: Option<u8>, light: bool) -> [u8; 3] {
+    // Darker fills stay distinct from a light taskbar at 16 physical pixels.
+    if light {
+        match percent {
+            Some(61..) => [0, 142, 78],
+            Some(20..) => [202, 119, 0],
+            Some(_) => [215, 34, 50],
+            None => COLOR_GRAY,
+        }
+    } else {
+        percent_color(percent)
+    }
+}
+
+fn bolt(size: usize, x: f64, y: f64, h: f64) -> Coverage {
+    let mut mask = Coverage::new(size, 4);
+    mask.polygon(
+        &[(0.62, 0.), (0.08, 0.6), (0.42, 0.6), (0.3, 1.), (0.92, 0.38), (0.56, 0.38)]
+            .map(|(u, v)| (x + u * h * 0.72, y + v * h)),
+    );
+    mask
+}
+
+fn draw_bar(canvas: &mut RgbaImage, percent: Option<u8>, charging: bool, light: bool, side: bool) {
+    let size = canvas.width() as usize;
+    let s = size as f64;
+    let left = s * 0.05;
+    let right = s * if charging {
+        if side {
+            0.64
+        } else {
+            0.72
+        }
+    } else {
+        0.95
+    };
+    let height = s * 0.206;
+    let y = s * 0.886;
+    let mut strip = |length: f64, color| {
+        let mut mask = Coverage::new(size, 4);
+        let center = left + length * 0.5;
+        let radius = (length * 0.5).min(height * 0.32);
+        if side {
+            mask.rounded_rect(y, s - center, height, length, radius, false);
+        } else {
+            mask.rounded_rect(center, y, length, height, radius, false);
+        }
+        overlay(canvas, &mask, color, 1.);
+    };
+    strip(right - left, track_color(light));
+    if let Some(value) = percent {
+        let width = ((right - left) * f64::from(value) / 100.).clamp(s * 0.075, right - left);
+        strip(width, level_color(percent, light));
+    }
+    if charging {
+        overlay(canvas, &bolt(size, s * 0.75, if side { 0. } else { s * 0.705 }, s * 0.295), ink(light), 1.);
+    }
+}
+
+/// A missing reading always keeps the device identifiable and the track empty.
+pub(crate) fn tray_icon_rgba(
+    style: TrayStyle,
+    kind: &str,
+    path: &str,
+    percent: Option<u8>,
+    size: u32,
+    charging: bool,
+    light: bool,
+) -> RgbaImage {
+    let size = size.clamp(8, 256);
+    let custom = kind == "custom" && !path.is_empty();
+    let kind = if kind == "custom" { "device" } else { kind };
+    let style = if percent.is_none() { TrayStyle::Device } else { style };
+    let fg = ink(light);
+    let mut canvas;
+    let (inner, x, y) = match style {
+        TrayStyle::Device => {
+            if custom {
+                if let Ok(icon) = custom_icon_rgba(Path::new(path), percent, size, charging, light) {
+                    return icon;
+                }
+            }
+            return device_icon_rgba(kind, percent, size, charging, light);
+        }
+        TrayStyle::Ring => {
+            canvas = RgbaImage::new(size, size);
+            let mut shape = Coverage::new(size as usize, 4);
+            let mut fill = Coverage::new(size as usize, 4);
+            shape.progress_ring(1.);
+            fill.progress_ring(f64::from(percent.unwrap_or_default().min(100)) / 100.);
+            overlay(&mut canvas, &shape, track_color(light), 1.);
+            overlay(&mut canvas, &fill, level_color(percent, light), 1.);
+            let inner = (size * 3 / 5).max(8);
+            let offset = (size - inner) / 2;
+            (inner, offset, offset)
+        }
+        TrayStyle::Side => {
+            canvas = RgbaImage::new(size, size);
+            draw_bar(&mut canvas, percent, charging, light, true);
+            let inner = (size * 3 / 4).max(8);
+            (inner, 0, (size - inner) / 2)
+        }
+    };
+    let glyph = if custom {
+        custom_glyph_rgba(Path::new(path), inner).ok()
     } else {
         None
-    };
-    let mut track = Coverage::new(size, scale);
-    track.rounded_rect((left + right) / 2.0, (bar_top + bar_bottom) / 2.0, right - left, bar_height, bar_height / 2.0, false);
-    let mut fill = Coverage::new(size, scale);
-    if let Some(percent) = percent {
-        let width = ((right - left) * f64::from(percent) / 100.0)
-            .max(bar_height * 0.92)
-            .min(right - left);
-        fill.rounded_rect(
-            left + width / 2.0,
-            (bar_top + bar_bottom) / 2.0,
-            width,
-            bar_height,
-            (bar_height / 2.0).min(width / 2.0),
-            false,
-        );
     }
-    let _theme = light;
-    (track, fill, bolt)
+    .unwrap_or_else(|| device_glyph_rgba(kind, inner, fg));
+    image::imageops::overlay(&mut canvas, &glyph, x.into(), y.into());
+    // The charging badge belongs in a corner, never in place of the device.
+    if charging && style == TrayStyle::Ring {
+        let s = size as f64;
+        for y in 0..size / 3 {
+            for x in size * 3 / 4..size {
+                canvas.put_pixel(x, y, Rgba([0; 4]));
+            }
+        }
+        overlay(&mut canvas, &bolt(size as usize, s * 0.76, 0., s * 0.33), fg, 1.);
+    }
+    canvas
 }
 
 /// Renders a built-in device silhouette and battery bar to RGBA pixels.
 pub fn device_icon_rgba(kind: &str, percent: Option<u8>, size: u32, charging: bool, light_taskbar: bool) -> RgbaImage {
-    let size = size.clamp(8, 256) as usize;
-    let scale = 4;
-    let mut shape = Coverage::new(size, scale);
-    let top = (size as f64 * 0.02).max(0.3);
-    let bar_height = (size as f64 * 0.16).max(2.2);
-    let glyph_height = (size as f64 - bar_height - top - 2.0).max(4.0);
-    draw_shape(&mut shape, kind, size, top, glyph_height);
-    let (track, fill, bolt) = battery_layers(size, percent, charging, light_taskbar);
-    let glyph = if percent.is_some() {
-        if light_taskbar {
-            [56, 60, 68]
-        } else {
-            [226, 230, 236]
-        }
-    } else if light_taskbar {
-        [150, 154, 160]
-    } else {
-        [128, 132, 138]
-    };
-    let track_color = if light_taskbar { [24, 26, 30] } else { [255, 255, 255] };
-    let mut canvas = RgbaImage::from_pixel(size as u32, size as u32, Rgba([0, 0, 0, 0]));
-    overlay(&mut canvas, &track, track_color, 0.34);
-    if percent.is_some() {
-        overlay(&mut canvas, &fill, percent_color(percent), 1.0);
-    }
-    overlay(&mut canvas, &shape, glyph, 1.0);
-    if let Some(bolt) = bolt {
-        overlay(&mut canvas, &bolt, glyph, 1.0);
-    }
+    let size = size.clamp(8, 256);
+    let mut shape = Coverage::new(size as usize, 4);
+    draw_shape(&mut shape, kind, size as usize, 0., size as f64 * 0.72);
+    let mut canvas = RgbaImage::new(size, size);
+    overlay(&mut canvas, &shape, if percent.is_some() { ink(light_taskbar) } else { COLOR_GRAY }, 1.);
+    draw_bar(&mut canvas, percent, charging, light_taskbar, false);
     canvas
 }
 
@@ -321,7 +401,7 @@ fn scaled_icon(path: &Path, size: u32, reserve_bar: bool) -> Result<(Arc<RgbaIma
     let source = load_image(path)?;
     // The tray icon keeps the bottom of the square for the battery bar. A panel
     // card already prints the percentage, so the picture can use the whole slot.
-    let height_ratio = if reserve_bar { 0.76 } else { 0.92 };
+    let height_ratio = if reserve_bar { 0.72 } else { 0.92 };
     let width_ratio = if reserve_bar { 0.86 } else { 0.92 };
     let available_height = (size as f64 * height_ratio).max(4.0) as u32;
     let available_width = (size as f64 * width_ratio).max(4.0) as u32;
@@ -356,7 +436,7 @@ fn scaled_icon(path: &Path, size: u32, reserve_bar: bool) -> Result<(Arc<RgbaIma
 /// The card already shows the percentage as text. A missing or unreadable file
 /// is an error so the caller can fall back to the generic silhouette.
 pub fn custom_glyph_rgba(path: &Path, size: u32) -> Result<RgbaImage> {
-    let size = size.clamp(8, 256);
+    let size = size.clamp(8, 512);
     let (resized, offset_x, offset_y) = scaled_icon(path, size, false)?;
     let mut canvas = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
     image::imageops::overlay(&mut canvas, resized.as_ref(), offset_x, offset_y);
@@ -369,16 +449,7 @@ pub fn custom_icon_rgba(path: &Path, percent: Option<u8>, size: u32, charging: b
     let (resized, offset_x, offset_y) = scaled_icon(path, size, true)?;
     let mut canvas = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
     image::imageops::overlay(&mut canvas, resized.as_ref(), offset_x, offset_y);
-    let (track, fill, bolt) = battery_layers(size as usize, percent, charging, light_taskbar);
-    let track_color = if light_taskbar { [24, 26, 30] } else { [255, 255, 255] };
-    let glyph = if light_taskbar { [56, 60, 68] } else { [226, 230, 236] };
-    overlay(&mut canvas, &track, track_color, 0.34);
-    if percent.is_some() {
-        overlay(&mut canvas, &fill, percent_color(percent), 1.0);
-    }
-    if let Some(bolt) = bolt {
-        overlay(&mut canvas, &bolt, glyph, 1.0);
-    }
+    draw_bar(&mut canvas, percent, charging, light_taskbar, false);
     Ok(canvas)
 }
 
@@ -392,6 +463,41 @@ pub fn icon_bytes(image: &RgbaImage) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_styles_preserve_unknown_readings_and_charging_at_tray_sizes() {
+        for size in [16, 20, 24, 32] {
+            for light in [false, true] {
+                let draw = |style, percent, charging| tray_icon_rgba(style, "mouse", "", percent, size, charging, light);
+                let unknown = draw(TrayStyle::Device, None, false);
+                let mut seen = Vec::new();
+                for style in [TrayStyle::Device, TrayStyle::Ring, TrayStyle::Side] {
+                    assert_eq!(draw(style, None, false), unknown);
+                    assert_ne!(draw(style, Some(0), false), unknown);
+                    let icon = draw(style, Some(73), false);
+                    assert_ne!(icon, draw(style, Some(73), true));
+                    assert!(!seen.contains(&icon));
+                    assert!(icon_bytes(&icon).is_ok());
+                    seen.push(icon);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_levels_keep_every_device_distinct_even_while_charging() {
+        for style in [TrayStyle::Device, TrayStyle::Ring, TrayStyle::Side] {
+            for charging in [false, true] {
+                for level in [None, Some(0), Some(73), Some(100)] {
+                    let mut seen = std::collections::HashSet::new();
+                    for kind in ["mouse", "headphone", "keyboard", "gamepad"] {
+                        let image = tray_icon_rgba(style, kind, "", level, 16, charging, true);
+                        assert!(seen.insert(image.into_raw()), "{kind} lost in {style:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn thresholds_and_shapes_match_contract() {
@@ -428,6 +534,10 @@ mod tests {
         assert!(rendered.is_ok(), "glyph render failed: {rendered:?}");
         let rendered = rendered.unwrap_or_else(|_| RgbaImage::new(0, 0));
         assert!(rendered.pixels().any(|pixel| pixel.0 == [220, 30, 40, 255]));
+        for style in [TrayStyle::Device, TrayStyle::Ring, TrayStyle::Side] {
+            let icon = tray_icon_rgba(style, "custom", &path.to_string_lossy(), Some(73), 16, true, false);
+            assert!(icon.pixels().any(|pixel| pixel.0 == [220, 30, 40, 255]), "missing custom image in {style:?}");
+        }
         assert!(
             !rendered.pixels().any(|pixel| pixel.0 == [34, 197, 94, 255]),
             "panel glyph should not draw the tray battery bar"

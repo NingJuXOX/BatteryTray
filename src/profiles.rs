@@ -23,9 +23,15 @@ fn default_low_percent() -> u8 {
 /// Maximum number of configured devices.
 pub const MAX_PROFILES: usize = 32;
 /// Supported protocol identifiers.
-pub const SUPPORTED_PROTOCOLS: &[&str] = &["hid_feature", "hid_output_input", "hid_event", "hid_exchange"];
+pub const SUPPORTED_PROTOCOLS: &[&str] = &[
+    "hid_feature",
+    "hid_output_input",
+    "hid_event",
+    "hid_exchange",
+    "logitech_hidpp",
+];
 /// Generic protocol identifiers.
-pub const CUSTOM_PROTOCOLS: &[&str] = SUPPORTED_PROTOCOLS;
+pub const CUSTOM_PROTOCOLS: &[&str] = &["hid_feature", "hid_output_input", "hid_event", "hid_exchange"];
 /// Composable HID exchange write modes.
 pub const EXCHANGE_WRITE_MODES: &[&str] = &["none", "feature", "output"];
 /// Composable HID exchange read modes.
@@ -95,6 +101,12 @@ pub struct RequestConfig {
     pub feature_len: u16,
     /// Optional feature read length override.
     pub read_len: u16,
+    /// GetFeature report ID, independent of the expected response ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_report_id: Option<i32>,
+    /// HID++ receiver slot (1..=6), direct device (255), or automatic discovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_index: Option<i32>,
     /// Optional built-in protocol command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cmd: Option<u8>,
@@ -120,6 +132,8 @@ impl Default for RequestConfig {
             timeout_ms: 1000,
             feature_len: 0,
             read_len: 0,
+            read_report_id: None,
+            device_index: None,
             cmd: None,
             write: String::new(),
             read: String::new(),
@@ -127,6 +141,14 @@ impl Default for RequestConfig {
             interval_ms: 0,
         }
     }
+}
+
+/// One masked identity byte in a complete HID response, including report ID.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ResponseByteMatch {
+    pub offset: i32,
+    pub mask: i32,
+    pub value: i32,
 }
 
 /// Response field offsets and transformations.
@@ -146,6 +168,11 @@ pub struct ResponseConfig {
     pub battery_scale: f64,
     /// Additive adjustment after scaling.
     pub battery_adjust: i32,
+    /// Percent rounding: `round` (legacy default) or `floor`.
+    pub battery_round: String,
+    /// All identity bytes must match before any status or battery is decoded.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub match_bytes: Vec<ResponseByteMatch>,
     /// Optional valid-flag offset; -1 disables it.
     pub valid_offset: i32,
     /// Expected valid byte; -1 disables the check.
@@ -174,6 +201,8 @@ impl Default for ResponseConfig {
             battery_shift: 0,
             battery_scale: 1.0,
             battery_adjust: 0,
+            battery_round: "round".to_owned(),
+            match_bytes: Vec::new(),
             valid_offset: -1,
             valid_equals: -1,
             online_offset: -1,
@@ -393,6 +422,14 @@ fn normalize_match(data: &Map<String, Value>) -> MatchConfig {
     }
 }
 
+fn optional_query_id(data: &Map<String, Value>, key: &str) -> Option<i32> {
+    data.get(key).filter(|value| !value.is_null()).map(|_| {
+        optional_integer(data, key)
+            .and_then(|value| i32::try_from(value).ok())
+            .unwrap_or(-1)
+    })
+}
+
 fn normalize_request(data: &Map<String, Value>) -> RequestConfig {
     RequestConfig {
         bytes_hex: text(data, "bytes_hex", ""),
@@ -400,6 +437,8 @@ fn normalize_request(data: &Map<String, Value>) -> RequestConfig {
         timeout_ms: integer(data, "timeout_ms", 1000, 50, 10000) as u32,
         feature_len: integer(data, "feature_len", 0, 0, 4096) as u16,
         read_len: integer(data, "read_len", 0, 0, 4096) as u16,
+        read_report_id: optional_query_id(data, "read_report_id"),
+        device_index: optional_query_id(data, "device_index"),
         cmd: optional_integer(data, "cmd").map(|value| value.clamp(0, 255) as u8),
         write: text(data, "write", ""),
         read: text(data, "read", ""),
@@ -408,9 +447,33 @@ fn normalize_request(data: &Map<String, Value>) -> RequestConfig {
     }
 }
 
+fn normalize_response_matches(value: Option<&Value>) -> Vec<ResponseByteMatch> {
+    let invalid = || ResponseByteMatch { offset: -1, mask: -1, value: -1 };
+    let Some(value) = value else { return Vec::new() };
+    let Some(items) = value.as_array() else {
+        return vec![invalid()];
+    };
+    // Reject an oversized list instead of silently accepting a truncated matcher.
+    if items.len() > 32 {
+        return vec![invalid()];
+    }
+    items
+        .iter()
+        .map(|item| {
+            let Some(item) = item.as_object() else { return invalid() };
+            let number = |key: &str| optional_integer(item, key).and_then(|v| i32::try_from(v).ok()).unwrap_or(-1);
+            ResponseByteMatch {
+                offset: number("offset"),
+                mask: if item.contains_key("mask") { number("mask") } else { 255 },
+                value: number("value"),
+            }
+        })
+        .collect()
+}
+
 fn normalize_response(data: &Map<String, Value>) -> ResponseConfig {
     ResponseConfig {
-        battery_offset: integer(data, "battery_offset", 0, 0, 1023) as i32,
+        battery_offset: integer(data, "battery_offset", 0, -1, 1023) as i32,
         battery_bytes: integer(data, "battery_bytes", 1, 1, 2) as u8,
         battery_endian: if text(data, "battery_endian", "le").eq_ignore_ascii_case("be") {
             "be".to_owned()
@@ -421,6 +484,8 @@ fn normalize_response(data: &Map<String, Value>) -> ResponseConfig {
         battery_shift: integer(data, "battery_shift", 0, 0, 15) as u8,
         battery_scale: float(data, "battery_scale", 1.0),
         battery_adjust: integer(data, "battery_adjust", 0, -10000, 10000) as i32,
+        battery_round: text(data, "battery_round", "round"),
+        match_bytes: normalize_response_matches(data.get("match_bytes")),
         valid_offset: integer(data, "valid_offset", -1, -1, 1023) as i32,
         valid_equals: integer(data, "valid_equals", -1, -1, 255) as i32,
         online_offset: integer(data, "online_offset", -1, -1, 1023) as i32,
@@ -627,6 +692,24 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
             errors.push(format!("{name} 的图标无法读取：{error}"));
         }
     }
+    if profile.request.read_report_id.is_some_and(|id| !(0..=255).contains(&id)) {
+        errors.push(format!("{name} 的 read_report_id 必须在 0..=255"));
+    }
+    if profile.protocol == "logitech_hidpp" {
+        if profile.match_.vid != 0x046D {
+            errors.push(format!("{name} 的 HID++ 协议只支持 Logitech VID 0x046D"));
+        }
+        if profile
+            .request
+            .device_index
+            .is_some_and(|id| !(1..=6).contains(&id) && id != 255)
+        {
+            errors.push(format!("{name} 的 device_index 必须是 1..=6、255 或 null"));
+        }
+        if !profile.request.bytes_hex.trim().is_empty() {
+            errors.push(format!("{name} 的 HID++ 查询由程序生成，bytes_hex 必须留空"));
+        }
+    }
     if profile.protocol == "hid_exchange" {
         if !EXCHANGE_WRITE_MODES.contains(&profile.request.write.as_str()) {
             errors.push(format!("{name} 的 request.write 必须是 none、feature 或 output"));
@@ -639,6 +722,22 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
         }
     }
     if CUSTOM_PROTOCOLS.contains(&profile.protocol.as_str()) {
+        if profile.response.battery_offset < 0 {
+            errors.push(format!("{name} 尚未确定 battery_offset"));
+        }
+        if !["round", "floor"].contains(&profile.response.battery_round.as_str()) {
+            errors.push(format!("{name} 的 battery_round 必须是 round 或 floor"));
+        }
+        for rule in &profile.response.match_bytes {
+            if !(0..=1023).contains(&rule.offset)
+                || !(1..=255).contains(&rule.mask)
+                || !(0..=255).contains(&rule.value)
+                || rule.value & !rule.mask != 0
+            {
+                errors.push(format!("{name} 的 match_bytes 包含无效偏移、掩码或匹配值"));
+                break;
+            }
+        }
         let exchange_without_write =
             profile.protocol == "hid_exchange" && profile.request.write == "none" && !profile.request.bytes_hex.trim().is_empty();
         if exchange_without_write {
@@ -660,7 +759,16 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
         let max_offset = (profile.response.battery_offset + i32::from(profile.response.battery_bytes.max(1)) - 1)
             .max(profile.response.valid_offset)
             .max(profile.response.online_offset)
-            .max(profile.response.charging_offset);
+            .max(profile.response.charging_offset)
+            .max(
+                profile
+                    .response
+                    .match_bytes
+                    .iter()
+                    .map(|rule| rule.offset)
+                    .max()
+                    .unwrap_or(-1),
+            );
         let match_len = profile
             .match_
             .input_len
@@ -832,95 +940,84 @@ pub(crate) fn move_device(store: &ConfigStore, key: &str, target: &str) -> Resul
 /// plus `match`, `request` and `response`.
 /// `{program_path}` resolves to the running executable at copy time.
 /// `{device_block}` carries the evidence for the device the user selected.
-const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows USB HID 只读电量协议分析助手。任务：为「电量托盘 BatteryTray」的新增向导生成一份可粘贴的只读电量查询协议 JSON。
+const AI_PROMPT_TEMPLATE: &str = r##"你是 Windows HID 只读电量协议分析助手，为 BatteryTray 接入向导生成协议 JSON。用户会粘贴后点「读取并导入」，实机试读并确认数字后才保存；只合并 protocol、match、request、response。不要自己写配置，不要执行 --apply-profile。
 
-用户会把你的输出粘贴回向导，点「读取并导入」。程序会按这份协议在实机上读取。读到 0–100 还不够：用户必须确认数字和设备上看到的一样，才会进入保存。保存时只合并 protocol、match、request、response。protocol 只能是 hid_feature、hid_output_input、hid_event 或 hid_exchange。不会采用你给出的名称、图标或其他字段。不要自己写配置，不要执行 --apply-profile，不要让用户打开第三方网页。
-
-【目标设备与程序】
-- 目标设备：{name}
-- 设备标识：{vid_pid}
+【目标】
+- 设备：{name}；{vid_pid}
 {device_block}
-- 操作系统：Windows 10/11
-- 主程序：{program_path}
-- 配置由向导写入：%APPDATA%\BatteryTray\config.json
-- 能执行程序时，用下面的 --try-protocol 自己验证。不能执行时，请用户跑这一条命令，把结果文件贴回来。不要让用户自己编报文，不要打开第三方网页。
-- 用户看到的电量大约：{expected_percent}。没填也可以继续分析，填了能对照读数，成功率更高。
-- 官方驱动或配套软件：{driver_source}
+- Windows 10/11；程序：{program_path}
+- 用户看到的电量大约：{expected_percent}
+- 官方驱动：{driver_source}
 - {interface_lock}
+{vendor_route}
 
-【硬性约束】
-1. 只做只读电量查询；严禁固件升级、恢复出厂、配对清除、重启设备、写存储类命令。优先 hid_exchange 的 write="none"（不发送任何报文）；只有证据表明设备必须接收查询报文时，才允许最小必要的 Feature 或 Output 查询，绝不能猜测或穷举写入命令。
-2. 不支持串口、私有 IOCTL。
-3. 不得伪造 HID 解析结果、请求响应或实测结果。证据不足时列出缺少项，不要输出 JSON。
-4. 无法确认的字段一律填 -1 或 0，绝不猜测。
-5. 所有响应偏移一律相对「完整响应」，即包含 Report ID 字节。
-6. 字段必须与下方模板一致，不要添加模板里没有的字段。
-7. 证据足够时只输出一个 JSON 对象；证据不足时只输出缺少项，不要夹带猜测 JSON。
+【必须先用本 EXE 诊断】
+所有实机枚举、读取和查询必须通过本 EXE 完成；不得另写 hidapi/pyusb/Windows HID 脚本或让网页读设备。官方 JS 只作静态取证。
+"{program_path}" --analyze {analyze_target}
+等待进程退出后读取 %APPDATA%\BatteryTray\diagnostics 下的 JSON 和 .json.md；--out 可指定新.json文件。无终端回显不代表失败；analyze的ok仅表示诊断完成，decoded_read只代表解码数值，不能称为当前电量读取成功。
+先尝试报告中的已知候选；无候选则按 brand_guide 继续查目标型号。补读已声明 Feature 用 --feature-id N --passive-only；监听厂商 Input 用 --listen-ms 1000。偏移未知时用 --protocol 查询.json --raw-only，仅填 hid_exchange 的 match/request 和已知响应身份，不编造 battery_offset；此模式只取原始包，不生成电量协议。取得新协议后用同一 EXE --analyze {analyze_target} --protocol 候选.json 重试；发送私有 Feature/Output 查询还必须加 --evidence 来源.json，记录 source/function/read_only_reason（可附sha256）。没有本工具证据，不能声称独占或实测成功。
+32/33=共享冲突但所有者未知；5=拒绝访问；超时/无报告不能证明独占；batterytray_internal_contention=本程序锁冲突。相关进程不是占用者证据。普通键鼠集合拒绝不影响继续分析可读厂商接口。目标电量接口访问失败则停止猜命令，报告访问模式、阶段及原码，交用户转维护者；不退出厂商软件、不改服务或提权。
 
-【取证】
-1. 上方已经给出用户选中的设备。如果型号、连接方式（2.4G 接收器 / 有线）仍不清楚，先问，不要凭名称猜测。
-2. 接口已经由向导选定，见上方锁定说明。不要另选 MI，除非上一轮失败说明这个接口没有电量报告。
-3. 向导已经通过 Windows 原生 HID 解析器查看各接口，并在本地合成缓冲区中推算标准字段的位偏移（不会向设备发送探测报告）。如果证据里有「自动识别」的 HID 标准 Battery Strength（Usage Page 0x06 / Usage 0x20，逻辑范围 0–100），优先原样试读它给出的只读候选；其中的报告类型、Report ID、位偏移、位宽和范围来自系统 HID 解析结果，不要凭空改电池偏移。只有实机结果说明候选不适用时，才依据新的证据调整。
-4. 如果上方给出了官方驱动地址（网址或本地路径），优先从那里逆向查询命令、Report ID、报文长度、电量偏移、充电标志。逆向结论必须标明依据：文件名、函数或字节序列。地址没填时，改用接口证据和实机试读，不要因此拒绝分析。
-5. 没有官方材料时，优先从只读 Feature 或 Input 候选开始，立刻用【用程序验证】实机试读，再按结果文件改偏移。只有明确证据表明必须写查询时，才给 Feature/Output 写入候选。设备休眠时不回应，请用户先唤醒再读，不要据此断定协议不支持。
-6. 充电标志需要插线前后两组响应才能确认。确认不了就不要启用充电判断。
-7. 证据不足时先列出缺少项，不要输出 JSON。
+【安全与取证】
+未经用户明确允许，绝对禁止通过指令触发按键、鼠标移动/点击、模拟输入或其他操作来唤醒设备；更不得编写或运行自动化输入脚本。需要唤醒时，只能提醒用户手动唤醒，或建议用户自行将设备设为永不休眠；不得代改休眠设置。用户授权读取电量不代表授权唤醒或输入。
+1. 只允许电量读取和有官方依据的最小查询；严禁升级、恢复出厂、配对清除、重启或写存储。优先 write="none"（不发送任何报文），但官方链路需要状态查询时必须保留；不能因 GetFeature 曾读到数值就删掉查询，它可能只返回先前状态。未验证重连/冷启动时应明确稳定性未知。不得猜测、穷举写命令。不支持串口或私有 IOCTL。
+2. 标准字段「自动识别」候选优先原样试读；其 Report ID、位偏移、范围来自系统 HID 解析器，本地推算不发送报告。其他推荐接口不是接口锁：依据官方代码改 MI 时，同步核实 Usage 和长度限制，match 各条件同时满足。型号/连接方式不清楚或多台设备无法区分时先问。
+3. 自行下载官方 JS 静态分析，不让网页连接设备。追踪目标型号的完整调用链：协议类→查询→构帧→传输→解码，记录 URL、SHA-256 和相关函数片段。图标、消息名或共享 bundle 关键词不能证明兼容。
+4. WebHID 的 Report ID 参数与 payload 分离；本程序 bytes_hex、长度和偏移均包含 Report ID。payload 偏移移植时通常加 1；USB/RF 分别核实。WebSocket class_id 不是 HID 报文。
+5. 缺必需的请求、偏移或接口证据时，列出缺少项，不输出猜测 JSON；不能用 0 凑成协议。可选标志不确认则关闭。不得伪造响应或实测成功。单次配置不能合并多条命令结果；动态索引用内置适配器，不能照抄其他型号索引。
 
-【协议与字段】
-- hid_feature：旧预设，行为不变。先 SetFeature 发查询，再 GetFeature 读响应；bytes_hex 不能为空。
-- hid_output_input：旧预设，行为不变。写 Output 后在超时内读 Input。
-- hid_event：旧预设，行为不变。电量靠设备主动推送的事件报告；request 可留空（纯监听）或填 Output 握手报文，读 Input 时按 response.report_id 过滤。
-- hid_exchange：组合式 HID 传输，适用于旧预设表达不了的新组合（只读 Feature、读前后重试、Output 写后读 Feature、Feature 失败再听 Input 等）。
-  - request.write 只能是 none、feature、output；request.read 只能是 feature、input、both。
-  - write="none"：不发送任何报文，bytes_hex 必须为空。read=feature 直接 GetFeature；read=input 只监听 Input；read=both 先试 Feature，没有电量再监听 Input。优先使用这种只读方式。
-  - write=feature：每轮先 SetFeature 写 bytes_hex；write=output：每轮先写 Output。写后等 settle_ms，再按 read 从 Feature、Input 或两者读取。只有有依据必须发查询时才用，不要猜写命令。
-  - read=feature 或 both：GetFeature 用 response.report_id 作为 Report ID；read=input 或 both：每轮在 timeout_ms 内等待并过滤 Input 报告。
-  - request.attempts：1–5 轮，默认 1；request.interval_ms：0–5000 毫秒，默认 0。不要为碰运气盲目加轮数。
-  - 返回旧三种协议时，新字段可以省略或保留模板默认值（write/read 留空、attempts=1、interval_ms=0）；它们不会改变旧协议行为。不要给已有设备无故切换 protocol。
-- request.bytes_hex：完整发送报文，首字节为 Report ID；无 Report ID 填 00。
-- request.feature_len / request.read_len：完整报文长度（含 Report ID）；未知填 0。
-- response.report_id：只接受指定 Report ID；-1 表示不限制。
-- battery_offset：相对完整响应（含 Report ID）的字节偏移。
-- battery_bytes：1 或 2。
-- 解码公式：先按 battery_endian 将 battery_bytes 组合为整数 raw；battery_mask=0 表示不掩码，否则 value=(raw & battery_mask)>>battery_shift；电量 = value * battery_scale + battery_adjust。合法范围 0–100，超范围判失败。
-- valid_offset/valid_equals、online_offset/online_equals：offset=-1 或 equals=-1 表示不使用。
-- charging_offset/charging_mask/charging_equals：charging_mask=0 表示不启用。启用时取 charging_offset 处的单个字节，比较 (byte & charging_mask) == charging_equals。没有移位。无法确认充电位时 charging_mask 填 0，charging_offset 填 -1。
-- 匹配优先级：interface_number 精确 > usage_page/usage > input/output/feature_len > product_contains > vid/pid。多候选时列出候选，由用户选择，不要猜一个写进 JSON。
-- product_contains 留空。不要把产品全名写进去，全名匹配会在改名或驱动改字符串后失配。
-- 模板里的空报文和 -1 不是协议，不要照抄成查询命令或电量偏移。
-- 模板里的 write/read/attempts/interval_ms 是 hid_exchange 的字段；若选旧三种协议，按上一条留默认值即可。
+【协议契约】
+- protocol：hid_feature、hid_output_input、hid_event、hid_exchange 或 logitech_hidpp。
+- hid_feature：SetFeature 后 GetFeature，bytes_hex 必填。
+- hid_output_input：Output 后在超时内等匹配的 Input。
+- hid_event：监听 Input；bytes_hex 可空，非空则先发有依据的 Output 查询。
+- hid_exchange：request.write=none/feature/output，request.read=feature/input/both。none 要求 bytes_hex 为空；feature/output 每轮发送同一报文，等 settle_ms 后读。both 先读 Feature，无有效电量再听 Input。attempts=1–5，interval_ms=0–5000，仅重复同一查询，不能表达多步握手。旧模式勿无故改写。
+- logitech_hidpp：仅 VID 0x046D 的厂商 Output/Input 接口。程序确认 HID++ 2.x 并动态发现 0x1004（须支持百分比）或 0x1000。bytes_hex 必须空；response 静态偏移不使用。request.device_index=null 自动查找255直连及1–6接收器；多设备时根据 detail.device_indices 确认槽位，不能猜。成功后可把 detail.device_index 写回候选以减少轮询；其他电池功能不在支持范围。
+- bytes_hex：含 ID 的完整十六进制报文，无编号时首字节00。feature_len/read_len：完整长度，0跟随接口。
+- Output 短报文会自动补零到接口 output_len，超长则本地拒绝。wire_trace 的 length 是传入长度，buffer_length/prepared_buffer_hex 才是准备传输的缓冲区；不同短长度可能得到相同报文，不能据此排除长度问题。Win32 31 是通用失败，还需核对传输路径/接口/设备状态，不能断言独占或休眠。
+- 修订号3支持显式传输对照：仅在 --raw-only --protocol 查询.json --evidence 来源.json 下，加 --output-method interrupt 使用有超时的重叠WriteFile（control为原IOCTL）；--input-interface-ids 事件接口ID 可增加最多3个同物理USB厂商输入集合，先挂输入再发一次。仅采原始包，不解码/导入；不自动换路径重发。接口ID必须来自新枚举，WebHID逻辑设备含多个集合时按声明Report ID选择Windows接口；发送前包不能作为查询响应。
+- request.read_report_id：GetFeature 选择的 ID，0–255或null；省略时取 response.report_id，仍未知时用0。response.report_id：校验实际返回ID，-1不限制；Feature/Input都校验。
+- response.match_bytes：最多32项 {"offset":整数,"mask":1–255,"value":0–255}，全部满足 (完整响应[offset] & mask)==value；value不能含mask以外位。用于命令、子命令、槽位等身份，先于状态解码；无依据留空。
+- battery_offset：完整响应偏移；battery_bytes=1或2；battery_endian=le/be。raw按字节序组合，value=(raw & battery_mask)>>battery_shift（mask=0时不掩码，仍移位）；percent=value*battery_scale+battery_adjust，再按 battery_round=round/floor 取整；默认round。必须0–100；官网floor(raw/255*100)应保留floor。
+- valid_offset/valid_equals、online_offset/online_equals：-1关闭；启用则校验单字节。valid失败不可当休眠电量。缓存只能作旧读数，不能证明本轮成功。
+- charging_mask=0关闭充电判断；启用时比较 (byte & charging_mask) == charging_equals，byte来自charging_offset，没有额外移位。确认充电位需插线前后两组响应；独立充电查询的偏移不能套在电量响应上。
+- product_contains留空；不添加模板以外字段。模板空报文和-1不是查询协议，不要照抄。
 
 【用程序验证】
-1. 把候选 JSON 存成文件，执行（--expect 填用户看到的整数，不要百分号）：
-   "{program_path}" --try-protocol 候选.json --expect <整数>
-2. 这个命令不写配置。结果打印到标准输出，并写到「候选.json.result.json」。窗口程序的终端可能没有回显，以结果文件为准。
-3. 试读前请用户动一下设备或按一下按键。没有 received_hex，或状态是 sleeping / offline，先让用户唤醒再试，不要改 JSON。
-4. ok 为 false，或 percent 和用户看到的相差超过 10：只根据 revise、sent_hex、received_hex 改 JSON，再试。最多 3 轮。不要执行 --apply-profile。
-5. ok 为 true 之后，把同一份 JSON 交给用户粘贴到向导。向导还会再读一次，并要用户确认数字和设备一致，才会保存。
-6. 你不能执行程序时，请用户运行上面这一条命令，把结果文件贴回来。
-
-【输出】
-还在验证时：不要把未通过的 JSON 当最终答案。
-验证通过，或你不能执行程序、又还没有结果文件时：只输出一个 JSON 对象，不要 Markdown，不要解释。
-还没有候选时：列出缺少项，不要输出 JSON。
+把候选存文件，执行：
+"{program_path}" --try-protocol 候选.json --expect <用户看到的整数>
+不知道百分比则省略 --expect。命令不写配置，结果同时写「候选.json.result.json」，无终端回显时读此文件；新鲜度未确认也会退出码1，必须读报告，不能据退出码断言访问失败。
+若程序 panic 或未生成结果，保留完整候选和错误交维护者；不得靠删除 match_bytes 等身份校验字段绕过。接收器需确认下游型号、控制/事件接口及 Report ID；hasPowerInfo=false 不能代替对下游设备的分析。
+根据 decoded_read、verification_status、freshness_check、sent_hex、received_hex、detail、revise 判断；HID++逐次交换在detail.exchanges。无匹配响应先核对接口；疑似休眠只提醒用户手动唤醒，不盲改偏移。修订号4用独立读取器双轮验证，并为Feature查询记录发送前无发送对照；见baseline和wire_trace.phase。两次同值/不同值、发送成功、静态身份匹配、参考电量接近均不能排除接收器旧状态。query_dependency_observed只代表对照现象，不是实时采样证明。
+freshness_verified=false或decoded_unverified时，工具强制candidate_read/try-protocol的ok为false；不得绕过、把status=ok解释成新鲜度已通过，或把同值直接断言为旧数据。当前适配器均无设备采样新鲜度证明，不能仅凭本工具自动宣称接入成功。保留官方必要查询，请用户手动唤醒，并由用户自行重连/冷启动后重新枚举、另存报告，对照官方实时电量及在线状态；程序重启不等于设备冷启动。充电位另做插拔线对照。最多3轮，只按证据修改。
+能执行则自行验证，否则请用户运行 --analyze 并反馈两份报告。新鲜度待核验时报告已解码数值、缺少的证明、后续步骤与报告路径；验证失败不给猜测配置、不声称成功。证据充分且用户确认后才输出单个协议JSON。
 
 【JSON 模板】
 {
-  "name": "设备名称", "key": "device_key", "protocol": "hid_exchange",
-  "enabled": true, "show_in_tray": true, "icon": "device",
+  "protocol": "hid_exchange",
   "match": {"vid": 0, "pid": 0, "usage_page": null, "usage": null,
     "interface_number": -1, "product_contains": "", "input_len": 0,
     "output_len": 0, "feature_len": 0},
-  "request": {"bytes_hex": "", "settle_ms": 50,
-    "timeout_ms": 1000, "feature_len": 0, "read_len": 0,
-    "write": "none", "read": "feature", "attempts": 1, "interval_ms": 0},
+  "request": {"bytes_hex": "", "settle_ms": 50, "timeout_ms": 1000,
+    "feature_len": 0, "read_len": 0, "write": "none", "read": "feature",
+    "attempts": 1, "interval_ms": 0, "read_report_id": null, "device_index": null},
   "response": {"battery_offset": -1, "battery_bytes": 1, "battery_endian": "le",
     "battery_mask": 0, "battery_shift": 0, "battery_scale": 1, "battery_adjust": 0,
-    "valid_offset": -1, "valid_equals": -1, "online_offset": -1,
-    "online_equals": -1, "charging_offset": -1, "charging_mask": 0,
-    "charging_equals": 0, "report_id": -1}
+    "battery_round": "round", "match_bytes": [], "valid_offset": -1,
+    "valid_equals": -1, "online_offset": -1, "online_equals": -1,
+    "charging_offset": -1, "charging_mask": 0, "charging_equals": 0, "report_id": -1}
 }
 "##;
+
+/// Official source routes only; fetching and hardware confirmation stay explicit.
+fn vendor_route(vid: u16, pid: u16) -> String {
+    match vid {
+        0x046D => "- 厂商取证：Logitech https://logiwebconnect.com/main.js；这是 Web Connect，不是 G HUB。追踪 Feature0000/1004/1000。0x1004 的 state_of_charge 是百分比，battery_level 是等级位，不能混用。内置 logitech_hidpp 会动态发现功能索引，不要从其他型号抄索引。".to_owned(),
+        0x0B05 => format!("- 厂商取证：ASUS https://gearlink.asus.com/view/{pid}/manifest.json（PID 用十进制）；读取 version/bundleId 后定位 main/preload，再追引用 chunk 中目标型号的 getPowerInfo/fetchPowerInfo、构帧与 sendReport。鼠标/键盘及 USB/RF 布局可能不同。"),
+        0x1532 => format!("- 厂商取证：Razer https://synapse.razer.com/dashboard/AvailableDevices.json → https://synapse.razer.com/products/{pid}/ → 页面引用的实际 JS。先确认设备/接收器 PID；追踪实际协议类的 Feature 查询。电量和充电可能分两条命令；当前单次配置不能合并两次响应，不能把另一条命令的充电偏移套在电量响应上。"),
+        _ => "- 厂商取证：先定位该型号官方网页配置器或官方驱动；网页入口只负责展示时，继续追踪设备动态模块。不要根据品牌猜查询命令。".to_owned(),
+    }
+}
 
 /// Builds the prompt with the current executable path filled in.
 ///
@@ -948,11 +1045,11 @@ pub fn make_ai_prompt_for(profile: &DeviceProfile, evidence: &str, expected_perc
     };
     let interface_lock = if profile.match_.interface_number >= 0 {
         format!(
-            "向导已选定接口 MI={}，protocol={}。不要改 interface_number，除非上一轮失败说明这个接口没有电量报告。",
+            "向导推荐接口 MI={}，protocol={}。这是候选，不是接口锁；可以依据官方代码与实机证据改选，并同步调整 Usage/长度约束。",
             profile.match_.interface_number, profile.protocol
         )
     } else {
-        "向导还没有选定接口。先根据接口列表选定一个 MI，写进 interface_number，不要留 -1。".to_owned()
+        "向导尚未推荐接口。先依据接口列表和官方传输代码选择 MI/Usage；如果多个物理设备无法区分，列出缺少项。".to_owned()
     };
     let expected = if expected_percent.trim().is_empty() {
         "用户还没填".to_owned()
@@ -967,11 +1064,27 @@ pub fn make_ai_prompt_for(profile: &DeviceProfile, evidence: &str, expected_perc
     let program_path = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "电量托盘.exe".to_owned());
+    let mut device_block = evidence.trim().to_owned();
+    if evidence.contains("自动识别") && profile.protocol == "hid_exchange" && profile.request.write == "none" {
+        if let Ok(candidate) = protocol_document(profile).and_then(|value| serde_json::to_string(&value).map_err(Into::into)) {
+            device_block.push_str("\n- 自动识别只读候选（未实机验证）：");
+            device_block.push_str(&candidate);
+        }
+    }
     AI_PROMPT_TEMPLATE
         .replace("{name}", name)
         .replace("{vid_pid}", &vid_pid)
         .replace("{program_path}", &program_path)
-        .replace("{device_block}", evidence.trim())
+        .replace("{device_block}", &device_block)
+        .replace("{vendor_route}", &vendor_route(profile.match_.vid, profile.match_.pid))
+        .replace(
+            "{analyze_target}",
+            &if profile.match_.vid != 0 && profile.match_.pid != 0 {
+                format!("--vid 0x{:04X} --pid 0x{:04X}", profile.match_.vid, profile.match_.pid)
+            } else {
+                String::new()
+            },
+        )
         .replace("{interface_lock}", &interface_lock)
         .replace("{expected_percent}", &expected)
         .replace("{driver_source}", &driver)
@@ -1236,6 +1349,10 @@ mod tests {
             "\"write\": \"none\"",
             "自动识别",
             "不发送任何报文",
+            "freshness_verified=false",
+            "query_dependency_observed",
+            "程序重启不等于设备冷启动",
+            "不得绕过",
         ] {
             assert!(prompt.contains(token), "missing {token}");
         }
@@ -1259,12 +1376,109 @@ mod tests {
     }
 
     #[test]
-    fn prompt_locks_the_selected_interface_and_expected_percent() {
+    fn prompt_recommends_the_selected_interface_and_expected_percent() {
         let mut profile = sample_profiles()[0].clone();
         profile.match_.interface_number = 1;
         let prompt = make_ai_prompt_for(&profile, "", "60", "https://example.com/driver");
-        assert!(prompt.contains("向导已选定接口 MI=1"));
+        assert!(prompt.contains("向导推荐接口 MI=1"));
         assert!(prompt.contains("用户看到的电量大约：60"));
         assert!(!prompt.contains("用户还没填"));
+    }
+
+    #[test]
+    fn new_query_fields_roundtrip_and_malformed_identity_is_rejected() {
+        let mut source = sample_profiles()[0].to_value().unwrap_or_default();
+        source["request"]["read_report_id"] = 4.into();
+        source["response"]["battery_round"] = "floor".into();
+        source["response"]["match_bytes"] = serde_json::json!([{"offset": 1, "mask": 240, "value": 16}]);
+        let profile = normalize_profile(&source, None, None);
+        assert!(validate_profile(&profile).is_empty());
+        let exported = protocol_document(&profile).unwrap_or_default();
+        assert_eq!(exported["request"]["read_report_id"], 4);
+        assert_eq!(exported["response"]["battery_round"], "floor");
+        assert_eq!(exported["response"]["match_bytes"][0]["mask"], 240);
+        for malformed in [
+            serde_json::json!({}),
+            serde_json::json!([{}]),
+            serde_json::json!([{"offset": 1,"mask": 0,"value": 0}]),
+            serde_json::json!([{"offset": 1,"mask": 240,"value": 17}]),
+        ] {
+            source["response"]["match_bytes"] = malformed;
+            assert!(!validate_profile(&normalize_profile(&source, None, None)).is_empty());
+        }
+    }
+
+    #[test]
+    fn native_hidpp_has_separate_validation_and_vendor_prompt_routes() {
+        let mut profile = custom_profile("native", "Logitech", 1);
+        profile.protocol = "logitech_hidpp".to_owned();
+        profile.match_.vid = 0x046D;
+        profile.match_.pid = 0xC548;
+        assert!(validate_profile(&profile).is_empty());
+        profile.request.device_index = Some(7);
+        assert!(!validate_profile(&profile).is_empty());
+        for (vid, needle) in [
+            (0x046D, "logiwebconnect.com"),
+            (0x0B05, "/view/190/manifest.json"),
+            (0x1532, "/products/190/"),
+        ] {
+            profile.match_.vid = vid;
+            profile.match_.pid = 190;
+            let prompt = make_ai_prompt(&profile);
+            assert!(prompt.contains(needle));
+            for field in ["match_bytes", "read_report_id", "battery_round", "device_index", "完整调用链"] {
+                assert!(prompt.contains(field));
+            }
+            assert!(!prompt.contains("{vendor_route}"));
+            assert!(!prompt.contains("不要另选 MI"));
+        }
+    }
+
+    #[test]
+    fn automatically_detected_candidate_is_included_without_manual_json() {
+        let mut profile = sample_profiles()[0].clone();
+        profile.protocol = "hid_exchange".to_owned();
+        profile.request.write = "none".to_owned();
+        profile.request.read = "feature".to_owned();
+        profile.request.bytes_hex.clear();
+        let prompt = make_ai_prompt_for(&profile, "自动识别 Battery Strength", "", "");
+        assert!(prompt.contains("自动识别只读候选（未实机验证）"));
+        let document = protocol_document(&profile)
+            .ok()
+            .and_then(|value| serde_json::to_string(&value).ok());
+        assert!(document.is_some_and(|json| prompt.contains(&json)));
+    }
+
+    #[test]
+    fn malformed_query_ids_and_unknown_offsets_do_not_become_defaults() {
+        let mut source = sample_profiles()[0].to_value().unwrap_or_default();
+        for id in [
+            serde_json::json!("invalid"),
+            serde_json::json!(256),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            source["request"]["read_report_id"] = id;
+            assert!(!validate_profile(&normalize_profile(&source, None, None)).is_empty());
+        }
+        source["request"]["read_report_id"] = Value::Null;
+        source["response"]["battery_offset"] = (-1).into();
+        assert!(!validate_profile(&normalize_profile(&source, None, None)).is_empty());
+    }
+
+    #[test]
+    fn prompt_requires_exe_diagnostics_before_claiming_access_failure() {
+        let prompt = make_ai_prompt(&sample_profiles()[0]);
+        for text in [
+            "--analyze --vid 0x1234 --pid 0x5678",
+            "--evidence",
+            "read_only_reason",
+            "batterytray_internal_contention",
+            "不能声称独占",
+            "不退出厂商软件",
+        ] {
+            assert!(prompt.contains(text), "missing {text}");
+        }
+        assert!(!prompt.contains("{analyze_target}"));
     }
 }

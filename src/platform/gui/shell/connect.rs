@@ -130,7 +130,7 @@ impl Shell {
                     return;
                 }
                 let fill = if selected {
-                    paint.palette.control
+                    mix(paint.palette.control, paint.palette.accent, 0.09)
                 } else {
                     mix(paint.palette.control, paint.palette.control_hover, visual.hover)
                 };
@@ -146,9 +146,7 @@ impl Shell {
                     label.w -= 28.0;
                     widgets::drag_handle(paint, Rect::new(rect.right() - 32.0, rect.y, 28.0, rect.h), visual);
                 }
-                paint::clip_push(paint.target, label);
-                widgets::body_text(paint, label, &device.name);
-                paint::clip_pop(paint.target);
+                widgets::device_label(paint, label, &device.name, true);
             };
             list = list.child(
                 View::<UiMessage>::custom(220.0, 42.0, renderer)

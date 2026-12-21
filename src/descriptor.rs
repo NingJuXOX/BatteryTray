@@ -138,6 +138,8 @@ pub fn profile_from_standard_battery(
         timeout_ms: 1000,
         feature_len: 0,
         read_len: 0,
+        read_report_id: None,
+        device_index: None,
         cmd: None,
         write: "none".to_owned(),
         read: field.report_kind.read_mode().to_owned(),

@@ -25,6 +25,21 @@ Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public static class NativeProbeClose {
+    // An IME can create a top-level overlay in the test process. MainWindowHandle
+    // may pick that overlay, leaving the actual studio blocked in its message loop.
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    public static IntPtr Studio(uint target) {
+        IntPtr window = IntPtr.Zero;
+        while ((window = FindWindowEx(IntPtr.Zero, window, "BatteryTrayStudioKit", null)) != IntPtr.Zero) {
+            uint pid;
+            GetWindowThreadProcessId(window, out pid);
+            if (pid == target) return window;
+        }
+        return IntPtr.Zero;
+    }
     [DllImport("user32.dll")]
     public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
@@ -118,9 +133,8 @@ $hwnd = [IntPtr]::Zero
 try {
     if ($ReadyFile) { [System.IO.File]::WriteAllText($ReadyFile, 'ready') }
     for ($try = 0; $try -lt 150; $try++) {
-        $process = Get-Process -Id ([int]$TargetPid) -ErrorAction SilentlyContinue
-        if ($null -ne $process -and $process.MainWindowHandle -ne [IntPtr]::Zero) {
-            $hwnd = [IntPtr]$process.MainWindowHandle
+        $hwnd = [NativeProbeClose]::Studio([uint32]$TargetPid)
+        if ($hwnd -ne [IntPtr]::Zero) {
             try {
                 $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
                 $button = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)

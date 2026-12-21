@@ -10,7 +10,7 @@
 use crate::battery::{BatteryReader, HidInterface, SharedReadingCache};
 use crate::config::{ConfigStore, INTERVAL_CHOICES};
 use crate::error::{BatteryTrayError, Result};
-use crate::icon::{custom_icon_rgba, device_icon_rgba, icon_bytes};
+use crate::icon::{device_icon_rgba, icon_bytes, tray_icon_rgba, TrayStyle};
 use crate::platform::hid::WindowsHidBackend;
 use crate::platform::sync::{NamedMutex, TRAY_MUTEX_NAME};
 use crate::platform::system::{self, AutostartState};
@@ -22,7 +22,6 @@ use crate::snapshot;
 use native_windows_gui as nwg;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
 use std::process::Command;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,17 +31,28 @@ use std::sync::{Arc, Mutex};
 const EMPTY_SLOT_KEY: &str = "__no_devices__";
 const TRAY_WINDOW: &str = "BatteryTray · 托盘主窗口";
 const WM_DEVICE_ORDER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x52;
+const WM_TRAY_STYLE: u32 = WM_DEVICE_ORDER + 1;
 
 /// Wake the tray after the atomic save. The configuration timer remains a fallback.
 #[cfg(not(test))]
 pub(crate) fn notify_order_changed() {
+    post_tray_message(WM_DEVICE_ORDER);
+}
+
+#[cfg(not(test))]
+pub(crate) fn notify_style_changed() {
+    post_tray_message(WM_TRAY_STYLE);
+}
+
+#[cfg(not(test))]
+fn post_tray_message(message: u32) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
     let title: Vec<_> = TRAY_WINDOW.encode_utf16().chain([0]).collect();
     // SAFETY: the title is NUL-terminated and the posted message contains no pointers.
     unsafe {
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
-            let _posted = PostMessageW(hwnd, WM_DEVICE_ORDER, None, None);
+            let _posted = PostMessageW(hwnd, message, None, None);
         }
     }
 }
@@ -330,6 +340,7 @@ pub fn run() -> Result<()> {
         .build(&mut request_timer)
         .map_err(gui_error)?;
     let mut state = TrayState {
+        style: crate::platform::gui::tray_style(store.directory()),
         store,
         root,
         notice,
@@ -393,6 +404,11 @@ pub fn run() -> Result<()> {
                 return None;
             };
             match msg {
+                WM_TRAY_STYLE => {
+                    state.style = crate::platform::gui::tray_style(state.store.directory());
+                    state.refresh_all_visuals();
+                    Some(0)
+                }
                 WM_DEVICE_ORDER => {
                     crate::config::forget_config(&state.store.path());
                     let config = state.store.snapshot();
@@ -459,7 +475,7 @@ struct TraySlot {
     profile: Option<DeviceProfile>,
     shown: bool,
     // assign_slots invalidates this whenever the profile (including icon paths) changes.
-    last_visual: Option<(Option<u8>, bool, bool, u32)>,
+    last_visual: Option<(Option<u8>, bool, bool, u32, TrayStyle)>,
     last_tip: Option<String>,
 }
 
@@ -474,14 +490,7 @@ impl TraySlot {
             .build(&mut window)
             .map_err(gui_error)?;
         let image = device_icon_rgba("device", None, 32, false, taskbar_is_light());
-        let bytes = icon_bytes(&image)?;
-        let mut icon = nwg::Icon::default();
-        nwg::Icon::builder()
-            .source_bin(Some(&bytes))
-            .strict(true)
-            .size(Some((32, 32)))
-            .build(&mut icon)
-            .map_err(gui_error)?;
+        let icon = make_icon(&image)?;
         let mut tray = nwg::TrayNotification::default();
         nwg::TrayNotification::builder()
             .parent(&window)
@@ -595,6 +604,7 @@ struct TrayState {
     config_timer: nwg::Timer,
     debounce_timer: nwg::Timer,
     request_timer: nwg::Timer,
+    style: TrayStyle,
     slots: Vec<TraySlot>,
     handlers: Vec<nwg::EventHandler>,
     raw_handler: Option<nwg::RawEventHandler>,
@@ -676,9 +686,10 @@ impl TrayState {
         }
         let action = self.action_for(&handle);
         match (event, action) {
-            (nwg::Event::OnMousePress(nwg::MousePressEvent::MousePressLeftUp), Some(Action::Tray(index))) => {
+            // NWG maps NIN_BALLOONUSERCLICK to OnTrayNotificationUserClose.
+            (nwg::Event::OnTrayNotificationUserClose, Some(Action::Tray(_)))
+            | (nwg::Event::OnMousePress(nwg::MousePressEvent::MousePressLeftUp), Some(Action::Tray(_))) => {
                 launch("--panel");
-                let _ = index;
             }
             (nwg::Event::OnContextMenu, Some(Action::Tray(index))) => {
                 if let Some(slot) = self.slots.get(index) {
@@ -1237,9 +1248,11 @@ impl TrayState {
             let reading = self.readings.get(key);
             let percent = reading.and_then(|item| item.percent);
             let charging = reading.is_some_and(|item| item.status == ReadingStatus::Charging);
-            let visual = (percent, charging, light, icon_size);
+            let visual = (percent, charging, light, icon_size, self.style);
             if slot.last_visual != Some(visual) {
-                if let Some(icon) = make_icon(profile, percent, charging, light, icon_size) {
+                let pixels =
+                    tray_icon_rgba(self.style, profile.tray_kind(), profile.tray_image(), percent, icon_size, charging, light);
+                if let Ok(icon) = make_icon(&pixels) {
                     slot.tray.set_icon(&icon);
                     slot.icon = icon;
                     slot.last_visual = Some(visual);
@@ -1323,24 +1336,16 @@ enum Action {
     Exit,
 }
 
-fn make_icon(profile: &DeviceProfile, percent: Option<u8>, charging: bool, light: bool, size: u32) -> Option<nwg::Icon> {
-    let kind = profile.tray_kind();
-    let image = if kind == "custom" && !profile.tray_image().is_empty() {
-        custom_icon_rgba(Path::new(profile.tray_image()), percent, size, charging, light)
-            .unwrap_or_else(|_| device_icon_rgba("device", percent, size, charging, light))
-    } else {
-        let kind = if kind == "custom" { "device" } else { kind };
-        device_icon_rgba(kind, percent, size, charging, light)
-    };
-    let bytes = icon_bytes(&image).ok()?;
+fn make_icon(image: &image::RgbaImage) -> Result<nwg::Icon> {
+    let size = image.width();
+    let bytes = icon_bytes(image)?;
     let mut icon = nwg::Icon::default();
     nwg::Icon::builder()
         .source_bin(Some(&bytes))
         .strict(true)
         .size(Some((size, size)))
-        .build(&mut icon)
-        .ok()?;
-    Some(icon)
+        .build(&mut icon)?;
+    Ok(icon)
 }
 
 fn taskbar_is_light() -> bool {

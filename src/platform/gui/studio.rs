@@ -23,8 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod release;
 mod types;
-use types::Card;
-pub(crate) use types::{CandidateState, Command, DeviceDraft, Effect, OpenTarget, Outcome, PanelState, UpdateInfo};
+pub(crate) use types::{CandidateState, Card, Command, DeviceDraft, Effect, OpenTarget, Outcome, PanelState, UpdateInfo};
 
 const NAV_FILE: &str = "ui.nav";
 const AUTOSTART_TTL: Duration = Duration::from_secs(30);
@@ -118,7 +117,7 @@ impl Session {
                 self.start(move || release::download_update_result(&tag, asset))?
             }
             Command::Candidates => self.start(list_candidates)?,
-            Command::Scan { vid, pid } => {
+            Command::Scan { vid, pid, request_id } => {
                 if vid == 0 {
                     return Err("VID 要用 1..65535，十进制或 0x 开头。".into());
                 }
@@ -129,7 +128,7 @@ impl Session {
                     let scan = crate::device_api::scan(vid, pid, None, 0);
                     match scan.get("error").and_then(Value::as_str) {
                         Some(error) => Err(error.to_owned()),
-                        None => Ok(Effect::None),
+                        None => Ok(Effect::Scanned { request_id, evidence: crate::device_api::scan_evidence(&scan) }),
                     }
                 })?
             }
@@ -138,9 +137,19 @@ impl Session {
                 self.start(move || run_test(profile))?
             }
             Command::Prompt(draft) => {
+                if self.busy() {
+                    return Err("正在收集设备证据，完成后再复制提示词。".to_owned());
+                }
                 let profile = compose(self.store.snapshot().profiles(), &draft).unwrap_or_else(|_| {
                     let name = draft.name.trim();
-                    custom_profile("new_device", if name.is_empty() { "新设备" } else { name }, 1)
+                    let mut seed = serde_json::from_str::<Value>(&draft.seed_json)
+                        .ok()
+                        .map(|value| normalize_profile(&value, Some("new_device"), Some(1)))
+                        .unwrap_or_else(|| custom_profile("new_device", "新设备", 1));
+                    if !name.is_empty() {
+                        seed.name = name.to_owned();
+                    }
+                    seed
                 });
                 Effect::Prompt(make_ai_prompt_for(&profile, draft.evidence.trim(), "", ""))
             }
@@ -283,7 +292,7 @@ impl Session {
                 Card {
                     device: DeviceDraft::from_profile(profile, notify, editing),
                     percent: reading.and_then(|item| item.percent),
-                    charging: reading.is_some_and(|item| item.status == ReadingStatus::Charging),
+                    status: reading.map_or(ReadingStatus::Unknown, |item| item.status),
                 }
             })
             .collect();
@@ -416,6 +425,7 @@ impl DeviceDraft {
             low_percent: profile.low_percent,
             json,
             evidence: String::new(),
+            seed_json: String::new(),
         }
     }
 }
@@ -642,7 +652,14 @@ fn list_candidates() -> Outcome {
                 Some(found) => format!("{}\n{}", item.evidence(), found.evidence),
                 None => item.evidence(),
             };
-            CandidateState { name: item.name, vid: item.vid, pid: item.pid, evidence, auto: detected.is_some() }
+            let seed = detected
+                .as_ref()
+                .map(|found| found.profile.clone())
+                .unwrap_or_else(|| item.seed_profile("new_device", 1));
+            let seed_json = protocol_document(&seed)
+                .and_then(|value| serde_json::to_string(&value).map_err(Into::into))
+                .unwrap_or_default();
+            CandidateState { name: item.name, vid: item.vid, pid: item.pid, evidence, auto: detected.is_some(), seed_json }
         })
         .collect();
     Ok(Effect::Candidates(devices))
@@ -815,7 +832,7 @@ mod tests {
         assert!(panel
             .cards
             .iter()
-            .any(|c| c.device.key == "headset" && c.percent == Some(73) && c.charging));
+            .any(|c| c.device.key == "headset" && c.percent == Some(73) && c.status == ReadingStatus::Charging));
         assert!(panel.cards.iter().any(|c| c.device.key == "mouse" && c.percent.is_none()));
         Ok(())
     }
@@ -840,8 +857,8 @@ mod tests {
         assert_eq!(saved.low_percent, 37);
         assert!(!saved.notify && !saved.show_in_tray);
         assert_eq!(panel.cards.len(), profiles.len());
-        assert!(session.execute(Command::Scan { vid: 0, pid: 1 }).is_err());
-        assert!(session.execute(Command::Scan { vid: 1, pid: 0 }).is_err());
+        assert!(session.execute(Command::Scan { vid: 0, pid: 1, request_id: 1 }).is_err());
+        assert!(session.execute(Command::Scan { vid: 1, pid: 0, request_id: 2 }).is_err());
         assert!(!session.busy());
         Ok(())
     }
@@ -857,6 +874,25 @@ mod tests {
             .ok_or("no worker")?
             .recv_timeout(Duration::from_secs(5))??;
         assert!(matches!(result, Effect::Update(info) if info.asset.is_none() && info.hint == "离线测试"));
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_uses_selected_candidate_before_protocol_is_pasted() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temporary = crate::test_support::temp_dir()?;
+        let mut session = Session::open("connect", None, ConfigStore::new(temporary.path().to_path_buf()));
+        let mut draft = DeviceDraft::blank(20);
+        draft.name = "Selected mouse".to_owned();
+        draft.seed_json = serde_json::json!({"match":{"vid":2821,"pid":6934,"interface_number":2}}).to_string();
+        draft.evidence = "passive feature response".to_owned();
+        let effect = session.execute(Command::Prompt(draft))?;
+        let Effect::Prompt(prompt) = effect else {
+            return Err("missing prompt".into());
+        };
+        assert!(prompt.contains("VID=0x0B05, PID=0x1B16"));
+        assert!(prompt.contains("passive feature response"));
+        assert!(prompt.contains("向导推荐接口 MI=2"));
+        assert!(prompt.contains("/view/6934/manifest.json"));
         Ok(())
     }
 }

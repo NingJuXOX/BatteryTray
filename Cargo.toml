@@ -1,6 +1,6 @@
 [package]
 name = "battery_tray"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -15,7 +15,7 @@ name = "battery-tray"
 path = "src/main.rs"
 
 [dependencies]
-ningora = { git = "https://github.com/NingJuXOX/ningora", tag = "v0.3.0" }
+ningora = { git = "https://github.com/NingJuXOX/ningora.git", tag = "snapshot-batterytray-1.0.0-8898fa1" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "bmp"] }
 # Only the features the tray still uses. Deleting the legacy windows dropped
@@ -49,12 +49,14 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

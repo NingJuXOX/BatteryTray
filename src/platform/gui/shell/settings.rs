@@ -78,36 +78,101 @@ impl Shell {
             ("深色", ID_THEME + 2, self.theme.mode == ThemeMode::Dark),
             ("浅色", ID_THEME + 1, self.theme.mode == ThemeMode::Light),
         ];
-        let mut mode_row = View::row().gap(10.0).align_items(Align::Center);
+        let mut mode_row = View::row()
+            .width_percent(100.)
+            .gap(10.0)
+            .align_items(Align::Center)
+            .child(label("外观", "跟随系统或指定明暗模式"));
         for (text, id, selected) in modes {
             mode_row = mode_row.child(choice(text, id, selected, 116.0));
         }
-        let mut accent_row = View::row().gap(10.0).align_items(Align::Center);
-        for (index, accent) in ACCENTS.iter().take(3).enumerate() {
+        let mut accent_row = View::row()
+            .width_percent(100.)
+            .gap(8.0)
+            .align_items(Align::Center)
+            .child(label("主题色", "选取颜色，或粘贴 #RRGGBB 色号"));
+        for (index, &(color, name)) in ACCENTS.iter().enumerate() {
+            let selected = self.theme.accent == color;
+            let id = ID_ACCENT + index as u32;
             accent_row = accent_row.child(
-                choice(accent.1, ID_ACCENT + index as u32, self.theme.accent == accent.0, 90.0)
-                    .accessible_name(format!("主题色：{}", accent.1)),
+                View::custom(36., 38., move |paint, rect, visual| widgets::color_choice(paint, rect, visual, color, selected))
+                    .key(format!("choice-{id}"))
+                    .accessible_selected(selected)
+                    .accessible_name(format!("主题色：{name}"))
+                    .on_click(UiMessage::Activate(id)),
             );
         }
         accent_row = accent_row.child(
             View::text_input(self.accent_text.clone(), "1B6B4A", |value| UiMessage::Text(ID_ACCENT_HEX, value))
                 .key("accent-hex")
                 .accessible_name("自定义主题色")
-                .accessible_description("六位十六进制颜色，例如 1B6B4A")
+                .accessible_description("输入六位色号，也可直接粘贴 #1B6B4A 或 #ABC")
                 .text_filter(TextFilter::HexColor)
-                .width(110.0)
+                .width(96.0)
                 .height(38.0),
         );
-        if let Some(color) = preview_color(&self.accent_text) {
-            accent_row = accent_row.child(
-                View::swatch(color)
-                    .key("accent-preview")
-                    .accessible_name("主题色预览")
-                    .width(28.0)
-                    .height(28.0),
+        let color = preview_color(&self.accent_text).unwrap_or(self.theme.accent);
+        accent_row = accent_row.child(
+            View::custom(86., 38., move |paint, rect, visual| widgets::color_picker_button(paint, rect, visual, color, "选色"))
+                .key("accent-preview")
+                .accessible_name(format!("选取主题色，当前 #{}", hex_color(color)))
+                .on_click(UiMessage::Activate(ID_PICK_ACCENT)),
+        );
+
+        let mut gauge_row = View::row()
+            .width_percent(100.)
+            .gap(10.)
+            .align_items(Align::Center)
+            .child(label("电量样式", "选择设备卡片上的电量显示效果"));
+        for (style, key, title) in devices::STYLES {
+            let selected = self.gauges.style == style;
+            let motion = if selected && self.gauges.enabled() {
+                self.gauges.preview
+            } else {
+                GaugeMotion::still(Some(76))
+            };
+            gauge_row = gauge_row.child(
+                View::custom(116., 50., move |paint, rect, visual| {
+                    widgets::gauge_choice(paint, rect, visual, style, title, selected, motion);
+                })
+                .key(format!("gauge-{key}"))
+                .accessible_selected(selected)
+                .accessible_name(format!("电量样式：{title}"))
+                .on_click(UiMessage::Gauge(style)),
             );
         }
-
+        let mut tray_row = View::row()
+            .width_percent(100.)
+            .gap(10.)
+            .align_items(Align::Center)
+            .child(label("托盘电量", "保留设备图标，选择电量的显示方式"));
+        for (style, key, title) in [
+            (TrayStyle::Device, "tray-device", "底部条"),
+            (TrayStyle::Ring, "tray-ring", "电量环"),
+            (TrayStyle::Side, "tray-side", "侧边条"),
+        ] {
+            let selected = self.tray_style == style;
+            tray_row = tray_row.child(
+                View::custom(116., 50., move |paint, rect, visual| {
+                    let (dest, _) = widgets::preview_choice(paint, rect, visual, title, selected);
+                    let light = !paint.palette.dark;
+                    let id = image_key(key, u32::from(light));
+                    if !paint::image(paint.target, id, &[], 0, 0, dest, 1.) {
+                        let image = crate::icon::tray_icon_rgba(style, "mouse", "", Some(73), 44, false, light);
+                        paint::image(paint.target, id, image.as_raw(), image.width(), image.height(), dest, 1.);
+                    }
+                })
+                .key(key)
+                .accessible_name(format!("托盘电量：{title}"))
+                .accessible_selected(selected)
+                .on_click(UiMessage::Tray(style)),
+            );
+        }
+        let motion_hint = if self.gauges.high_contrast {
+            "高对比度模式下暂停动画"
+        } else {
+            "设备卡片在悬停、电量变化时播放"
+        };
         let mut actions = View::row()
             .gap(12.0)
             .align_items(Align::Center)
@@ -150,13 +215,15 @@ impl Shell {
             .width_percent(100.0)
             .padding_xy(28.0, 22.0)
             .gap(14.0)
-            .child(label("外观", "跟随系统，或固定深色、浅色。"))
             .child(mode_row)
-            .child(label("主题色", "默认绿色。不写入设备配置。"))
             .child(accent_row)
+            .child(gauge_row)
+            .child(toggle_row("电量动效", motion_hint, self.gauges.animate, ID_GAUGE_MOTION))
+            .child(tray_row)
+            .child(View::divider().width_percent(100.0))
             .child(number_row(
                 "刷新间隔",
-                "自己填秒数，30 到 1800 之间。托盘按它读设备。",
+                "每次读取电量的间隔，30 到 1800 秒",
                 &self.interval_text,
                 "60",
                 ID_INTERVAL,
@@ -164,7 +231,7 @@ impl Shell {
             ))
             .child(number_row(
                 "全局低电量",
-                "仍写入配置。托盘提醒用的是每台设备自己的阈值。",
+                "新设备的默认阈值（%），已有设备按各自的阈值提醒",
                 &self.low_text,
                 "20",
                 ID_LOW,
@@ -176,22 +243,37 @@ impl Shell {
                 self.state.autostart == AutostartState::Enabled,
                 ID_AUTOSTART,
             ))
-            .child(toggle_row("通知", "低电量、设备接入与断开时弹系统通知。", self.state.notify, ID_NOTIFY))
+            .child(toggle_row("通知", "在低电量、设备接入或断开时提醒", self.state.notify, ID_NOTIFY))
             .child(View::divider().width_percent(100.0))
             .child(about)
     }
 
-    pub(super) fn apply_accent_hex(&mut self) {
-        let text = self.accent_text.trim().trim_start_matches('#').to_ascii_uppercase();
-        if text.len() != 6 || !text.chars().all(|ch| ch.is_ascii_hexdigit()) {
-            return;
-        }
-        let Ok(value) = u32::from_str_radix(&text, 16) else {
-            return;
+    pub(super) fn pick_accent(&mut self) {
+        use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
+        let mut colors = self.custom_colors.map(COLORREF);
+        let [r, g, b] = self.theme.accent;
+        let mut dialog = CHOOSECOLORW {
+            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: HWND(self.hwnd as *mut _),
+            rgbResult: COLORREF(u32::from_le_bytes([r, g, b, 0])),
+            lpCustColors: colors.as_mut_ptr(),
+            Flags: CC_FULLOPEN | CC_RGBINIT,
+            ..Default::default()
         };
-        self.theme.accent = [(value >> 16) as u8, (value >> 8) as u8, value as u8];
+        // SAFETY: the panel owns the dialog. The 16 COLORREFs live through
+        // the synchronous call, outside the window procedure's scene borrow.
+        if unsafe { ChooseColorW(&mut dialog) }.as_bool() {
+            self.custom_colors = colors.map(|color| color.0);
+            let [r, g, b, _] = dialog.rgbResult.0.to_le_bytes();
+            self.choose_accent([r, g, b]);
+        }
+    }
+
+    pub(super) fn choose_accent(&mut self, color: [u8; 3]) {
+        self.accent_text = hex_color(color);
+        self.theme.accent = color;
         self.theme.sync(&mut self.anim);
-        save_theme(&self.cache_path, &self.theme);
+        self.save_theme();
     }
 }
 
@@ -206,6 +288,34 @@ mod tests {
         let store = ConfigStore::new(directory.path().to_path_buf());
         let session = Session::open("settings", None, store);
         Ok((directory, Shell::new(session)))
+    }
+
+    #[test]
+    fn gauge_preferences_are_local_and_preserve_older_theme_files() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        store.update([("interval".into(), json!(90)), ("notify".into(), json!(false))])?;
+        let original = std::fs::read(store.path())?;
+        let file = dir.path().join("ui-cache.json");
+        std::fs::write(&file, br#"{"theme":"dark","accent":[9,30,80]}"#)?;
+        let mut shell = Shell::new(Session::open("settings", None, store.clone()));
+        assert_eq!(shell.gauges.style, GaugeStyle::Orbit);
+        assert!(shell.gauges.animate);
+        shell.apply_message(UiMessage::Gauge(GaugeStyle::Pulse));
+        shell.activate(ID_GAUGE_MOTION);
+        let mut reopened = Shell::new(Session::open("devices", None, store.clone()));
+        assert_eq!(reopened.theme.mode, ThemeMode::Dark);
+        assert_eq!(reopened.theme.accent, [9, 30, 80]);
+        assert_eq!(reopened.gauges.style, GaugeStyle::Pulse);
+        assert!(!reopened.gauges.animate);
+        reopened.apply_message(UiMessage::Gauge(GaugeStyle::Tide));
+        assert_eq!(reopened.gauges.style, GaugeStyle::Pulse);
+        assert_eq!(original, std::fs::read(store.path())?);
+        std::fs::write(&file, br#"{"gauge":"future","gauge_motion":123}"#)?;
+        let (_, _, style, animate) = load_theme(&read_appearance(&file));
+        assert_eq!(style, GaugeStyle::Orbit);
+        assert!(animate);
+        Ok(())
     }
 
     #[test]
@@ -277,13 +387,26 @@ mod tests {
             .accessibility_node("accent-hex")
             .is_some_and(|node| { node.role == AccessibilityRole::TextInput && node.name == "自定义主题色" }));
         assert!(ui.accessibility_node("accent-preview").is_some_and(|node| {
-            node.role == AccessibilityRole::Swatch
-                && node.name == "主题色预览"
-                && node.value.as_deref().is_some_and(|text| text.starts_with('#'))
+            node.role == AccessibilityRole::Button && node.name.starts_with("选取主题色，当前 #")
         }));
         assert!(ui.accessibility_node(&format!("choice-{}", ID_THEME)).is_some_and(|node| {
             node.role == AccessibilityRole::Button && node.selected == Some(true) && node.name == "跟随系统"
         }));
+        for (style, key, label) in devices::STYLES {
+            assert!(ui.accessibility_node(&format!("gauge-{key}")).is_some_and(|node| {
+                node.role == AccessibilityRole::Button
+                    && node.name.contains(label)
+                    && node.selected == Some(style == GaugeStyle::Orbit)
+            }));
+        }
+        assert!(ui
+            .accessibility_node(&format!("toggle-{ID_GAUGE_MOTION}"))
+            .is_some_and(|node| { node.role == AccessibilityRole::Switch && node.checked == Some(true) }));
+        for key in ["tray-device", "tray-ring", "tray-side"] {
+            assert!(ui
+                .accessibility_node(key)
+                .is_some_and(|node| node.role == AccessibilityRole::Button && node.selected == Some(key == "tray-device")));
+        }
         let update = ui.accessibility_node("check-update");
         assert!(
             update.is_some_and(|node| { node.role == AccessibilityRole::Button && node.name == "检查更新" && !node.visible }),
@@ -306,15 +429,38 @@ mod tests {
     }
 
     #[test]
+    fn picker_and_tray_preferences_persist_independently_of_card_motion() -> std::io::Result<()> {
+        let (directory, mut shell) = test_shell()?;
+        shell.activate(ID_PICK_ACCENT);
+        assert!(matches!(shell.pending, Pending::PickAccent));
+        shell.custom_colors[15] = 0xEFAB12;
+        shell.choose_accent([0x12, 0xAB, 0xEF]);
+        shell.activate(ID_GAUGE_MOTION);
+        assert_eq!(tray_style(directory.path()), TrayStyle::Device);
+        assert_eq!(cached_tray_style(&json!({"tray_style":"future"})), TrayStyle::Device);
+        assert_eq!(cached_tray_style(&json!({"tray_style":"battery"})), TrayStyle::Side);
+        assert_eq!(cached_tray_style(&json!({"tray_style":"number"})), TrayStyle::Device);
+        shell.apply_message(UiMessage::Tray(TrayStyle::Ring));
+        assert_eq!(tray_style(directory.path()), TrayStyle::Ring);
+        let reopened = Shell::new(Session::open("settings", None, ConfigStore::new(directory.path().to_owned())));
+        assert!(!reopened.gauges.animate);
+        assert_eq!(reopened.tray_style, TrayStyle::Ring);
+        assert_eq!(reopened.custom_colors[15], 0xEFAB12);
+        assert_eq!(reopened.accent_text, "12ABEF");
+        assert_eq!(reopened.theme.accent, [0x12, 0xAB, 0xEF]);
+        Ok(())
+    }
+
+    #[test]
     fn accent_text_validates_length_and_appearance_actions_persist() -> std::io::Result<()> {
         let (directory, mut shell) = test_shell()?;
         shell.apply_message(UiMessage::Text(ID_ACCENT_HEX, "12abef".to_owned()));
         assert_eq!(shell.theme.accent, [0x12, 0xab, 0xef]);
         shell.apply_message(UiMessage::Text(ID_ACCENT_HEX, "1234567".to_owned()));
-        assert_eq!(shell.accent_text, "12abef");
+        assert_eq!(shell.accent_text, "12ABEF");
         assert_eq!(shell.theme.accent, [0x12, 0xab, 0xef]);
         shell.activate(ID_THEME + 1);
-        let (mode, accent) = load_theme(&directory.path().join("ui-cache.json"));
+        let (mode, accent, ..) = load_theme(&read_appearance(&directory.path().join("ui-cache.json")));
         assert_eq!(mode, ThemeMode::Light);
         assert_eq!(accent, [0x12, 0xab, 0xef]);
         Ok(())
@@ -486,7 +632,7 @@ mod tests {
     fn late_dialog_owns_actions_after_navigation_and_rejects_stale_ids() -> std::io::Result<()> {
         let (_directory, mut shell) = test_shell()?;
         shell.show_page("devices");
-        for kind in [DialogKind::Update, DialogKind::SaveUnread] {
+        for kind in [DialogKind::Update, DialogKind::SaveUnread, DialogKind::Delete] {
             shell.open_dialog(kind);
             assert!(!shell.page_owns(NAV_CONNECT));
             assert!(!shell.page_owns(ID_ADD));
@@ -501,6 +647,42 @@ mod tests {
                 assert!(!shell.page_owns(id));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn delete_modal_defaults_to_cancel_and_keeps_the_original_target() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        let mut devices = crate::profiles::sample_profiles();
+        devices.truncate(2);
+        for (profile, (key, name)) in devices.iter_mut().zip([("a", "设备 A"), ("b", "设备 B")]) {
+            profile.key = key.into();
+            profile.name = name.into();
+        }
+        crate::profiles::save_profiles(&store, &devices)?;
+        let mut shell = Shell::new(Session::open("connect", Some("a".into()), store.clone()));
+        let original = store.load_strict()?;
+        shell.activate(ID_DELETE);
+        assert!(shell.dialog == Some(DialogKind::Delete));
+        assert_eq!(shell.dialog_focus, Some(ID_DELETE_CANCEL));
+        shell.refresh_accessibility();
+        let nodes = shell.accessibility();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].key.as_deref(), Some("dialog-delete"));
+        assert!(nodes[0].description.as_deref().unwrap_or("").contains("设备 A"));
+        assert!(shell.key(0x0D, false));
+        assert!(shell.dialog.is_none());
+        assert!(shell.delete_key.is_none());
+        assert_eq!(store.load_strict()?, original);
+        shell.activate(ID_DELETE_CONFIRM);
+        assert_eq!(store.load_strict()?, original, "stale confirm cannot delete");
+        shell.activate(ID_DELETE);
+        shell.session.set_focus(Some("b".into()));
+        shell.activate(ID_DELETE_CONFIRM);
+        let profiles = crate::profiles::load_profiles(&store);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].key, "b", "confirm must use the target captured when opened");
         Ok(())
     }
 

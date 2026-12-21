@@ -6,6 +6,7 @@
 //! left here is the process-wide setup (DPI, app icon) and the dispatcher.
 
 mod shell;
+pub(crate) use shell::tray_style;
 mod studio;
 pub(crate) mod task;
 mod update;

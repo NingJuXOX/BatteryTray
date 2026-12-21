@@ -16,6 +16,9 @@ pub enum BatteryTrayError {
     /// A Windows HID operation failed.
     #[error("HID error: {0}")]
     Hid(String),
+    /// A native HID failure with the original Win32 code preserved.
+    #[error("HID {operation} failed (Win32 {code}): {message}")]
+    HidOperation { operation: String, code: u32, message: String },
     /// A Windows shell operation failed.
     #[error("shell error: {0}")]
     Shell(String),
@@ -29,6 +32,16 @@ pub enum BatteryTrayError {
 
 /// Convenient result alias used throughout the crate.
 pub type Result<T> = std::result::Result<T, BatteryTrayError>;
+
+impl BatteryTrayError {
+    pub fn win32_code(&self) -> Option<u32> {
+        match self {
+            Self::HidOperation { code, .. } => Some(*code),
+            Self::Io(error) => error.raw_os_error().and_then(|code| u32::try_from(code).ok()),
+            _ => None,
+        }
+    }
+}
 
 impl From<String> for BatteryTrayError {
     fn from(message: String) -> Self {

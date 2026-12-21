@@ -138,6 +138,20 @@ pub fn hex_dump(data: &[u8]) -> String {
     data.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ")
 }
 
+/// Checks report identity before status flags, sleep handling, or offsets.
+pub fn response_matches(profile: &DeviceProfile, response: &[u8]) -> bool {
+    let cfg = &profile.response;
+    (cfg.report_id < 0 || response.first().copied().map(i32::from) == Some(cfg.report_id))
+        && cfg.match_bytes.iter().all(|rule| {
+            rule.offset >= 0
+                && (1..=255).contains(&rule.mask)
+                && (0..=255).contains(&rule.value)
+                && response
+                    .get(rule.offset as usize)
+                    .is_some_and(|byte| i32::from(*byte) & rule.mask == rule.value)
+        })
+}
+
 /// Decodes a generic custom-HID response according to configured offsets.
 pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Reading {
     let cfg = &profile.response;
@@ -148,6 +162,16 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
     reading
         .detail
         .insert("protocol".to_owned(), Value::from(profile.protocol.clone()));
+    if !response_matches(profile, response) {
+        reading.message = "响应与电量查询不匹配".to_owned();
+        reading.detail.insert("matched".to_owned(), Value::Bool(false));
+        return reading;
+    }
+    reading.detail.insert("matched".to_owned(), Value::Bool(true));
+    if cfg.battery_offset < 0 {
+        reading.message = "尚未确定电量偏移".to_owned();
+        return reading;
+    }
     let byte_count = i32::from(cfg.battery_bytes.max(1));
     let battery_last = cfg.battery_offset + byte_count - 1;
     let max_offset = battery_last
@@ -158,21 +182,21 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
         reading.message = format!("响应长度不足（需要至少 {} 字节，实际 {}）", max_offset + 1, response.len());
         return reading;
     }
+    if cfg.valid_offset >= 0 && cfg.valid_equals >= 0 {
+        let valid = response[cfg.valid_offset as usize] == cfg.valid_equals as u8;
+        reading.detail.insert("valid".to_owned(), Value::from(valid));
+        if !valid {
+            reading.status = ReadingStatus::Error;
+            reading.message = "设备尚未返回有效电量".to_owned();
+            return reading;
+        }
+    }
     if cfg.online_offset >= 0 && cfg.online_equals >= 0 {
         let online = response[cfg.online_offset as usize] == cfg.online_equals as u8;
         reading.detail.insert("online".to_owned(), Value::from(online));
         if !online {
             reading.status = ReadingStatus::Offline;
             reading.message = "设备未连接或不在线".to_owned();
-            return reading;
-        }
-    }
-    if cfg.valid_offset >= 0 && cfg.valid_equals >= 0 {
-        let valid = response[cfg.valid_offset as usize] == cfg.valid_equals as u8;
-        reading.detail.insert("valid".to_owned(), Value::from(valid));
-        if !valid {
-            reading.status = ReadingStatus::Offline;
-            reading.message = "设备尚未返回有效电量".to_owned();
             return reading;
         }
     }
@@ -195,7 +219,11 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
         reading.message = "电量字段解析失败".to_owned();
         return reading;
     }
-    let percent = scaled.round() as i32;
+    let percent = if cfg.battery_round == "floor" {
+        scaled.floor()
+    } else {
+        scaled.round()
+    } as i32;
     reading.detail.insert("battery_raw".to_owned(), Value::from(value));
     reading
         .detail
@@ -291,5 +319,41 @@ mod tests {
         assert!(parse_hex("ABC").is_err());
         assert!(parse_hex("GG").is_err());
         assert_eq!(parse_hex(" ").unwrap_or_default(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn response_identity_and_validity_precede_battery_and_online_state() {
+        use crate::profiles::ResponseByteMatch;
+        let mut profile = custom_profile("matched", "Device", 1);
+        profile.response.battery_offset = 4;
+        profile.response.report_id = 3;
+        profile.response.match_bytes = vec![
+            ResponseByteMatch { offset: 1, mask: 0xF0, value: 0x10 },
+            ResponseByteMatch { offset: 2, mask: 255, value: 7 },
+        ];
+        assert_eq!(decode_generic_response(&profile, &[3, 0x12, 7, 0, 73]).percent, Some(73));
+        for data in [&[4, 0x12, 7, 0, 73][..], &[3, 0x12, 8, 0, 73], &[3, 0x12]] {
+            let reading = decode_generic_response(&profile, data);
+            assert_eq!(reading.percent, None);
+            assert_eq!(reading.detail["matched"], false);
+        }
+        profile.response.valid_offset = 3;
+        profile.response.valid_equals = 1;
+        profile.response.online_offset = 3;
+        profile.response.online_equals = 1;
+        let invalid = decode_generic_response(&profile, &[3, 0x12, 7, 0, 73]);
+        assert_eq!(invalid.status, ReadingStatus::Error);
+        assert_eq!(invalid.detail["valid"], false);
+    }
+
+    #[test]
+    fn floor_reproduces_vendor_percent_for_all_byte_values() {
+        let mut profile = custom_profile("floor", "Device", 1);
+        profile.response.battery_scale = 100.0 / 255.0;
+        profile.response.battery_round = "floor".to_owned();
+        for raw in 0_u8..=255 {
+            let reading = decode_generic_response(&profile, &[raw]);
+            assert_eq!(reading.percent, Some((f64::from(raw) / 255.0 * 100.0).floor() as u8), "raw={raw}");
+        }
     }
 }

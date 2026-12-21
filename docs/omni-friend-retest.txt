@@ -1,0 +1,13 @@
+请使用我提供的新版 BattleTray.exe 分析 ASUS OMNI 接收器，不需要项目源码、Rust 或辅助读取脚本。
+
+1. 先通过此 EXE 执行：
+   BattleTray.exe --analyze --vid 0x0B05 --pid 0x1ACE --out omni-current-01.json
+   等待退出，阅读生成的 JSON 和 .json.md；GUI 程序没有终端回显不表示失败。
+2. 根据报告中的物理 USB 设备、接口 ID、Report ID 和访问错误定位控制/事件集合。Win32 31 是本轮通用传输失败，不能判定独占；32/33 才是共享冲突，所有者仍未知。
+3. 私有查询必须有目标型号官方调用链来源，所有实际读写都由此 EXE 执行。电量偏移未知时先用 --raw-only，仅取原始包，不猜偏移、不放宽 match_bytes。已有来源与查询文件可以继续使用，但接口 ID 必须来自本次枚举。
+4. 若有依据需要比较 Output 传输或跨集合响应，按工具帮助显式使用 --output-method interrupt/control 和 --input-interface-ids；不自动切换路径或重发不同报文。
+5. decoded_read 只表示解码出数值；freshness_verified=false 或 decoded_unverified 不算验证成功。两次同值、不同值、参考电量接近或发送成功均不能证明实时采样。保留必要状态查询，不因 GetFeature 曾返回数值就删掉查询。
+6. 未经允许禁止通过指令触发按键、鼠标移动或其他操作来唤醒设备，更不得写自动化输入脚本。只能提醒用户手动唤醒，或建议用户自行设置永不休眠。不结束厂商软件，不改服务、驱动或权限，不自动重置/重连设备。
+7. 失败时停止盲试，输出已确认事实、未知项、失败阶段、原始错误码和下一步思路，把本轮 JSON、.json.md、完整候选及来源文件一并交回；不把未核验结果添加为成功设备。
+
+完整参数与报告字段见 docs/agent-analysis.md；此文件可直接复制给朋友的 Agent，无需对方持有本项目。

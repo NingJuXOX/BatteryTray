@@ -20,7 +20,7 @@ pub(crate) struct PanelState {
 pub(crate) struct Card {
     pub device: DeviceDraft,
     pub percent: Option<u8>,
-    pub charging: bool,
+    pub status: crate::protocol::ReadingStatus,
 }
 
 /// User-editable values collected on the Connect page.
@@ -38,6 +38,7 @@ pub(crate) struct DeviceDraft {
     pub low_percent: u8,
     pub json: String,
     pub evidence: String,
+    pub seed_json: String,
 }
 
 /// A local resource opened in the user's default application.
@@ -59,7 +60,7 @@ pub(crate) enum Command {
     CheckUpdate,
     DownloadUpdate { tag: String, asset: ReleaseAsset },
     Candidates,
-    Scan { vid: u16, pid: u16 },
+    Scan { vid: u16, pid: u16, request_id: u64 },
     Test(DeviceDraft),
     Prompt(DeviceDraft),
     Save(DeviceDraft),
@@ -77,6 +78,7 @@ pub(crate) struct CandidateState {
     pub pid: u16,
     pub evidence: String,
     pub auto: bool,
+    pub seed_json: String,
 }
 
 #[derive(Debug, Default)]
@@ -101,6 +103,7 @@ pub(crate) enum Effect {
     Prompt(String),
     Icon { tray: bool, path: String },
     Candidates(Vec<CandidateState>),
+    Scanned { request_id: u64, evidence: String },
     Tested { line: String, proved: bool },
     Update(UpdateInfo),
     Downloaded { path: String, digest: [u8; 32], size: u64 },

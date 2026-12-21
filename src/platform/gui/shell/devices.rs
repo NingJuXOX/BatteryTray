@@ -1,83 +1,303 @@
-//! Declarative "设备" page.
-//!
-//! Ui lays out rows, owns card hit-testing/hover motion and page scrolling.
-//! Device artwork and the battery gauge remain product-rendered custom leaves.
+//! Bind the Devices grid to the latest tray snapshot. The card and animation
+//! are drawn by ningora. A drag keeps each track attached to its device key.
+use super::super::studio::Card;
 use super::*;
-use ningora::interact::Visual;
-use ningora::ui::View;
+use crate::protocol::ReadingStatus;
+use ningora::ui::{Align, Justify, View};
+use ningora::widgets::{PowerCard, PowerTone};
+use std::collections::HashMap;
 
-const CARD_H: f32 = 160.0;
-const CARD_W: f32 = CARD_H + 132.0;
-const PAD: f32 = 12.0;
+pub(super) const STYLES: [(GaugeStyle, &str, &str); 3] = [
+    (GaugeStyle::Orbit, "orbit", "星轨"),
+    (GaugeStyle::Tide, "tide", "潮汐"),
+    (GaugeStyle::Pulse, "pulse", "脉冲"),
+];
 
-/// Both pages reuse the same square bitmap at the current scale.
+pub(super) struct Gauges {
+    pub style: GaugeStyle,
+    pub animate: bool,
+    pub high_contrast: bool,
+    tracks: HashMap<String, GaugeMotion>,
+    pub preview: GaugeMotion,
+}
+
+impl Gauges {
+    pub fn new(style: GaugeStyle, animate: bool, high_contrast: bool, state: &PanelState) -> Self {
+        let mut gauges = Self { style, animate, high_contrast, tracks: HashMap::new(), preview: GaugeMotion::still(Some(76)) };
+        gauges.sync(state);
+        gauges
+    }
+
+    pub fn sync(&mut self, state: &PanelState) {
+        // No animation track for missing readings. Zero is a valid reading.
+        self.tracks.retain(|key, _| {
+            state
+                .cards
+                .iter()
+                .any(|card| card.device.key == *key && displayed_percent(card).is_some())
+        });
+        for (index, card) in state.cards.iter().enumerate() {
+            let key = &card.device.key;
+            let Some(percent) = displayed_percent(card) else {
+                continue;
+            };
+            if let Some(track) = self.tracks.get_mut(key) {
+                track.retarget(percent);
+            } else {
+                let mut track = GaugeMotion::still(Some(percent));
+                if state.page == "devices" {
+                    track.reveal(index);
+                }
+                self.tracks.insert(key.clone(), track);
+            }
+        }
+    }
+
+    pub fn enter(&mut self, page: &str, state: &PanelState) {
+        if page == "devices" {
+            for (index, card) in state.cards.iter().enumerate() {
+                if let Some(m) = self.tracks.get_mut(&card.device.key) {
+                    m.reveal(index);
+                }
+            }
+        }
+    }
+
+    pub fn highlight(&mut self) {
+        for track in self.tracks.values_mut() {
+            track.highlight();
+        }
+    }
+
+    pub fn hover(&mut self, key: &str) {
+        if let Some(track) = key.strip_prefix("device-").and_then(|k| self.tracks.get_mut(k)) {
+            track.highlight();
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.animate && !self.high_contrast
+    }
+
+    pub fn moving(&self, page: &str) -> bool {
+        self.enabled()
+            && match page {
+                "devices" => self.tracks.values().any(|m| m.moving()),
+                "settings" => self.preview.moving(),
+                _ => false,
+            }
+    }
+
+    pub fn tick(&mut self, page: &str, dt: f32) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        match page {
+            "settings" => self.preview.tick(dt),
+            "devices" => {
+                let mut changed = false;
+                for track in self.tracks.values_mut() {
+                    changed |= track.tick(dt);
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Cache one image per DPI instead of decoding it while resizing or dragging.
 pub(super) fn artwork_px(dpi: u32) -> u32 {
-    (((CARD_H - 2.0 * PAD) * dpi as f32 / 96.0).round() as u32).clamp(96, 256)
+    (264 * dpi / 96).clamp(192, 512)
+}
+
+fn displayed_percent(card: &Card) -> Option<u8> {
+    card.percent
+        .filter(|_| card.device.enabled && card.status != ReadingStatus::Disabled)
+}
+
+fn power_state(card: &Card, stale: bool) -> (&'static str, PowerTone) {
+    use ReadingStatus::*;
+    if !card.device.enabled || card.status == Disabled {
+        return ("已停用", PowerTone::Muted);
+    }
+    if stale {
+        return ("已过期", PowerTone::Muted);
+    }
+    match card.status {
+        Charging => ("充电中", PowerTone::Charging),
+        Ok if card.percent.is_some_and(|n| n <= card.device.low_percent) => ("低电量", PowerTone::Low),
+        Ok if card.percent.is_some() => ("已连接", PowerTone::Normal),
+        Offline | NotFound => ("未连接", PowerTone::Muted),
+        Sleeping => ("休眠中", PowerTone::Muted),
+        Busy => ("设备忙", PowerTone::Muted),
+        Error => ("读取失败", PowerTone::Muted),
+        Unsupported => ("不支持", PowerTone::Muted),
+        _ => ("等待读取", PowerTone::Muted),
+    }
 }
 
 impl Shell {
     pub(super) fn devices_view(&self, origin: Rect) -> View<UiMessage> {
-        const GAP: f32 = 16.0;
+        const GAP: f32 = 18.;
         let cards = &self.state.cards;
         if cards.is_empty() {
             return View::column()
-                .padding_xy(0.0, 24.0)
-                .gap(20.0)
-                .child(View::text("还没有设备。"))
+                .width_percent(100.)
+                .height(origin.h)
+                .justify_content(Justify::Center)
+                .align_items(Align::Center)
+                .gap(18.0)
+                .child(View::custom(260., 128., |paint, rect, _| widgets::device_group(paint, rect)))
+                .child(View::text("还没有设备"))
                 .child(
-                    View::primary_button("接入一台", UiMessage::Activate(ID_ADD))
+                    View::primary_button("接入第一台设备", UiMessage::Activate(ID_ADD))
                         .key("devices-empty-add")
-                        .width(128.0)
+                        .width(160.0)
                         .height(38.0),
                 );
         }
-        let columns = (((origin.w + GAP) / (CARD_W + GAP)) as usize).max(1);
-        let mut root = View::column().width_percent(100.0).padding_xy(0.0, 8.0).gap(GAP);
+        let space = origin.w - 20.;
+        let fit = (((space + GAP) / (290. + GAP)) as usize).clamp(1, cards.len());
+        let columns = if cards.len() == 4 && fit == 3 { 2 } else { fit };
+        let width = ((space + GAP) / columns as f32 - GAP).min(488.);
+        let height = if cards.len() <= columns {
+            (width * 1.055).min((origin.h - 20.).max(280.))
+        } else {
+            width.min(((origin.h - 20. - GAP) * 0.5).max(242.))
+        };
+        let mut root = View::column().width_percent(100.).padding_xy(10., 10.).gap(GAP);
         for start in (0..cards.len()).step_by(columns) {
-            let row = View::row().height(CARD_H).gap(GAP);
+            let row =
+                View::row()
+                    .height(height)
+                    .gap(GAP)
+                    .justify_content(if width >= 488. { Justify::Center } else { Justify::Start });
             let range = start..(start + columns).min(cards.len());
-            root = root.child(row.children(range.map(|i| self.device_card(i, origin))));
+            root = root.child(row.children(range.map(|i| self.device_card(i, origin, width, height))));
         }
         root
     }
 
-    fn device_card(&self, index: usize, origin: Rect) -> View<UiMessage> {
+    fn device_card(&self, index: usize, origin: Rect, width: f32, height: f32) -> View<UiMessage> {
         let state = Rc::clone(&self.state);
         let card = &self.state.cards[index];
         let key = &card.device.key;
-        let name = &card.device.name;
-        let charging = card.charging;
+        let (status, tone) = power_state(card, self.state.stale);
+        let percent = displayed_percent(card);
+        let caption = match percent {
+            None => "暂无电量",
+            Some(_) if tone == PowerTone::Muted => "上次电量",
+            Some(_) => "剩余电量",
+        };
+        let value = percent.map_or_else(String::new, |n| format!(" {n}%"));
+        let accessible_name = format!("{}，{status}，{caption}{value}", card.device.name);
         let px = artwork_px(self.dpi);
-        let accessible_name = match card.percent {
-            Some(level) => format!("{name}，电量 {level}%{}", if charging { "，正在充电" } else { "" }),
-            None => format!("{name}，电量未知"),
+        let style = self.gauges.style;
+        let high_contrast = self.gauges.high_contrast;
+        let motion = if self.gauges.enabled() {
+            self.gauges
+                .tracks
+                .get(key)
+                .copied()
+                .unwrap_or_else(|| GaugeMotion::still(percent))
+        } else {
+            GaugeMotion::still(percent)
         };
         let renderer = move |paint: &mut widgets::Paint<'_>, rect: Rect, visual: Visual| {
             if !overlaps(rect, origin) {
                 return;
             }
-            let card = &state.cards[index];
-            let device = &card.device;
-            let (pad, text_w, border) = (PAD, 108.0, 1.0);
-            paint::fill(paint.target, rect, 16.0, mix(paint.palette.line, paint.palette.accent, visual.hover), 1.0);
-            paint::fill(paint.target, rect.inset(border), 16.0 - border, paint.palette.card, 1.0);
-            paint::clip_push(paint.target, rect);
-            let icon_box = Rect::new(rect.x + pad, rect.y + pad, rect.w - 2.0 * pad - 12.0 - text_w, rect.h - 2.0 * pad);
-            draw_art(paint, icon_box, &device.icon, &device.icon_path, px);
-            paint::clip_pop(paint.target);
-            let tx = icon_box.right() + 12.0;
-            widgets::heading(paint, Rect::new(tx, rect.y + pad, text_w + 12.0, 22.0), &device.name);
-            widgets::battery_vertical(
-                paint,
-                Rect::new(tx, rect.y + pad + 34.0, text_w + 12.0, rect.h - 2.0 * pad - 46.0),
-                card.percent,
-                charging,
-            );
+            let device = &state.cards[index].device;
+            let gauge = PowerCard { name: &device.name, percent, status, caption, tone, style, motion, high_contrast };
+            widgets::power_card(paint, rect, visual, &gauge, |paint, area| {
+                if !draw_picture(paint, area, &device.icon_path, px) {
+                    widgets::power_glyph(paint, area, glyph_of(&device.icon));
+                }
+            });
         };
-        View::custom(CARD_W, CARD_H, renderer)
+        View::custom(width, height, renderer)
             .key(format!("device-{key}"))
             .accessible_name(accessible_name)
             .accessible_description("打开这台设备的设置")
             .on_click(UiMessage::SelectDevice(key.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(key: &str, percent: Option<u8>, status: ReadingStatus) -> Card {
+        let device = DeviceDraft { key: key.into(), enabled: true, low_percent: 35, ..Default::default() };
+        Card { device, percent, status }
+    }
+
+    #[test]
+    fn gauge_distinguishes_zero_cached_missing_and_disabled_readings() {
+        let mut device = card("a", Some(35), ReadingStatus::Ok);
+        assert_eq!(power_state(&device, false), ("低电量", PowerTone::Low));
+        device.percent = Some(36);
+        assert_eq!(power_state(&device, false).1, PowerTone::Normal);
+        device.percent = Some(0);
+        assert_eq!(displayed_percent(&device), Some(0));
+        assert_eq!(power_state(&device, false).1, PowerTone::Low);
+        device.status = ReadingStatus::Charging;
+        assert_eq!(power_state(&device, false).1, PowerTone::Charging);
+        assert_eq!(power_state(&device, true).1, PowerTone::Muted);
+        device.status = ReadingStatus::NotFound;
+        assert_eq!(power_state(&device, false), ("未连接", PowerTone::Muted));
+        assert_eq!(displayed_percent(&device), Some(0));
+        device.device.enabled = false;
+        assert_eq!(displayed_percent(&device), None);
+        assert_eq!(power_state(&device, true).0, "已停用");
+        let missing = card("b", None, ReadingStatus::Unknown);
+        assert_eq!(displayed_percent(&missing), None);
+        assert_eq!(power_state(&missing, false).1, PowerTone::Muted);
+    }
+
+    #[test]
+    fn tracks_follow_reordered_devices_and_sleep_when_hidden() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = crate::config::ConfigStore::new(dir.path().to_owned());
+        let mut session = Session::open("devices", None, store);
+        let mut snapshot = session.state();
+        let state = Rc::make_mut(&mut snapshot);
+        state.cards = vec![
+            card("a", Some(45), ReadingStatus::Ok),
+            card("b", None, ReadingStatus::Unknown),
+        ];
+        let mut g = Gauges::new(GaugeStyle::Orbit, true, false, state);
+        assert!(g.moving("devices"));
+        assert!(!g.tick("connect", 2.));
+        assert!(g.tick("devices", 2.));
+        assert!(!g.moving("devices"));
+        g.hover("device-b");
+        assert!(!g.moving("devices"));
+        g.hover("device-a");
+        state.cards.swap(0, 1);
+        g.sync(state);
+        assert!(g.tracks.get("a").is_some_and(GaugeMotion::moving));
+        g.high_contrast = true;
+        assert!(!g.moving("devices"));
+        g.high_contrast = false;
+        g.tick("devices", 2.);
+        state.cards[0].percent = Some(0);
+        g.sync(state);
+        assert!(g.tracks.get("b").is_some_and(GaugeMotion::moving));
+        g.tick("devices", 2.);
+        state.cards[1].percent = Some(20);
+        g.sync(state);
+        assert!(g.tracks.get("a").is_some_and(GaugeMotion::moving));
+        state.cards.pop();
+        g.sync(state);
+        assert!(!g.moving("devices"));
+        assert_eq!(g.tracks.len(), 1);
+        g.enter("devices", state);
+        assert!(g.moving("devices"));
+        g.animate = false;
+        assert!(!g.tick("devices", 0.01));
+        assert!(!g.moving("devices"));
+        Ok(())
     }
 }
