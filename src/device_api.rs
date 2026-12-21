@@ -634,6 +634,8 @@ fn protocol_probe_result(
         (Some(_), None) => true,
         _ => false,
     };
+    let failure = reading.detail.get("failure_reason").and_then(Value::as_str);
+    let selector = reading.detail.get("read_report_id").and_then(Value::as_u64);
     let revise = if decoded && close && expect.is_none() {
         "已解码，未提供参考电量，新鲜度未确认。停止修改 JSON 和自动重试，请用户核对设备当前电量及在线状态。".to_owned()
     } else if decoded && close {
@@ -641,6 +643,12 @@ fn protocol_probe_result(
             .to_owned()
     } else if decoded {
         format!("{} 新鲜度未确认，不能作为验证成功：请用 --analyze --protocol 保存独立双轮读取及可用的无发送对照；私有查询需 --evidence。不要因为读到数值而省略官方必要查询；需用户手动唤醒、重连或冷启动后另留报告。", revise_hint(reading.status, reading.percent, expect, &received, &reading.message, reading.detail.get("matched").and_then(Value::as_bool)))
+    } else if failure == Some("device_busy") {
+        "已收到设备忙响应。稍后重试，核对厂商规定的等待时间，保留身份校验。".into()
+    } else if failure == Some("device_offline") {
+        "设备报告离线或休眠，请手动唤醒或重连后核对。不要修改电量偏移。".into()
+    } else if let (Some("no_response"), Some(id)) = (failure, selector) {
+        format!("GetFeature 请求 Report ID 0x{id:02X} 未收到响应。请核对接口、声明的 Feature ID、request.read_report_id 和 read_len，不要遍历 ID。")
     } else if reading.detail.get("win32_code").and_then(Value::as_u64) == Some(31) {
         "Win32 31 是本轮传输的通用失败，不能证明独占或休眠。保留完整候选和 --analyze 报告，核对 Output 路径、接口、Report ID 和补零后的长度；不要删除身份校验或盲目修改偏移。".to_owned()
     } else if reading.message.contains("本地拒绝") {
@@ -664,6 +672,11 @@ fn protocol_probe_result(
         "retry_recommended": !decoded && reading.status==crate::protocol::ReadingStatus::Busy,
         "warning":crate::profiles::identity_warning(profile),
         "read_len_scope":"feature",
+        "read_report_id":selector,
+        "read_report_id_source":reading.detail.get("read_report_id_source"),
+        "feature_len":reading.detail.get("feature_len"),
+        "attempts_used":reading.detail.get("attempts_used"),
+        "failure_reason":failure,
         "reference_matches": expect.map(|_| decoded && close),
         "verification_status": if !decoded {"no_valid_reading"} else if !close {"reference_mismatch"} else {"decoded_unverified"},
         "freshness_check": check,
@@ -1312,6 +1325,37 @@ mod tests {
         assert_eq!(slug("Keychron K8 Pro"), "keychron_k8_pro");
         assert_eq!(slug("  测试鼠标 A5 "), "a5");
         assert_eq!(slug(""), "device");
+    }
+
+    #[test]
+    fn try_protocol_requires_explicit_protocol_before_io() {
+        let value = try_protocol_json(
+            r#"{"match":{"vid":1,"pid":2},"request":{"bytes_hex":"00 12"},"response":{"battery_offset":2}}"#,
+            None,
+            false,
+        );
+        assert_eq!(value["verification_status"], "rejected");
+        assert!(value["error"].as_str().is_some_and(|msg| msg.contains("protocol")));
+        assert_eq!(value["wrote_config"], false);
+    }
+
+    #[test]
+    fn probe_reports_feature_selector_and_device_busy_separately_from_lock_contention() {
+        let p = crate::profiles::sample_profiles().remove(0);
+        let mut reading = crate::protocol::Reading::new(&p, None, crate::protocol::ReadingStatus::Offline, "");
+        reading.detail.insert("failure_reason".into(), "no_response".into());
+        reading.detail.insert("read_report_id".into(), 0.into());
+        reading.detail.insert("read_report_id_source".into(), "default".into());
+        reading.detail.insert("attempts_used".into(), 3.into());
+        let report = protocol_probe_result(&p, &reading, None);
+        assert_eq!(report["read_report_id_source"], "default");
+        assert_eq!(report["attempts_used"], 3);
+        assert!(report["revise"].as_str().is_some_and(|s| s.contains("0x00")));
+        reading.status = crate::protocol::ReadingStatus::Busy;
+        reading.detail.insert("failure_reason".into(), "device_busy".into());
+        let report = protocol_probe_result(&p, &reading, None);
+        assert_eq!(report["protocol_ok"], false);
+        assert!(report["revise"].as_str().is_some_and(|s| s.contains("设备忙")));
     }
 
     #[test]

@@ -921,6 +921,12 @@ impl Drop for WindowsHidDevice {
     }
 }
 
+// Never decode the zero-filled tail of a short IOCTL response as battery data.
+fn feature_response(mut buffer: Vec<u8>, returned: u32) -> Option<Vec<u8>> {
+    buffer.truncate(returned as usize);
+    (!buffer.is_empty()).then_some(buffer)
+}
+
 impl HidDevice for WindowsHidDevice {
     fn set_feature(&mut self, data: &[u8]) -> Result<bool> {
         self.last_error = 0;
@@ -961,18 +967,15 @@ impl HidDevice for WindowsHidDevice {
             .filter(|value| *value > 0)
             .unwrap_or(usize::from(self.interface.feature_len));
         if size == 0 {
-            return Ok(None);
+            return Err(BatteryTrayError::Hid("Feature 报告长度为 0".into()));
         }
         let mut buffer = vec![0_u8; size];
         buffer[0] = report_id;
         if self.can_transfer() {
             // The IOCTL takes the report ID in the input buffer and lets the
             // driver fill the very same buffer, so `buffer` is both.
-            if self
-                .transfer(TransferKind::Receive, IOCTL_HID_GET_FEATURE, &mut buffer)
-                .is_some()
-            {
-                return Ok(Some(buffer));
+            if let Some(count) = self.transfer(TransferKind::Receive, IOCTL_HID_GET_FEATURE, &mut buffer) {
+                return Ok(feature_response(buffer, count));
             }
             if self.bounded_only || self.last_error != ERROR_INVALID_FUNCTION.0 {
                 return Ok(None);
@@ -984,6 +987,7 @@ impl HidDevice for WindowsHidDevice {
             self.remember_error();
             return Ok(None);
         }
+        self.last_error = 0; // The synchronous fallback succeeded.
         Ok(Some(buffer))
     }
 
@@ -1091,6 +1095,13 @@ impl HidDevice for WindowsHidDevice {
 #[cfg(test)]
 mod tests {
     use super::probe_report_bit_offset;
+
+    #[test]
+    fn feature_uses_only_bytes_returned_by_the_driver() {
+        assert_eq!(super::feature_response(vec![4, 0, 0, 0], 0), None);
+        assert_eq!(super::feature_response(vec![4, 1, 0, 0], 2), Some(vec![4, 1]));
+        assert_eq!(super::feature_response(vec![4, 0, 0, 0], 4), Some(vec![4, 0, 0, 0]));
+    }
 
     #[test]
     fn output_padding_and_local_oversize_rejection_are_distinct() -> crate::error::Result<()> {

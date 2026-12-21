@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 mod import;
 #[cfg(windows)]
 pub(crate) use import::{check_import, private_query};
-pub(crate) use import::{check_response_identity, last_response_offset, query_budget, transfer_modes, QUERY_BUDGET_MS};
+pub(crate) use import::{
+    check_response_identity, exchange_attempts, last_response_offset, query_budget, transfer_modes, QUERY_BUDGET_MS,
+};
 pub use import::{identity_warning, import_protocol};
 
 /// Current device-list schema version.
@@ -122,10 +124,10 @@ pub struct RequestConfig {
     /// `hid_exchange` read channel: `feature`, `input` or `both`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub read: String,
-    /// `hid_exchange` rounds; omitted legacy fields keep the old single round.
+    /// Total rounds for hid_exchange, hid_output_input and hid_feature. Defaults to one.
     #[serde(skip_serializing_if = "is_one")]
     pub attempts: u8,
-    /// `hid_exchange` delay between rounds, in milliseconds.
+    /// Delay between rounds, in milliseconds.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub interval_ms: u32,
 }
@@ -179,6 +181,11 @@ pub struct ResponseConfig {
     /// All identity bytes must match before any status or battery is decoded.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub match_bytes: Vec<ResponseByteMatch>,
+    /// Each nonempty status pattern requires all of its bytes to match.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub busy_bytes: Vec<ResponseByteMatch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub offline_bytes: Vec<ResponseByteMatch>,
     /// Optional valid-flag offset; -1 disables it.
     pub valid_offset: i32,
     /// Expected valid byte; -1 disables the check.
@@ -209,6 +216,8 @@ impl Default for ResponseConfig {
             battery_adjust: 0,
             battery_round: "round".to_owned(),
             match_bytes: Vec::new(),
+            busy_bytes: Vec::new(),
+            offline_bytes: Vec::new(),
             valid_offset: -1,
             valid_equals: -1,
             online_offset: -1,
@@ -492,6 +501,8 @@ fn normalize_response(data: &Map<String, Value>) -> ResponseConfig {
         battery_adjust: integer(data, "battery_adjust", 0, -10000, 10000) as i32,
         battery_round: text(data, "battery_round", "round"),
         match_bytes: normalize_response_matches(data.get("match_bytes")),
+        busy_bytes: normalize_response_matches(data.get("busy_bytes")),
+        offline_bytes: normalize_response_matches(data.get("offline_bytes")),
         valid_offset: integer(data, "valid_offset", -1, -1, 1023) as i32,
         valid_equals: integer(data, "valid_equals", -1, -1, 255) as i32,
         online_offset: integer(data, "online_offset", -1, -1, 1023) as i32,
@@ -726,9 +737,9 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
         if !EXCHANGE_READ_MODES.contains(&profile.request.read.as_str()) {
             errors.push(format!("{name} 的 request.read 必须是 feature、input 或 both"));
         }
-        if profile.request.attempts == 0 || profile.request.attempts > MAX_EXCHANGE_ATTEMPTS {
-            errors.push(format!("{name} 的 request.attempts 必须在 1..={MAX_EXCHANGE_ATTEMPTS}"));
-        }
+    }
+    if let Err(error) = check_response_identity(profile) {
+        errors.push(error);
     }
     if CUSTOM_PROTOCOLS.contains(&profile.protocol.as_str()) {
         if profile.response.battery_offset < 0 {
@@ -736,16 +747,6 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
         }
         if !["round", "floor"].contains(&profile.response.battery_round.as_str()) {
             errors.push(format!("{name} 的 battery_round 必须是 round 或 floor"));
-        }
-        for rule in &profile.response.match_bytes {
-            if !(0..=1023).contains(&rule.offset)
-                || !(1..=255).contains(&rule.mask)
-                || !(0..=255).contains(&rule.value)
-                || rule.value & !rule.mask != 0
-            {
-                errors.push(format!("{name} 的 match_bytes 包含无效偏移、掩码或匹配值"));
-                break;
-            }
         }
         let exchange_without_write =
             profile.protocol == "hid_exchange" && profile.request.write == "none" && !profile.request.bytes_hex.trim().is_empty();
@@ -958,9 +959,10 @@ const AI_PROMPT_TEMPLATE: &str = r##"为 BatteryTray 接入向导生成 Windows 
 
 【契约】
 明确填写 protocol、match.vid/pid 和响应 battery_offset。MI、usage_page、usage、包长同时匹配，勿混用同 MI 的集合。完整包含 Report ID（无编号为00），WebHID payload 偏移通常加1。Output 短包补零，超长拒绝。
-hid_feature 是 SetFeature→GetFeature，hid_output_input 是 Output→Input，hid_event 监听 Input（可先发 Output）。hid_exchange 的 request.write=none/feature/output，request.read=feature/input/both（先 Feature 后 Input），none 留空 bytes_hex。attempts 1–5，settle_ms、interval_ms 0–5000，timeout_ms 50–10000，单轮累计等待≤15000 ms。
+hid_feature 是 SetFeature→GetFeature，hid_output_input 是 Output→Input，hid_event 监听 Input（可先发 Output）。hid_exchange 的 request.write=none/feature/output，request.read=feature/input/both（先 Feature 后 Input），none 留空 bytes_hex。hid_feature、hid_output_input、hid_exchange 的 attempts 1–5（总次数，默认1，每次重发已配置的查询），settle_ms、interval_ms 0–5000，timeout_ms 50–10000，单轮累计等待≤15000 ms。
 {hidpp}
 request.read_len 和 read_report_id 仅用于 GetFeature，默认接口长度及 response.report_id（未知用0）。Input 按接口长度读取。response.report_id 校验实际 ID。主动查询有命令、子命令或槽位时，按响应证据逐项填 match_bytes（每项含 offset、mask、value），最多32项，全部满足 (响应[offset] & mask)==value，mask 1–255。不能只看 valid_offset 或照抄请求头，通知包也可能落在 0–100。
+match_bytes 仅放固定身份。若有状态码证据，成功码填 valid_offset/valid_equals，忙与离线分别用互斥的 busy_bytes/offline_bytes（同 match_bytes 格式，空数组禁用），先验身份再判状态。勿用状态码替代命令校验。
 电量按 battery_endian 取1或2字节，按 mask（0不掩码）、shift、scale、adjust、battery_round=round/floor 计算。valid/online 为单字节校验，-1关闭。充电判断 (byte & charging_mask) == charging_equals。官方驱动明确同一响应的偏移、掩码和含义时可先启用，标注待用户插拔线复核；或用插拔前后两组响应确认。缺证据设 charging_mask=0，勿套用独立查询偏移。
 
 【验证】
@@ -979,8 +981,8 @@ freshness_verified=false 时 ok 仍为 false，不得绕过。decoded_read、que
     "attempts": 1, "interval_ms": 0, "read_report_id": null{slot}},
   "response": {"battery_offset": -1, "battery_bytes": 1, "battery_endian": "le",
     "battery_mask": 0, "battery_shift": 0, "battery_scale": 1, "battery_adjust": 0,
-    "battery_round": "round", "match_bytes": [], "valid_offset": -1,
-    "valid_equals": -1, "online_offset": -1, "online_equals": -1,
+    "battery_round": "round", "match_bytes": [], "busy_bytes": [], "offline_bytes": [],
+    "valid_offset": -1, "valid_equals": -1, "online_offset": -1, "online_equals": -1,
     "charging_offset": -1, "charging_mask": 0, "charging_equals": 0, "report_id": -1}
 }
 "##;
@@ -988,9 +990,10 @@ freshness_verified=false 时 ok 仍为 false，不得绕过。decoded_read、que
 /// Official source routes only; fetching and hardware confirmation stay explicit.
 fn vendor_route(vid: u16, pid: u16) -> String {
     match vid {
-        0x046D => "- 厂商取证：Logitech https://logiwebconnect.com/main.js；这是 Web Connect，不是 G HUB。追踪 Feature0000/1004/1000。0x1004 的 state_of_charge 是百分比，battery_level 是等级位，不能混用。内置 logitech_hidpp 会动态发现功能索引，不要从其他型号抄索引。".to_owned(),
-        0x0B05 => format!("- 厂商取证：ASUS https://gearlink.asus.com/view/{pid}/manifest.json（PID 用十进制）；读取 version/bundleId 后定位 main/preload，再追引用 chunk 中目标型号的 getPowerInfo/fetchPowerInfo、构帧与 sendReport。鼠标/键盘及 USB/RF 布局可能不同。"),
-        0x1532 => format!("- 厂商取证：Razer https://synapse.razer.com/dashboard/AvailableDevices.json → https://synapse.razer.com/products/{pid}/ → 页面引用的实际 JS。先确认设备/接收器 PID；追踪实际协议类的 Feature 查询。电量和充电可能分两条命令；当前单次配置不能合并两次响应，不能把另一条命令的充电偏移套在电量响应上。"),
+        0x046D => "- 厂商取证：Logitech https://logiwebconnect.com/main.js；这是 Web Connect，不是 G HUB。追踪 Feature0000/1004/1000。0x1004 的 state_of_charge 是百分比，battery_level 是等级位，不能混用。内置 logitech_hidpp 会动态发现功能索引，不要从其他型号抄索引。双集合按声明 ID 选择，需可发 0x10 短请求（7B），核对 Input 0x10（7B）或 0x11（20B），勿仅按长度猜。".to_owned(),
+        0x0B05 => format!("- 厂商取证：ASUS https://gearlink.asus.com/view/{pid}/manifest.json（PID 用十进制）；读取 version/bundleId 后定位 main/preload，再追引用 chunk 中目标型号的 getPowerInfo/fetchPowerInfo、构帧与 sendReport。鼠标/键盘及 USB/RF 布局可能不同。核对命令与子命令，区分休眠字段与充电标志。"),
+        0x1532 => format!("- 厂商取证：Razer https://synapse.razer.com/dashboard/AvailableDevices.json → https://synapse.razer.com/products/{pid}/ → 页面引用的实际 JS。先确认设备/接收器 PID；追踪实际协议类的 Feature 查询。核对非零 read_report_id、忙和休眠状态码。确认可重发且存在忙响应时可用 attempts=3、interval_ms=100，等待以驱动为准。若厂商向下取整 raw×100/255，填 battery_round=floor。电量和充电可能分两条命令；当前单次配置不能合并两次响应，不能把另一条命令的充电偏移套在电量响应上。"),
+        0x1038 => "- 厂商取证：SteelSeries 耳机先核对接收器与目标型号。比对声明的 Feature ID 和官方读取路径，非零 ID 显式填 request.read_report_id，另核对 response.report_id，勿遍历。".to_owned(),
         _ => "- 厂商取证：先定位该型号官方网页配置器或官方驱动；网页入口只负责展示时，继续追踪设备动态模块。不要根据品牌猜查询命令。".to_owned(),
     }
 }
@@ -1402,11 +1405,16 @@ mod tests {
             (0x046D, "logiwebconnect.com"),
             (0x0B05, "/view/190/manifest.json"),
             (0x1532, "/products/190/"),
+            (0x1038, "SteelSeries"),
         ] {
             profile.match_.vid = vid;
             profile.match_.pid = 190;
             let prompt = make_ai_prompt(&profile);
             assert!(prompt.contains(needle));
+            assert_eq!(prompt.contains("attempts=3、interval_ms=100"), vid == 0x1532);
+            assert_eq!(prompt.contains("battery_round=floor"), vid == 0x1532);
+            assert_eq!(prompt.contains("0x10 短请求"), vid == 0x046D);
+            assert!(prompt.contains("busy_bytes") && prompt.contains("offline_bytes"));
             assert_eq!(prompt.contains("device_index"), vid == 0x046D);
             for field in ["match_bytes", "read_report_id", "battery_round", "完整调用链"] {
                 assert!(prompt.contains(field));

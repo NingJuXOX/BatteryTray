@@ -58,16 +58,45 @@ BattleTray.exe --analyze --vid 0x1532 --pid 190 --interface-id 报告中的ID --
 
 这只是原始读取的字段用法，ID/VID/PID 必须取自目标实际枚举；有多接口时还须 `--interface-id`。取得原始数据后，Agent 才依据证据填写电量解码并去掉 `--raw-only` 做正常验证。
 
+## 重试与设备状态
+
+`hid_feature`、`hid_output_input`、`hid_exchange` 共用 `request.attempts`（1～5，默认 1）和 `request.interval_ms`（0～5000，默认 0）。每次尝试都会重新执行已配置的发送与读取，`write=none` 始终只读。确认可重发且设备会忙时，可先试 3 次、间隔 100 毫秒，再按厂商时序调整。`hid_event` 只执行一轮监听，`logitech_hidpp` 走独立事务流程。
+
+计划等待上限为 15000 毫秒，计算方式为「次数 ×（发送后等待 + Input 监听超时）+（次数 − 1）× 间隔」。没有发送或没有 Input 时对应项计 0，底层系统调用另计。配置多次后不再叠加 Windows 整轮重试。单次配置遇到暂时性系统错误时仍可在预算内重开一次。旧配置中已填写的多次尝试现在也适用于前两种协议。
+
+以下仅演示虚拟接收器的 `response` 片段。偏移包含 Report ID。请依据目标型号的回包和厂商代码填写，不要直接套用这些数值。
+
+```json
+{
+  "report_id": 0,
+  "match_bytes": [{"offset": 2, "mask": 255, "value": 7}],
+  "busy_bytes": [{"offset": 1, "mask": 255, "value": 1}],
+  "offline_bytes": [{"offset": 1, "mask": 255, "value": 3}],
+  "valid_offset": 1,
+  "valid_equals": 2,
+  "battery_offset": 3,
+  "battery_scale": 0.39215686274509803,
+  "battery_round": "floor"
+}
+```
+
+1. 先按 `report_id` 和 `match_bytes` 核对身份。保留固定的命令、子命令和槽位。若原先把成功码也放在 `match_bytes`，将该状态检查移到 `valid_offset` 和 `valid_equals`，否则忙响应无法通过身份检查。
+2. `busy_bytes` 与 `offline_bytes` 各最多 32 项，缺省或空数组表示关闭。每组内全部条件都要满足 `(byte & mask) == value`。两组须互斥，且不得与身份字段冲突。状态规则至少需要一项身份约束。已确认的状态短包无需携带电量字节。
+3. 忙响应耗尽次数返回 `busy`。明确离线时停止，缓存存在则显示 `sleeping`，否则显示 `offline`。没有系统错误的空响应重试耗尽后也按离线处理。错误响应、忙响应和缓存均不会更新最后成功时间。示例中仅成功码 2 允许解码，原始值 193 按厂商公式向下取整得到 75%。缺少厂商证据时保持默认 `round`。
+4. `--try-protocol` 和 `--analyze` 的读数详情包含 `attempts_used`。执行 GetFeature 后查看 `read_report_id`、`read_report_id_source` 和 `feature_len`。优先用 `request.read_report_id`，其次用 `response.report_id`，再回退到 0。请求 ID 和实际响应 ID 可不同。若来源为 `default` 且无响应，核对声明的 Feature ID 和驱动调用，勿遍历。
+5. 根据 `failure_reason` 区分 `device_busy`、`device_offline`、`no_response`、`identity_mismatch` 与 `transport_error`。传输失败时保留 `win32_code`。身份不匹配时先核对接口和命令，勿放宽匹配。协议导入必须显式提供 `protocol`，加载已有配置时使用的兼容默认值不适用于外部 JSON。
+
 ## 自动尝试的边界
 
 覆盖分析对象是 USB 有线和 USB 2.4G 接收器上的鼠标、键盘、耳机、手柄。它不意味着所有型号已有可用协议：
 
 1. 任意品牌：优先尝试 Windows 解析出的标准 Battery Strength；两次匹配且相近的解码只记为 `repeatable_decode`，不等于设备采样新鲜度已验证。
-2. Logitech：只在声明了对应 Input/Output ID 的厂商集合执行 HID++ 2.x 版本确认、ROOT 动态索引、电池 0x1004 百分比能力/状态，回退 0x1000。多槽位不猜设备。
+2. Logitech 的 HID++ 短请求使用 Output 0x10（7 字节），响应支持 Input 0x10（7 字节）和 0x11（20 字节）。双集合先核对声明的 ID，再用 Usage 或包长消除歧义。程序确认 HID++ 2.x 后查询 ROOT 动态索引、电池 0x1004 百分比能力和状态，回退 0x1000。多槽位不猜设备。
 3. ASUS：仅自动尝试已绑定源码的 KERIS II ACE PID 6934 和 AZOTH PID 6787，且须匹配厂商集合、唯一 Output ID、对应 Input ID 与长度。报告记录来源和源码 hash；不据共享代码把整个品牌一并判为支持。
 4. Razer：先采集标准字段、声明 Feature ID 和厂商报告，再提供 `AvailableDevices.json → products/PID → 实际协议类` 的路线。尚未完成型号调用链绑定的私有命令不会自动发送。
 5. 手柄若仅有 XInput/私有接口，或者电量通过独立厂商服务提供，会报告能力缺口；不会把其他控制器的电量猜配给所选 HID 设备。
 6. 蓝牙不在自动试读范围；无法证明 USB 总线时也会说明跳过，而不是猜连接方式。
+7. SteelSeries 耳机核对接收器型号及非零 Feature ID。品牌提示仅提供排查方向，不会自动发送私有命令。
 
 ## 报告怎么看
 

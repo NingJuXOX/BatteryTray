@@ -25,7 +25,7 @@ pub enum ReadingStatus {
     Sleeping,
     /// The configured protocol is unsupported.
     Unsupported,
-    /// Another process holds the device lock.
+    /// The device reported busy or another process holds the device lock.
     Busy,
     /// Reading failed.
     Error,
@@ -138,18 +138,22 @@ pub fn hex_dump(data: &[u8]) -> String {
     data.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ")
 }
 
+fn bytes_match(rules: &[crate::profiles::ResponseByteMatch], response: &[u8]) -> bool {
+    rules.iter().all(|rule| {
+        rule.offset >= 0
+            && (1..=255).contains(&rule.mask)
+            && (0..=255).contains(&rule.value)
+            && response
+                .get(rule.offset as usize)
+                .is_some_and(|byte| i32::from(*byte) & rule.mask == rule.value)
+    })
+}
+
 /// Checks report identity before status flags, sleep handling, or offsets.
 pub fn response_matches(profile: &DeviceProfile, response: &[u8]) -> bool {
     let cfg = &profile.response;
     (cfg.report_id < 0 || response.first().copied().map(i32::from) == Some(cfg.report_id))
-        && cfg.match_bytes.iter().all(|rule| {
-            rule.offset >= 0
-                && (1..=255).contains(&rule.mask)
-                && (0..=255).contains(&rule.value)
-                && response
-                    .get(rule.offset as usize)
-                    .is_some_and(|byte| i32::from(*byte) & rule.mask == rule.value)
-        })
+        && bytes_match(&cfg.match_bytes, response)
 }
 
 /// Decodes a generic custom-HID response according to configured offsets.
@@ -165,20 +169,31 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
     if !response_matches(profile, response) {
         reading.message = "响应与电量查询不匹配".to_owned();
         reading.detail.insert("matched".to_owned(), Value::Bool(false));
+        reading.detail.insert("failure_reason".into(), "identity_mismatch".into());
         return reading;
     }
     reading.detail.insert("matched".to_owned(), Value::Bool(true));
+    // Status-only replies may be shorter than a successful battery report.
+    for (rules, status, reason, message) in [
+        (&cfg.busy_bytes, ReadingStatus::Busy, "device_busy", "设备返回忙状态"),
+        (&cfg.offline_bytes, ReadingStatus::Offline, "device_offline", "设备报告离线或休眠"),
+    ] {
+        if !rules.is_empty() && bytes_match(rules, response) {
+            reading.status = status;
+            reading.message = message.into();
+            reading.detail.insert("failure_reason".into(), reason.into());
+            return reading;
+        }
+    }
     if cfg.battery_offset < 0 {
+        reading.detail.insert("failure_reason".into(), "missing_offset".into());
         reading.message = "尚未确定电量偏移".to_owned();
         return reading;
     }
     let byte_count = i32::from(cfg.battery_bytes.max(1));
-    let battery_last = cfg.battery_offset + byte_count - 1;
-    let max_offset = battery_last
-        .max(cfg.valid_offset)
-        .max(cfg.online_offset)
-        .max(cfg.charging_offset);
+    let max_offset = crate::profiles::last_response_offset(profile);
     if max_offset < 0 || response.len() <= max_offset as usize {
+        reading.detail.insert("failure_reason".into(), "short_response".into());
         reading.message = format!("响应长度不足（需要至少 {} 字节，实际 {}）", max_offset + 1, response.len());
         return reading;
     }
@@ -187,6 +202,7 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
         reading.detail.insert("valid".to_owned(), Value::from(valid));
         if !valid {
             reading.status = ReadingStatus::Error;
+            reading.detail.insert("failure_reason".into(), "invalid_status".into());
             reading.message = "设备尚未返回有效电量".to_owned();
             return reading;
         }
@@ -197,6 +213,7 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
         if !online {
             reading.status = ReadingStatus::Offline;
             reading.message = "设备未连接或不在线".to_owned();
+            reading.detail.insert("failure_reason".into(), "device_offline".into());
             return reading;
         }
     }
@@ -216,6 +233,7 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
     let value = masked >> cfg.battery_shift.min(15);
     let scaled = f64::from(value) * cfg.battery_scale + f64::from(cfg.battery_adjust);
     if !scaled.is_finite() {
+        reading.detail.insert("failure_reason".into(), "invalid_scale".into());
         reading.message = "电量字段解析失败".to_owned();
         return reading;
     }
@@ -232,6 +250,7 @@ pub fn decode_generic_response(profile: &DeviceProfile, response: &[u8]) -> Read
         .detail
         .insert("battery_offset".to_owned(), Value::from(cfg.battery_offset));
     if !(0..=100).contains(&percent) {
+        reading.detail.insert("failure_reason".into(), "percent_out_of_range".into());
         reading.message = format!("电量值超出范围：{percent}");
         return reading;
     }

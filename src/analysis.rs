@@ -63,6 +63,7 @@ fn push_trace(trace: &Trace, value: Value) {
 
 struct RecordedDevice {
     output_len: u16,
+    feature_len: u16,
     inner: Box<dyn HidDevice>,
     trace: Trace,
     profile: DeviceProfile,
@@ -111,7 +112,12 @@ impl HidDevice for RecordedDevice {
         let start = Instant::now();
         let result = self.inner.get_feature(length, id);
         self.record("get_feature", start, result.as_ref().ok().and_then(Option::as_deref), matches!(&result, Ok(Some(_))));
-        push_trace(&self.trace, json!({"operation":"get_feature_selector","report_id":id,"read_len":length}));
+        let (_, source) = crate::battery::feature_selector(&self.profile);
+        push_trace(
+            &self.trace,
+            json!({"operation":"get_feature_selector","report_id":id,"read_len":length,
+            "read_report_id_source":source,"feature_len":length.unwrap_or(usize::from(self.feature_len))}),
+        );
         result
     }
     fn write_output(&mut self, bytes: &[u8]) -> Result<bool> {
@@ -156,6 +162,7 @@ impl<B: HidBackend> HidBackend for ScopedBackend<B> {
                 Ok(Box::new(RecordedDevice {
                     inner,
                     output_len: self.interface.output_len,
+                    feature_len: self.interface.feature_len,
                     trace: Arc::clone(&self.trace),
                     profile: self.profile.clone(),
                 }))
@@ -324,11 +331,7 @@ fn raw_attempt<B: HidBackend>(backend: B, interface: &HidInterface, profile: Dev
             std::thread::sleep(Duration::from_millis(u64::from(request.settle_ms.min(200))))
         }
         if feature {
-            let id = request
-                .read_report_id
-                .and_then(|id| u8::try_from(id).ok())
-                .or_else(|| u8::try_from(profile.response.report_id).ok())
-                .unwrap_or(0);
+            let (id, _) = crate::battery::feature_selector(&profile);
             let _response = device.get_feature((request.read_len > 0).then_some(usize::from(request.read_len)), id)?;
         }
         if input {
@@ -723,12 +726,7 @@ fn analyze_inner(options: &AnalyzeOptions) -> Value {
                     _ => true,
                 };
                 if matches!(profile.request.read.as_str(), "feature" | "both") {
-                    let id = profile
-                        .request
-                        .read_report_id
-                        .and_then(|id| u8::try_from(id).ok())
-                        .or_else(|| u8::try_from(profile.response.report_id).ok())
-                        .unwrap_or(0);
+                    let (id, _) = crate::battery::feature_selector(&profile);
                     declared &= ids.feature.contains(&id);
                 }
                 if interface.usage_page < 0xFF00 || !declared {
@@ -1214,6 +1212,10 @@ mod tests {
         let result = candidate_attempt(backend, &interface, profile, json!({"recipe":"fixture"}));
         assert_eq!(result["candidate_read"], false);
         assert_eq!(result["readings"][0]["detail"]["win32_code"], 5);
+        assert_eq!(result["readings"][0]["status"], "error");
+        assert_eq!(result["readings"][0]["detail"]["failure_reason"], "transport_error");
+        assert_eq!(result["readings"][0]["detail"]["read_report_id_source"], "response.report_id");
+        assert_eq!(result["readings"][0]["detail"]["feature_len"], 4);
         assert!(contains_code(&result["wire_trace"], &[5]));
     }
     #[test]

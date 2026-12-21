@@ -158,6 +158,35 @@ fn saving_devices_does_not_overwrite_calibration() {
 }
 
 #[test]
+fn imported_status_rules_survive_storage_and_reject_stale_percent() -> std::result::Result<(), String> {
+    let (_dir, store) = store();
+    let document = json!({
+        "protocol":"hid_feature", "match":{"vid":0x1234,"pid":0x5678},
+        "request":{"bytes_hex":"00 F7", "attempts":2, "interval_ms":1, "settle_ms":0},
+        "response":{"report_id":0, "battery_offset":3, "valid_offset":1, "valid_equals":2,
+            "match_bytes":[{"offset":2,"value":7}],
+            "busy_bytes":[{"offset":1,"value":1}], "offline_bytes":[{"offset":1,"value":3}]}
+    });
+    let profile = battery_tray::profiles::import_protocol(&custom_profile(), &document)?;
+    save_profiles(&store, std::slice::from_ref(&profile)).map_err(|e| e.to_string())?;
+    let saved = load_profiles(&store);
+    assert_eq!(saved[0].response, profile.response);
+    assert_eq!(saved[0].request, profile.request);
+    for (code, status, used) in [
+        (1, ReadingStatus::Busy, 2),
+        (3, ReadingStatus::Offline, 1),
+        (9, ReadingStatus::Error, 2),
+    ] {
+        let backend = FakeBackend { response: Some(vec![0, code, 7, 99]), inputs: vec![] };
+        let mut reader = BatteryReader::new(backend, store.clone());
+        let reading = reader.read_profile(&saved[0]);
+        assert_eq!((reading.status, reading.percent), (status, None));
+        assert_eq!(reading.detail["attempts_used"], used);
+    }
+    Ok(())
+}
+
+#[test]
 fn feature_reader_decodes_charging_percentage() {
     let (_directory, store) = store();
     let profile = custom_profile();

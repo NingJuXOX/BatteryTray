@@ -22,18 +22,32 @@ pub(crate) fn last_response_offset(p: &DeviceProfile) -> i32 {
         .max(r.valid_offset)
         .max(r.online_offset)
         .max(r.charging_offset)
-        .max(r.match_bytes.iter().map(|rule| rule.offset).max().unwrap_or(-1))
+        .max(
+            r.match_bytes
+                .iter()
+                .chain(&r.busy_bytes)
+                .chain(&r.offline_bytes)
+                .map(|rule| rule.offset)
+                .max()
+                .unwrap_or(-1),
+        )
+}
+
+pub(crate) fn exchange_attempts(p: &DeviceProfile) -> u8 {
+    match p.protocol.as_str() {
+        "hid_exchange" | "hid_feature" | "hid_output_input" => p.request.attempts,
+        _ => 1,
+    }
 }
 
 // Bound planned waits before any write, including pauses between attempts.
 pub(crate) fn query_budget(p: &DeviceProfile) -> std::result::Result<u64, String> {
     let q = &p.request;
     let (write, read) = transfer_modes(p);
-    let count = if p.protocol == "hid_exchange" {
-        u64::from(q.attempts.max(1))
-    } else {
-        1
-    };
+    let count = u64::from(exchange_attempts(p));
+    if !(1..=u64::from(MAX_EXCHANGE_ATTEMPTS)).contains(&count) {
+        return Err(format!("request.attempts 必须在 1..={MAX_EXCHANGE_ATTEMPTS}"));
+    }
     let settle = if write == "none" { 0 } else { u64::from(q.settle_ms) };
     let listen = if read == "feature" { 0 } else { u64::from(q.timeout_ms) };
     let total = (settle + listen) * count + u64::from(q.interval_ms) * (count - 1);
@@ -63,9 +77,54 @@ pub fn identity_warning(p: &DeviceProfile) -> Option<&'static str> {
     Some("响应身份校验较弱，通知包可能被误读。请按响应证据用 match_bytes 匹配命令和子命令，勿照抄请求。")
 }
 
+// Two conjunctions are mutually exclusive iff they disagree on a shared bit.
+fn conflict(a: &[ResponseByteMatch], b: &[ResponseByteMatch]) -> bool {
+    a.iter().any(|x| {
+        b.iter()
+            .any(|y| x.offset == y.offset && (x.value ^ y.value) & x.mask & y.mask != 0)
+    })
+}
+
+fn check_patterns(r: &ResponseConfig) -> std::result::Result<(), String> {
+    for (name, rules) in [
+        ("match_bytes", &r.match_bytes),
+        ("busy_bytes", &r.busy_bytes),
+        ("offline_bytes", &r.offline_bytes),
+    ] {
+        if rules.len() > 32
+            || rules.iter().any(|rule| {
+                !(0..=1023).contains(&rule.offset)
+                    || !(1..=255).contains(&rule.mask)
+                    || !(0..=255).contains(&rule.value)
+                    || rule.value & !rule.mask != 0
+            })
+        {
+            return Err(format!("response.{name} 最多 32 项，请检查偏移、掩码及匹配值"));
+        }
+        if conflict(rules, rules)
+            || conflict(rules, &r.match_bytes)
+            || rules
+                .iter()
+                .any(|rule| rule.offset == 0 && r.report_id >= 0 && r.report_id & rule.mask != rule.value)
+        {
+            return Err(format!(
+                "response.{name} 与其他条件冲突。match_bytes 只匹配固定身份，成功状态请用 valid_offset / valid_equals。"
+            ));
+        }
+    }
+    if (!r.busy_bytes.is_empty() || !r.offline_bytes.is_empty()) && r.report_id < 0 && r.match_bytes.is_empty() {
+        return Err("配置 busy_bytes 或 offline_bytes 前请用 report_id 或 match_bytes 确认响应身份".into());
+    }
+    if !r.busy_bytes.is_empty() && !r.offline_bytes.is_empty() && !conflict(&r.busy_bytes, &r.offline_bytes) {
+        return Err("busy_bytes 和 offline_bytes 可能同时匹配，请设置互斥条件".into());
+    }
+    Ok(())
+}
+
 // Known multiplexed receiver: 12 08 notifications carry a plausible percent at
 // the same offset. Never infer a response header from arbitrary request bytes.
 pub(crate) fn check_response_identity(p: &DeviceProfile) -> std::result::Result<(), String> {
+    check_patterns(&p.response)?;
     if (p.match_.vid, p.match_.pid) == (0x0b05, 0x1a94)
         && transfer_modes(p).0 == "output"
         && transfer_modes(p).1 != "feature"
@@ -269,6 +328,52 @@ mod tests {
         assert!(identity_warning(&import_protocol(&seed, &v)?).is_none());
         v["request"] = json!({"write":"none","read":"input"});
         assert!(!private_query(&import_protocol(&seed, &v)?));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_presets_charge_every_settle_wait_and_interval() {
+        let seed = custom_profile("test", "Keep", 5);
+        for (protocol, settle) in [("hid_feature", 4000), ("hid_output_input", 3000)] {
+            let mut v = candidate();
+            v["protocol"] = json!(protocol);
+            v["request"] = json!({"bytes_hex":"00 12 07","attempts":3,"settle_ms":settle,"interval_ms":1500,"timeout_ms":1000});
+            assert!(import_protocol(&seed, &v).is_ok_and(|p| query_budget(&p) == Ok(15000)));
+            v["request"]["interval_ms"] = json!(1501);
+            assert!(import_protocol(&seed, &v).is_err_and(|e| e.contains("15002")));
+        }
+    }
+
+    #[test]
+    fn status_patterns_roundtrip_and_reject_ambiguous_or_unreachable_matches() -> std::result::Result<(), String> {
+        let seed = custom_profile("test", "Test", 1);
+        let mut v = candidate();
+        v["response"]["match_bytes"] = json!([{"offset":1,"mask":255,"value":18}]);
+        v["response"]["busy_bytes"] = json!([{"offset":2,"mask":15,"value":1}]);
+        v["response"]["offline_bytes"] = json!([{"offset":2,"mask":15,"value":3}]);
+        let p = import_protocol(&seed, &v)?;
+        assert!(validate_profile(&p).is_empty());
+        let exported = protocol_document(&p).map_err(|e| e.to_string())?;
+        assert_eq!(import_protocol(&seed, &exported)?.response, p.response);
+        for invalid in [
+            json!([{"offset":2,"mask":1,"value":1}]),
+            json!([{"offset":1,"value":19}]),
+            json!([{"offset":2,"mask":0,"value":0}]),
+            json!([{"offset":-1,"value":2}]),
+            json!([{"offset":2,"mask":1,"value":2}]),
+            json!([{}]),
+            json!({}),
+            Value::Null,
+            json!(vec![json!({"offset":2,"value":3}); 33]),
+        ] {
+            let mut broken = v.clone();
+            broken["response"]["offline_bytes"] = invalid;
+            assert!(import_protocol(&seed, &broken).is_err());
+        }
+        v["response"]["offline_bytes"] = json!([{"offset":2,"value":3},{"offset":64,"value":9}]);
+        v["match"]["input_len"] = json!(64);
+        let p = import_protocol(&seed, &v)?;
+        assert!(validate_profile(&p).iter().any(|e| e.contains("64")));
         Ok(())
     }
 

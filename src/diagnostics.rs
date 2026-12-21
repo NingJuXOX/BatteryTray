@@ -31,6 +31,7 @@ pub fn brand_name(vid: u16) -> &'static str {
         0x046D => "Logitech",
         0x0B05 => "ASUS",
         0x1532 => "Razer",
+        0x1038 => "SteelSeries",
         _ => "Other",
     }
 }
@@ -38,14 +39,16 @@ pub fn brand_name(vid: u16) -> &'static str {
 pub fn brand_guide(vid: u16, pid: u16) -> Value {
     let (sources, method, limitation) = match vid {
         0x046D => (vec!["https://logiwebconnect.com/main.js".to_owned()],
-            "HID++ 2.x: 版本确认 → ROOT 动态索引 → 0x1004 百分比能力/状态，回退 0x1000；核对接收器槽位、功能号和软件事务号。",
+            "HID++ 2.x: 版本确认 → ROOT 动态索引 → 0x1004 百分比能力/状态，回退 0x1000；核对接收器槽位、功能号和软件事务号。双集合须核对 Output 0x10（7B）与 Input 0x10（7B）或 0x11（20B）。",
             "Web Connect 不是 G HUB；0x1004 的 battery_level 是等级，百分比为 state_of_charge。其他电池功能如电压/等级不能直接当百分比；不要复制另一型号索引。"),
         0x0B05 => (vec![format!("https://gearlink.asus.com/view/{pid}/manifest.json")],
-            "manifest 的 version/bundleId → main/preload → shared chunk → 目标型号实例的 getPowerInfo/fetchPowerInfo → makeCommand/sendReport。核实控制/事件接口、Report ID、USB/RF 长度及回包前缀。",
+            "manifest 的 version/bundleId → main/preload → shared chunk → 目标型号实例的 getPowerInfo/fetchPowerInfo → makeCommand/sendReport。核实控制/事件接口、Report ID、USB/RF 长度及回包前缀，区分充电与休眠字段。",
             "已绑定的 ASUS PID 才自动发送查询。其他型号只采集声明报告/标准字段并给出此路线；共享 chunk 内同名鼠标/键盘函数不能混用，WebSocket class_id 不是 HID 字节。"),
         0x1532 => (vec!["https://synapse.razer.com/dashboard/AvailableDevices.json".to_owned(), format!("https://synapse.razer.com/products/{pid}/")],
-            "设备清单区分本体/接收器 PID → products/PID 实际 JS → 目标协议类 → getBatteryLevel/getBatteryStatus → 构帧/校验/事务号 → sendFeatureReport/receiveFeatureReport。按实际声明 ID 和长度验证。",
+            "设备清单区分本体/接收器 PID → products/PID 实际 JS → 目标协议类 → getBatteryLevel/getBatteryStatus → 构帧/校验/事务号 → sendFeatureReport/receiveFeatureReport。按实际声明 ID 和长度验证。核对忙/离线状态码、成功码和允许重发的间隔。",
             "不同 Razer 协议类并不共用一份固定报文；未完成型号调用链绑定时不自动发私有查询。电量与充电可能是两条命令，raw/255 的 floor 换算和 90/91 等长度口径须核实，不能只搜电池图标。"),
+        0x1038 => (Vec::new(), "按目标耳机和接收器的官方读取路径核对声明的 Feature ID。非零 ID 显式填 request.read_report_id。",
+            "请求 ID 与 response.report_id 可以不同，不遍历 ID 或套用其他型号命令。"),
         _ => (Vec::new(), "先试标准 HID Battery Strength；再依据该型号官方驱动确认传输和解码。", "没有标准字段不代表不支持电量；没有证据时不生成查询字节。"),
     };
     json!({"brand":brand_name(vid),"sources":sources,"method":method,"limitations":limitation,
@@ -219,6 +222,19 @@ pub fn markdown(report: &Value) -> String {
             }
             if let Some(readings) = attempt["readings"].as_array() {
                 for reading in readings {
+                    let detail = &reading["detail"];
+                    if let Some(id) = detail["read_report_id"].as_u64() {
+                        text.push_str(&format!(
+                            "  - GetFeature 0x{id:02X}（{}），{} 字节，尝试 {} 次，结果 {}\n",
+                            detail["read_report_id_source"].as_str().unwrap_or("未知来源"),
+                            detail["feature_len"],
+                            detail["attempts_used"],
+                            detail["failure_reason"]
+                                .as_str()
+                                .or_else(|| reading["status"].as_str())
+                                .unwrap_or("未知")
+                        ));
+                    }
                     text.push_str(&format!(
                         "  - 状态={}，电量={}，{}\n",
                         reading["status"],
@@ -241,6 +257,7 @@ mod tests {
         let report = json!({"tool_version":"1.0.0","analysis_status":"decoded_unverified","findings":[],
             "attempts":[{"source":{"recipe":"fixture"},"candidate_read":false,
             "freshness_check":{"state":"unverified","decoded_read":true,"repeatable_decode":true,"successful_query_writes":2,"baseline_equals_response":true,"query_dependency_observed":false,"reason":"不能排除旧数据","next_step":"请用户手动唤醒"},
+            "readings":[{"status":"ok","percent":73,"detail":{"read_report_id":3,"read_report_id_source":"response.report_id","feature_len":4,"attempts_used":2}}],
             "baseline":{"status":"ok","percent":73,"detail":{"raw":"03 00 49 00"}}}]});
         let text = markdown(&report);
         for required in [
@@ -249,6 +266,7 @@ mod tests {
             "不能排除旧数据",
             "查询前无发送对照",
             "03 00 49 00",
+            "GetFeature 0x03（response.report_id），4 字节，尝试 2 次",
             "请用户手动唤醒",
         ] {
             assert!(text.contains(required), "missing {required}");
@@ -319,7 +337,8 @@ mod tests {
 
     #[test]
     fn vendor_identity_alone_never_triggers_a_private_query() {
-        for vid in [0x046D, 0x0B05, 0x1532] {
+        assert_eq!(brand_guide(0x1038, 1)["brand"], "SteelSeries");
+        for vid in [0x046D, 0x0B05, 0x1532, 0x1038] {
             assert!(automatic_profiles(&interface(vid, 6934), &ReportIds::default()).is_empty());
         }
         let ids = ReportIds { input: vec![0x10, 0x11], output: vec![0x10], feature: vec![] };

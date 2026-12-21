@@ -95,8 +95,14 @@ impl Session {
         } else {
             "请对照协议原文核实来源和只读用途。"
         };
+        let attempts = crate::profiles::exchange_attempts(&p);
+        let rounds = if attempts > 1 {
+            format!(" × 最多{attempts}次")
+        } else {
+            String::new()
+        };
         Ok(TestPlan::Confirm(format!(
-            "{:04X}:{:04X} MI={} · {} {} 字节\n{}{}\n{}",
+            "{:04X}:{:04X} MI={} · {} {} 字节{rounds}\n{}{}\n{}",
             target.vid,
             target.pid,
             mi,
@@ -893,6 +899,12 @@ mod tests {
     #[test]
     fn merge_rejects_unknown_protocol_and_keeps_identity() {
         let seed = custom_profile("mouse", "鼠标", 3);
+        let missing = r#"{"match":{"vid":1,"pid":2},"request":{"bytes_hex":"00 12"},"response":{"battery_offset":2}}"#;
+        for protocol in ["hid_feature", "hid_output_input"] {
+            let mut existing = seed.clone();
+            existing.protocol = protocol.into();
+            assert!(merge_protocol(&existing, missing).is_err_and(|e| e.contains("protocol")));
+        }
         let rejected = merge_protocol(&seed, r#"{"protocol":"modbus"}"#);
         assert!(rejected.is_err(), "{rejected:?}");
         let bad_shape = merge_protocol(&seed, r#"{"match":[]}"#);

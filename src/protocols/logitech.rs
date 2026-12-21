@@ -182,6 +182,7 @@ mod tests {
         level: u8,
         charge: u8,
         version: u8,
+        long_reply: bool,
         replies: VecDeque<Vec<u8>>,
         sent: Vec<Vec<u8>>,
     }
@@ -215,6 +216,11 @@ mod tests {
                 response[5] = 8;
                 response[6] = self.charge;
             }
+            if self.long_reply {
+                response[0] = 0x11;
+                response.resize(20, 0);
+                self.replies.push_back(response[..7].to_vec());
+            }
             let mut wrong = response.clone();
             wrong[3] ^= 1;
             wrong[4] = 99;
@@ -236,6 +242,7 @@ mod tests {
             level: 73,
             charge: 0,
             version: 2,
+            long_reply: false,
             replies: VecDeque::new(),
             sent: Vec::new(),
         }
@@ -244,11 +251,13 @@ mod tests {
     #[test]
     fn discovers_index_again_and_ignores_wrong_transaction() {
         let profile = custom_profile("logi", "Logitech", 1);
-        for index in [7, 19] {
+        for (index, long) in [(7, false), (19, true)] {
             let mut device = device(vec![2], 0x1004, index);
+            device.long_reply = long;
             let reading = read(&profile, &mut device);
             assert_eq!(reading.percent, Some(73));
             assert_eq!(reading.detail["device_index"], 2);
+            assert!(device.sent.iter().all(|frame| frame.len() == 7 && frame[0] == 0x10));
             assert!(device.sent.iter().any(|frame| frame[2] == index && frame[3] >> 4 == 1));
         }
     }
