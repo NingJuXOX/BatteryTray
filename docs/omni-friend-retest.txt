@@ -5,7 +5,8 @@
    等待退出，阅读生成的 JSON 和 .json.md；GUI 程序没有终端回显不表示失败。
 2. 根据报告中的物理 USB 设备、接口 ID、Report ID 和访问错误定位控制/事件集合。Win32 31 是本轮通用传输失败，不能判定独占；32/33 才是共享冲突，所有者仍未知。
 3. 私有查询必须有目标型号官方调用链来源，所有实际读写都由此 EXE 执行。电量偏移未知时先用 --raw-only，仅取原始包，不猜偏移、不放宽 match_bytes。已有来源与查询文件可以继续使用，但接口 ID 必须来自本次枚举。
-4. 若有依据需要比较 Output 传输或跨集合响应，按工具帮助显式使用 --output-method interrupt/control 和 --input-interface-ids；不自动切换路径或重发不同报文。
+4. 如果仍是此前实测的鼠标与接收器，核对 MI 2、FF01、Report ID 3、64 字节请求及响应，保留回显 12 07 的 match_bytes 和完整偏移 5。上次单集合 --raw-only --output-method interrupt 成功时已预监听。请在最终协议原 request 内补上 "output_method":"interrupt" 和 "input_before_output":true，勿直接粘贴缺字段的旧文件。若只有额外集合收到匹配响应，普通协议不能复现，停下说明原因。
+   用户核实私有查询来源及只读用途后，用同一份最终 JSON 运行 BattleTray.exe --try-protocol 候选.json --protocol-exit --confirm-query，有当前参考电量再加 --expect 整数。读候选.json.result.json，protocol_ok=true 后交用户在向导中核对。若向导失败，带回「复制纠错提示词」中的 trial.wire，核对 arm_input 和 output_interrupt 的结果及 Win32 码。
 5. decoded_read 只表示解码出数值；freshness_verified=false 或 decoded_unverified 不算验证成功。两次同值、不同值、参考电量接近或发送成功均不能证明实时采样。保留必要状态查询，不因 GetFeature 曾返回数值就删掉查询。
 6. 未经允许禁止通过指令触发按键、鼠标移动或其他操作来唤醒设备，更不得写自动化输入脚本。只能提醒用户手动唤醒，或建议用户自行设置永不休眠。不结束厂商软件，不改服务、驱动或权限，不自动重置/重连设备。
 7. 失败时停止盲试，输出已确认事实、未知项、失败阶段、原始错误码和下一步思路，把本轮 JSON、.json.md、完整候选及来源文件一并交回；不把未核验结果添加为成功设备。

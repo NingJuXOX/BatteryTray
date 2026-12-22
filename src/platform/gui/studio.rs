@@ -872,7 +872,12 @@ fn correction_prompt(
         _ if report["failure_reason"].is_null() => "请核对接口选择、连接状态、访问权限和报告身份。",
         _ => report["revise"].as_str().unwrap_or_default(),
     };
-    Ok(format!("请根据本次 BatteryTray 试读纠正协议。{hint}\n仅按目标型号官方只读查询证据修订，保留身份校验。不得遍历命令或写配置。证据不足时说明还需什么。证据充分时只返回 protocol、match、request、response 组成的单个 JSON。产品字符串条件已省略，请提醒用户保留本地限定。未记录的输入不可猜测。\n{fields}"))
+    let output = if crate::profiles::transfer_modes(profile).0 == "output" && profile.protocol != "logitech_hidpp" {
+        format!("\ntrial.wire 中 arm_input 表示预监听，output_interrupt 表示 WriteFile，output 表示默认发送路径。按 ok 和 win32_code 定位失败阶段。预监听失败时未发送，已用 interrupt 时勿重复盲试。\n{}", crate::profiles::OUTPUT_GUIDANCE)
+    } else {
+        String::new()
+    };
+    Ok(format!("请根据本次 BatteryTray 试读纠正协议。{hint}{output}\n仅用 BatteryTray 实机诊断，仅按目标型号官方只读查询证据修订，保留身份校验。不得遍历命令、自动唤醒或写配置。证据不足时说明还需什么。证据充分时只返回 protocol、match、request、response 组成的单个 JSON。产品字符串条件已省略，请提醒用户保留本地限定。未记录的输入不可猜测。\n{fields}"))
 }
 
 fn test_result(reading: &crate::protocol::Reading, reference: Option<u8>) -> Effect {
@@ -1158,6 +1163,27 @@ mod tests {
         unlink.remove_alternate = true;
         session.execute(Command::Save(unlink))?;
         assert!(load_profiles(&session.store)[0].alternate_protocol.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn output_correction_includes_transport_and_evidence_without_local_identifiers() -> std::result::Result<(), String> {
+        let mut p = crate::profiles::sample_profiles().remove(0);
+        p.protocol = "hid_output_input".into();
+        p.request.output_method = "interrupt".into();
+        p.request.input_before_output = true;
+        let mut reading = crate::protocol::Reading::new(&p, None, ReadingStatus::Error, "private path");
+        reading.detail.insert("win32_code".into(), 31.into());
+        reading.detail.insert("failure_reason".into(), "transport_error".into());
+        let evidence =
+            json!({"wire":[{"operation":"arm_input","ok":true},{"operation":"output_interrupt","ok":false,"win32_code":31}]});
+        let text = correction_prompt(&p, &reading, None, &evidence)?;
+        assert!(text.contains(crate::profiles::OUTPUT_GUIDANCE) && !text.contains("private path"));
+        let fields: Value = serde_json::from_str(text.lines().last().unwrap_or_default()).map_err(|e| e.to_string())?;
+        assert_eq!(fields["trial"], evidence);
+        assert_eq!(fields["protocol_json"]["request"]["output_method"], "interrupt");
+        assert_eq!(fields["protocol_json"]["request"]["input_before_output"], true);
+        assert_eq!(fields["win32_code"], 31);
         Ok(())
     }
 

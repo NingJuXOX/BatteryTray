@@ -74,7 +74,7 @@ impl RecordedDevice {
         let mut event = json!({"operation":operation,"ok":ok,"elapsed_ms":started.elapsed().as_millis() as u64,
             "win32_code":self.inner.last_error(),"classification":classify_code(Some(self.inner.last_error())),
             "hex":raw.map(|bytes| hex_dump(&bytes[..bytes.len().min(4096)])),"length":bytes.map(<[u8]>::len),"raw_omitted_unmatched_input":bytes.is_some() && raw.is_none()});
-        if operation == "output" {
+        if matches!(operation, "output" | "output_interrupt") {
             let provided = bytes.map_or(0, <[u8]>::len);
             let declared = usize::from(self.output_len);
             let rejected = declared > 0 && provided > declared;
@@ -95,13 +95,29 @@ impl RecordedDevice {
                 event["prepared_buffer_hex"] = hex_dump(&prepared).into();
                 event["prepared_buffer_truncated"] = (size > prepared.len()).into();
             }
-            event["windows_diagnostic_output_route"] =
-                "DeviceIoControl(IOCTL_HID_SET_OUTPUT_REPORT); no synchronous WriteFile fallback".into();
+            event["windows_diagnostic_output_route"] = if operation == "output_interrupt" {
+                "overlapped WriteFile"
+            } else {
+                "DeviceIoControl(IOCTL_HID_SET_OUTPUT_REPORT); no synchronous WriteFile fallback"
+            }
+            .into();
         }
         push_trace(&self.trace, event);
     }
 }
 impl HidDevice for RecordedDevice {
+    fn prepare_input(&mut self) -> Result<()> {
+        let start = Instant::now();
+        let result = self.inner.prepare_input();
+        self.record("arm_input", start, None, result.is_ok());
+        result
+    }
+    fn write_interrupt(&mut self, bytes: &[u8]) -> Result<bool> {
+        let start = Instant::now();
+        let result = self.inner.write_interrupt(bytes);
+        self.record("output_interrupt", start, Some(bytes), matches!(result, Ok(true)));
+        result
+    }
     fn set_feature(&mut self, bytes: &[u8]) -> Result<bool> {
         let start = Instant::now();
         let result = self.inner.set_feature(bytes);
@@ -229,7 +245,7 @@ pub(crate) fn wizard_read<B: HidBackend>(mut backend: B, profile: &DeviceProfile
     let mut wire = Vec::new();
     for event in events.iter() {
         let op = event["operation"].as_str().unwrap_or_default();
-        if !matches!(op, "input" | "get_feature" | "set_feature" | "output") {
+        if !matches!(op, "input" | "get_feature" | "set_feature" | "output" | "output_interrupt" | "arm_input") {
             continue;
         }
         if op == "input"
@@ -249,7 +265,7 @@ pub(crate) fn wizard_read<B: HidBackend>(mut backend: B, profile: &DeviceProfile
         }
         let hex = if event["ok"] != true {
             Value::Null
-        } else if op == "output" {
+        } else if matches!(op, "output" | "output_interrupt") {
             event["prepared_buffer_hex"].clone()
         } else if op == "set_feature" {
             let mut bytes = crate::protocol::parse_hex(&profile.request.bytes_hex).unwrap_or_default();
@@ -287,7 +303,9 @@ pub(crate) fn freshness_check(readings: &[Reading], wire: &[Value], baseline: Op
             .is_some_and(|(a, b)| a.abs_diff(b) <= 2);
     let writes = wire
         .iter()
-        .filter(|event| matches!(event["operation"].as_str(), Some("set_feature" | "output")) && event["ok"] == true)
+        .filter(|event| {
+            matches!(event["operation"].as_str(), Some("set_feature" | "output" | "output_interrupt")) && event["ok"] == true
+        })
         .count();
     let raw = |reading: &Reading| {
         reading
@@ -377,8 +395,16 @@ fn candidate_attempt<B: HidBackend>(backend: B, interface: &HidInterface, mut pr
         "interpretation":"解码结果与设备数据新鲜度分开；新鲜度未证实时不标记 candidate_read、不自动添加。对照不相等也不能证明实时采样。"})
 }
 
+// Explicit raw diagnostic options override the candidate only for this capture.
+// Extra input collections require all reads to be armed before sending.
+fn raw_output_settings<'a>(options: &'a AnalyzeOptions, profile: &'a DeviceProfile) -> (&'a str, bool) {
+    let method = options.output_method.as_deref().unwrap_or(&profile.request.output_method);
+    let arm = options.output_method.is_some() || !options.input_interface_ids.is_empty() || profile.request.input_before_output;
+    (method, arm)
+}
+
 /// Unknown battery offsets do not require fake decoding just to obtain bytes.
-fn raw_attempt<B: HidBackend>(backend: B, interface: &HidInterface, profile: DeviceProfile, source: Value) -> Value {
+fn raw_attempt<B: HidBackend>(backend: B, interface: &HidInterface, profile: &DeviceProfile, source: Value) -> Value {
     let trace = Trace::default();
     let mut scoped =
         ScopedBackend { inner: backend, interface: interface.clone(), profile: profile.clone(), trace: Arc::clone(&trace) };
@@ -391,19 +417,12 @@ fn raw_attempt<B: HidBackend>(backend: B, interface: &HidInterface, profile: Dev
         let input = matches!(request.read.as_str(), "input" | "both");
         let mut device = scoped.open(interface, OpenOptions { write: request.write != "none" || feature, read: input })?;
         let payload = crate::protocol::parse_hex(&request.bytes_hex)?;
-        let sent = match request.write.as_str() {
-            "feature" => device.set_feature(&payload)?,
-            "output" => device.write_output(&payload)?,
-            _ => true,
-        };
-        if !sent {
-            return Err(BatteryTrayError::Hid("查询发送失败，见 wire_trace 原始错误码".to_owned()));
-        }
+        crate::battery::begin_exchange(profile, &mut *device, &payload).map_err(BatteryTrayError::Hid)?;
         if request.write != "none" {
             std::thread::sleep(Duration::from_millis(u64::from(request.settle_ms.min(200))))
         }
         if feature {
-            let (id, _) = crate::battery::feature_selector(&profile);
+            let (id, _) = crate::battery::feature_selector(profile);
             let _response = device.get_feature((request.read_len > 0).then_some(usize::from(request.read_len)), id)?;
         }
         if input {
@@ -790,7 +809,7 @@ fn analyze_inner(options: &AnalyzeOptions) -> Value {
         summary["passive"] = collect_passive(interface, &ids, deadline, options);
         sharing_conflict |= contains_code(&summary["passive"], &[32, 33]);
         if options.raw_only && manual_path == Some(interface.path.as_str()) {
-            if let Some(profile) = manual.as_ref().cloned() {
+            if let Some(profile) = manual.as_ref() {
                 let payload = crate::protocol::parse_hex(&profile.request.bytes_hex).unwrap_or_default();
                 let mut declared = match profile.request.write.as_str() {
                     "feature" => payload.first().is_some_and(|id| ids.feature.contains(id)),
@@ -798,12 +817,13 @@ fn analyze_inner(options: &AnalyzeOptions) -> Value {
                     _ => true,
                 };
                 if matches!(profile.request.read.as_str(), "feature" | "both") {
-                    let (id, _) = crate::battery::feature_selector(&profile);
+                    let (id, _) = crate::battery::feature_selector(profile);
                     declared &= ids.feature.contains(&id);
                 }
                 if interface.usage_page < 0xFF00 || !declared {
                     summary["raw_error"] = "原始私有传输只允许厂商集合和已声明的发送 Report ID".into();
                 } else if !sharing_conflict && Instant::now() < deadline {
+                    let (method, arm) = raw_output_settings(options, profile);
                     let mut attempt = if options.output_method.is_some() || !options.input_interface_ids.is_empty() {
                         let inputs = options
                             .input_interface_ids
@@ -819,8 +839,8 @@ fn analyze_inner(options: &AnalyzeOptions) -> Value {
                             Ok(inputs) => crate::platform::hid::diagnostic_exchange(
                                 interface,
                                 &inputs,
-                                &profile,
-                                options.output_method.as_deref() == Some("interrupt"),
+                                profile,
+                                method == "interrupt",
                                 options.listen_ms,
                             ),
                             Err(error) => {
@@ -835,6 +855,10 @@ fn analyze_inner(options: &AnalyzeOptions) -> Value {
                             json!({"recipe":"agent_raw_query","evidence":options.evidence,"source_verified_by_tool":false}),
                         )
                     };
+                    if profile.request.write == "output" {
+                        attempt["output_method"] = method.into();
+                        attempt["input_before_output"] = arm.into();
+                    }
                     attempt["source"] =
                         json!({"recipe":"agent_raw_query","evidence":options.evidence,"source_verified_by_tool":false});
                     attempt["interface_id"] = summary["interface_id"].clone();
@@ -1102,6 +1126,9 @@ fn process_names() -> Result<Vec<Value>> {
 }
 
 #[cfg(test)]
+mod omni_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1342,7 +1369,7 @@ mod tests {
         let (interface, mut profile, backend) = fixture();
         profile.response.battery_offset = -1;
         let writes = Arc::clone(&backend.writes);
-        let report = raw_attempt(backend, &interface, profile, json!({"recipe":"fixture raw"}));
+        let report = raw_attempt(backend, &interface, &profile, json!({"recipe":"fixture raw"}));
         assert_eq!(report["raw_only"], true);
         assert_eq!(report["candidate_read"], false);
         assert!(report.get("protocol").is_none());

@@ -1,0 +1,61 @@
+{
+  "protocol": "hid_output_input",
+  "match": {
+    "vid": 2821,
+    "pid": 6862,
+    "usage_page": 65281,
+    "usage": 1,
+    "interface_number": 2,
+    "product_contains": "",
+    "input_len": 64,
+    "output_len": 64,
+    "feature_len": 0
+  },
+  "request": {
+    "bytes_hex": "03 12 07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+    "settle_ms": 50,
+    "timeout_ms": 1000,
+    "feature_len": 0,
+    "read_len": 0,
+    "write": "output",
+    "read": "input",
+    "output_method": "interrupt",
+    "input_before_output": true,
+    "attempts": 1,
+    "interval_ms": 0,
+    "read_report_id": null,
+    "device_index": null
+  },
+  "response": {
+    "battery_offset": 5,
+    "battery_bytes": 1,
+    "battery_endian": "le",
+    "battery_mask": 0,
+    "battery_shift": 0,
+    "battery_scale": 1,
+    "battery_adjust": 0,
+    "battery_round": "round",
+    "match_bytes": [
+      {
+        "offset": 1,
+        "mask": 255,
+        "value": 18
+      },
+      {
+        "offset": 2,
+        "mask": 255,
+        "value": 7
+      }
+    ],
+    "busy_bytes": [],
+    "offline_bytes": [],
+    "valid_offset": -1,
+    "valid_equals": -1,
+    "online_offset": -1,
+    "online_equals": -1,
+    "charging_offset": -1,
+    "charging_mask": 0,
+    "charging_equals": 0,
+    "report_id": 3
+  }
+}

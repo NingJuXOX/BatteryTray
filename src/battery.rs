@@ -103,6 +103,14 @@ pub struct OpenOptions {
 
 /// Abstract HID report device used by protocol code and fake-device tests.
 pub trait HidDevice: Send {
+    /// Arms input before a query; unsupported backends fail explicitly.
+    fn prepare_input(&mut self) -> Result<()> {
+        Err(crate::error::BatteryTrayError::Invalid("prearm unsupported".into()))
+    }
+    /// Explicit interrupt output without transport fallback.
+    fn write_interrupt(&mut self, _data: &[u8]) -> Result<bool> {
+        Err(crate::error::BatteryTrayError::Invalid("interrupt unsupported".into()))
+    }
     /// Sends a feature report.
     fn set_feature(&mut self, data: &[u8]) -> Result<bool>;
     /// Reads a feature report, including its report ID.
@@ -222,6 +230,14 @@ impl TrackedDevice {
 }
 
 impl HidDevice for TrackedDevice {
+    fn prepare_input(&mut self) -> Result<()> {
+        let result = self.inner.prepare_input();
+        self.record(result)
+    }
+    fn write_interrupt(&mut self, data: &[u8]) -> Result<bool> {
+        let result = self.inner.write_interrupt(data);
+        self.record(result)
+    }
     fn set_feature(&mut self, data: &[u8]) -> Result<bool> {
         let result = self.inner.set_feature(data);
         self.record(result)
@@ -588,17 +604,23 @@ impl<B: HidBackend> BatteryReader<B> {
         let reads_feature = matches!(read_mode, "feature" | "both");
         let reads_input = matches!(read_mode, "input" | "both");
         let options = OpenOptions { write: write_mode != "none" || reads_feature, read: reads_input };
-        let mut device = match self.open_interface(interface, options) {
-            Ok(device) => device,
-            Err(error) => return Reading::new(profile, None, ReadingStatus::Error, format!("无法打开控制接口（{error}）")),
-        };
         let attempts = crate::profiles::exchange_attempts(profile);
         let mut used = 0;
+        let mut reusable = None;
         loop {
             if used > 0 && request.interval_ms > 0 {
                 std::thread::sleep(Duration::from_millis(u64::from(request.interval_ms)));
             }
             used += 1;
+            let mut device = match reusable.take().map_or_else(|| self.open_interface(interface, options), Ok) {
+                Ok(device) => device,
+                Err(error) => {
+                    let mut reading =
+                        transfer_error(profile, error.win32_code().unwrap_or(0), format!("无法打开控制接口（{error}）"));
+                    reading.detail.insert("attempts_used".into(), used.into());
+                    return reading;
+                }
+            };
             let mut result = Self::exchange_once(profile, interface, &mut *device, &payload);
             result.detail.insert("attempts_used".into(), used.into());
             let code = result.detail.get("win32_code").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -611,24 +633,21 @@ impl<B: HidBackend> BatteryReader<B> {
             if !retry || used >= attempts {
                 return result;
             }
+            // Drop a prearmed handle before the next round, even after a failed
+            // write. Windows cancels outstanding I/O on Drop. The same interface
+            // stays locked and the next attempt cannot consume the old read.
+            if !request.input_before_output {
+                reusable = Some(device);
+            }
         }
     }
 
     fn exchange_once(profile: &DeviceProfile, interface: &HidInterface, device: &mut dyn HidDevice, payload: &[u8]) -> Reading {
         let (write, read) = crate::profiles::transfer_modes(profile);
+        if let Err(message) = begin_exchange(profile, device, payload) {
+            return transfer_error(profile, device.last_error(), message);
+        }
         if write != "none" {
-            let (label, sent) = if write == "feature" {
-                ("Feature", device.set_feature(payload))
-            } else {
-                ("Output", device.write_output(payload))
-            };
-            if !matches!(sent, Ok(true)) {
-                let message = match sent {
-                    Err(error) => format!("{label} 写入失败：{error}"),
-                    _ => format!("{label} 写入失败"),
-                };
-                return transfer_error(profile, device.last_error(), message);
-            }
             std::thread::sleep(Duration::from_millis(u64::from(profile.request.settle_ms)));
         }
         if read == "input" {
@@ -718,6 +737,30 @@ impl<B: HidBackend> BatteryReader<B> {
         });
         reading.detail.insert("ignored_reports".to_owned(), ignored.into());
         reading
+    }
+}
+
+/// Single-collection raw capture and decoded reads use exactly the same send sequence.
+pub(crate) fn begin_exchange(
+    profile: &DeviceProfile,
+    device: &mut dyn HidDevice,
+    payload: &[u8],
+) -> std::result::Result<(), String> {
+    let (write, _) = crate::profiles::transfer_modes(profile);
+    if profile.request.input_before_output {
+        device.prepare_input().map_err(|error| format!("Input 预监听失败：{error}"))?;
+    }
+    let (label, sent) = match write {
+        "none" => return Ok(()),
+        "feature" => ("Feature", device.set_feature(payload)),
+        "output" if profile.request.output_method == "interrupt" => ("Output (WriteFile)", device.write_interrupt(payload)),
+        "output" if profile.request.output_method == "control" => ("Output", device.write_output(payload)),
+        _ => return Err("request.write 或 output_method 无效".into()),
+    };
+    match sent {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("{label} 写入失败")),
+        Err(error) => Err(format!("{label} 写入失败：{error}")),
     }
 }
 
@@ -1223,6 +1266,49 @@ mod tests {
         fn duplicate(&self) -> Self {
             Self { state: Arc::clone(&self.state) }
         }
+    }
+
+    #[test]
+    fn interrupt_query_arms_input_before_output_and_filters_identity() {
+        struct Ordered {
+            calls: Vec<&'static str>,
+            reports: std::collections::VecDeque<Vec<u8>>,
+        }
+        impl HidDevice for Ordered {
+            fn prepare_input(&mut self) -> Result<()> {
+                self.calls.push("arm");
+                Ok(())
+            }
+            fn write_interrupt(&mut self, _: &[u8]) -> Result<bool> {
+                self.calls.push("interrupt");
+                Ok(true)
+            }
+            fn write_output(&mut self, _: &[u8]) -> Result<bool> {
+                unreachable!()
+            }
+            fn set_feature(&mut self, _: &[u8]) -> Result<bool> {
+                unreachable!()
+            }
+            fn get_feature(&mut self, _: Option<usize>, _: u8) -> Result<Option<Vec<u8>>> {
+                unreachable!()
+            }
+            fn read_input(&mut self, _: u32) -> Result<Option<Vec<u8>>> {
+                self.calls.push("read");
+                Ok(self.reports.pop_front())
+            }
+        }
+        let mut profile = event_test_profile();
+        profile.protocol = "hid_exchange".into();
+        profile.request.write = "output".into();
+        profile.request.read = "input".into();
+        profile.request.output_method = "interrupt".into();
+        profile.request.input_before_output = true;
+        profile.request.bytes_hex = "00 30".into();
+        profile.response.report_id = 0;
+        let mut device = Ordered { calls: vec![], reports: [vec![1, 0, 0, 99, 0, 0], vec![0, 0, 0, 73, 0, 0]].into() };
+        let result = BatteryReader::<ScriptedBackend>::exchange_once(&profile, &test_interface(), &mut device, &[0, 48]);
+        assert_eq!(result.percent, Some(73));
+        assert_eq!(device.calls, ["arm", "interrupt", "read", "read"]);
     }
 
     fn event_test_profile() -> DeviceProfile {

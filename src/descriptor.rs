@@ -133,6 +133,8 @@ pub fn profile_from_standard_battery(
         feature_len: interface.feature_len,
     };
     profile.request = RequestConfig {
+        output_method: "control".into(),
+        input_before_output: false,
         bytes_hex: String::new(),
         settle_ms: 20,
         timeout_ms: 1000,

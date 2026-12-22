@@ -27,65 +27,16 @@ impl Channel for NativeChannel {
         self.device.last_error
     }
     fn arm(&mut self) -> Result<Option<Vec<u8>>> {
-        let d = &mut self.device;
-        if d.pending.is_some() {
-            return Err(BatteryTrayError::Invalid("输入已经挂起".into()));
-        }
-        let mut pending = PendingRead::new(d.event, usize::from(d.interface.input_len));
-        let mut count = 0;
-        // SAFETY: the event and read handle belong to d. The heap buffers are
-        // retained in d.pending until completion; d's Drop cancels and drains.
-        let result = unsafe {
-            ResetEvent(d.event).and_then(|_| {
-                ReadFile(d.read_handle, Some(&mut pending.buffer), Some(&mut count), Some(&mut *pending.overlapped))
-            })
-        };
-        if result.is_ok() {
-            pending.buffer.truncate(count as usize);
-            return Ok(Some(pending.buffer));
-        }
-        // SAFETY: capture the error immediately after the native operation.
-        let code = unsafe { GetLastError() };
-        if code == ERROR_IO_PENDING {
-            d.pending = Some(pending);
-            return Ok(None);
-        }
-        d.last_error = code.0;
-        Err(hid_error("prearm ReadFile"))
+        self.device.arm_query_input()
     }
     fn poll(&mut self) -> Result<Option<Vec<u8>>> {
-        let d = &mut self.device;
-        let Some(pending) = d.pending.take() else {
-            return Ok(None);
-        };
-        // SAFETY: the event belongs to the outstanding read; no wait here.
-        let status = unsafe { WaitForSingleObject(d.event, 0) };
-        if status != WAIT_OBJECT_0 {
-            d.pending = Some(pending);
-            if status.0 != 258 {
-                d.remember_error();
-                return Err(hid_error("input WaitForSingleObject"));
-            }
-            return Ok(None);
-        }
-        let mut count = 0;
-        // SAFETY: the event signalled; pending and count outlive this call.
-        if unsafe { GetOverlappedResult(d.read_handle, &*pending.overlapped, &mut count, false) }.is_err() {
-            d.remember_error();
-            return Err(hid_error("input GetOverlappedResult"));
-        }
-        let mut bytes = pending.buffer;
-        bytes.truncate(count as usize);
-        Ok(Some(bytes))
+        self.device.poll_query_input(0)
     }
     fn send(&mut self, bytes: &[u8], interrupt: bool) -> Result<bool> {
         if !interrupt {
             return self.device.write_output(bytes);
         }
-        self.device.last_error = 0;
-        let mut prepared =
-            output_report_buffer(bytes, self.device.interface.output_len).inspect_err(|_| self.device.last_error = 87)?;
-        Ok(self.device.transfer(TransferKind::Interrupt, 0, &mut prepared).is_some())
+        self.device.write_interrupt(bytes)
     }
 }
 
@@ -376,13 +327,17 @@ mod tests {
             event: HANDLE::default(),
             last_error: 0,
             bounded_only: true,
+            prearmed: false,
             pending: None,
             pending_transfer: None,
         };
         // SAFETY: private unnamed event, owned and closed by device.
         device.transfer_event =
             unsafe { CreateEventW(None, true, false, None) }.map_err(|e| BatteryTrayError::Hid(e.to_string()))?;
-        assert_eq!(device.transfer(TransferKind::Interrupt, 0, &mut [0; 64]), Some(64));
+        assert!(device.write_interrupt(&[3, 0x12, 7])?);
+        assert_eq!(device.last_error(), 0);
+        assert!(device.write_interrupt(&[0; 65]).is_err());
+        assert_eq!(device.last_error(), 87);
         Ok(())
     }
 }

@@ -655,7 +655,14 @@ pub(crate) fn protocol_probe_result(
     } else if let (Some("no_response"), Some(id)) = (failure, selector) {
         format!("GetFeature 请求 Report ID 0x{id:02X} 未收到响应。请核对接口、声明的 Feature ID、request.read_report_id 和 read_len，不要遍历 ID。")
     } else if reading.detail.get("win32_code").and_then(Value::as_u64) == Some(31) {
-        "Win32 31 是本轮传输的通用失败，不能证明独占或休眠。保留完整候选和 --analyze 报告，核对 Output 路径、接口、Report ID 和补零后的长度；不要删除身份校验或盲目修改偏移。".to_owned()
+        let mut hint = "Win32 31 是本轮传输的通用失败，不能证明独占或休眠。保留完整候选和 --analyze 报告，核对 Output 路径、接口、Report ID 和补零后的长度；不要删除身份校验或盲目修改偏移。".to_owned();
+        if crate::profiles::transfer_modes(profile) == ("output", "input")
+            && profile.protocol != "logitech_hidpp"
+            && profile.request.output_method == "control"
+        {
+            hint.push_str(crate::profiles::OUTPUT_GUIDANCE);
+        }
+        hint
     } else if reading.message.contains("本地拒绝") {
         "本轮在本地长度校验时被拒绝，尚未执行设备传输。按接口完整长度修正报文；不要归因为设备占用或休眠。".to_owned()
     } else {
@@ -1155,6 +1162,7 @@ fn print_help() {
     );
     println!("不指定目标仅枚举；指定后自动尝试已知只读路径，生成 JSON 和 Markdown。ok 表示报告生成，不代表电量验证成功。");
     println!("原始证据：--feature-id N 只读已声明 Feature；--listen-ms 50..5000 延长厂商 Input 监听；--protocol query.json --raw-only 只采有依据的交换，不解码电量。");
+    println!("单集合协议使用 request.output_method=control/interrupt 和布尔值 request.input_before_output（仅 Output→Input）。--raw-only 的 --output-method 仅覆盖本轮并先挂 Input，交付前将实测参数写回候选 JSON 并用 --try-protocol 验证。");
     println!("多集合原始诊断：--raw-only --protocol query.json --evidence source.json --output-method interrupt --input-interface-ids 事件集合ID；仅同一物理USB的厂商集合，先挂输入再发一次。control为IOCTL，interrupt为有超时WriteFile，不自动切换。");
     println!("报告必须写入新的 .json 文件；默认在 APPDATA/BatteryTray/diagnostics。无终端回显时等待进程退出后读报告。");
     println!(
@@ -1452,6 +1460,27 @@ mod tests {
         assert!(excerpt.contains("截断"));
         assert!(excerpt.contains("open failed"));
         assert_eq!(excerpt.matches("AB").count(), 128);
+    }
+
+    #[test]
+    fn interrupt_probe_validates_types_before_confirmation_and_never_writes_config() {
+        let candidate = json!({
+            "protocol":"hid_output_input",
+            "match":{"vid":2821,"pid":6862,"usage_page":65281,"usage":1,"interface_number":2,"input_len":64,"output_len":64},
+            "request":{"bytes_hex":"03 12 07","output_method":"interrupt","input_before_output":true},
+            "response":{"battery_offset":5,"report_id":3,"match_bytes":[{"offset":1,"value":18,"mask":255},{"offset":2,"value":7,"mask":255}]}
+        });
+        let blocked = try_protocol_json(&candidate.to_string(), Some(30), false);
+        assert_eq!(blocked["error"], "私有写报文尚未确认");
+        assert_eq!(blocked["wrote_config"], false);
+        for (key, wrong) in [("input_before_output", json!("true")), ("output_method", json!(1))] {
+            let mut invalid = candidate.clone();
+            invalid["request"][key] = wrong;
+            let rejected = try_protocol_json(&invalid.to_string(), Some(30), false);
+            assert!(rejected["error"].as_str().is_some_and(|error| error.contains(key)));
+            assert_eq!(rejected["wrote_config"], false);
+            assert_eq!(rejected["protocol_ok"], false);
+        }
     }
 
     #[test]

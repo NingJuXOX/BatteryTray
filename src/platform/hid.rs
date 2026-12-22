@@ -615,6 +615,7 @@ struct WindowsHidDevice {
     last_error: u32,
     bounded_only: bool,
     pending: Option<PendingRead>,
+    prearmed: bool,
     pending_transfer: Option<PendingTransfer>,
 }
 
@@ -636,6 +637,7 @@ impl WindowsHidDevice {
             last_error: 0,
             bounded_only: false,
             pending: None,
+            prearmed: false,
             pending_transfer: None,
         };
         if options.write {
@@ -883,14 +885,7 @@ impl Drop for WindowsHidDevice {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take() {
             if !self.read_handle.is_invalid() && !self.event.is_invalid() {
-                // SAFETY: cancels only the operation this device started.
-                let cancelled = unsafe { CancelIoEx(self.read_handle, Some(&*pending.overlapped)) };
-                if let Err(error) = cancelled {
-                    crate::diag_err!("关闭时取消 HID 读请求失败：{error}");
-                }
-                // SAFETY: bounded wait so shutdown cannot hang on a stuck driver.
-                let status = unsafe { WaitForSingleObject(self.event, CANCEL_GRACE_MS) };
-                if status != WAIT_OBJECT_0 {
+                if let Some(pending) = self.abandon(pending) {
                     // The kernel may still write into these buffers. Leaking
                     // them is the only alternative to a use-after-free.
                     crate::diag_warn!("HID 读请求在关闭时仍未完成，保留缓冲区以避免悬垂写入");
@@ -927,7 +922,85 @@ fn feature_response(mut buffer: Vec<u8>, returned: u32) -> Option<Vec<u8>> {
     (!buffer.is_empty()).then_some(buffer)
 }
 
+impl WindowsHidDevice {
+    fn arm_query_input(&mut self) -> Result<Option<Vec<u8>>> {
+        let d = self;
+        if d.pending.is_some() {
+            return Err(BatteryTrayError::Invalid("输入已经挂起".into()));
+        }
+        let mut pending = PendingRead::new(d.event, usize::from(d.interface.input_len));
+        let mut count = 0;
+        // SAFETY: the event and read handle belong to d. The heap buffers are
+        // retained in d.pending until completion; d's Drop cancels and drains.
+        let result = unsafe {
+            ResetEvent(d.event).and_then(|_| {
+                ReadFile(d.read_handle, Some(&mut pending.buffer), Some(&mut count), Some(&mut *pending.overlapped))
+            })
+        };
+        if result.is_ok() {
+            pending.buffer.truncate(count as usize);
+            return Ok(Some(pending.buffer));
+        }
+        // SAFETY: capture the error immediately after the native operation.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_IO_PENDING {
+            d.pending = Some(pending);
+            return Ok(None);
+        }
+        d.last_error = code.0;
+        Err(hid_error("prearm ReadFile"))
+    }
+    fn poll_query_input(&mut self, timeout_ms: u32) -> Result<Option<Vec<u8>>> {
+        let d = self;
+        let Some(pending) = d.pending.take() else {
+            return Ok(None);
+        };
+        // SAFETY: the event belongs to the outstanding read. Diagnostics poll with zero timeout.
+        let status = unsafe { WaitForSingleObject(d.event, timeout_ms) };
+        if status != WAIT_OBJECT_0 {
+            d.pending = Some(pending);
+            if status.0 != 258 {
+                d.remember_error();
+                return Err(hid_error("input WaitForSingleObject"));
+            }
+            return Ok(None);
+        }
+        let mut count = 0;
+        // SAFETY: the event signalled; pending and count outlive this call.
+        if unsafe { GetOverlappedResult(d.read_handle, &*pending.overlapped, &mut count, false) }.is_err() {
+            d.remember_error();
+            return Err(hid_error("input GetOverlappedResult"));
+        }
+        let mut bytes = pending.buffer;
+        bytes.truncate(count as usize);
+        Ok(Some(bytes))
+    }
+}
 impl HidDevice for WindowsHidDevice {
+    fn prepare_input(&mut self) -> Result<()> {
+        self.last_error = 0;
+        self.prearmed = false;
+        for _ in 0..8 {
+            if self.arm_query_input()?.is_none() {
+                self.prearmed = true;
+                return Ok(());
+            }
+        }
+        Err(BatteryTrayError::Hid("发送前输入队列持续有包；未发送".into()))
+    }
+    fn write_interrupt(&mut self, data: &[u8]) -> Result<bool> {
+        self.last_error = 0;
+        if !self.can_transfer() {
+            self.last_error = 50;
+            return Err(BatteryTrayError::HidOperation {
+                operation: "bounded_overlapped_open".into(),
+                code: self.last_error,
+                message: "无法建立有超时的 WriteFile 句柄，未发送".into(),
+            });
+        }
+        let mut buffer = output_report_buffer(data, self.interface.output_len).inspect_err(|_| self.last_error = 87)?;
+        Ok(self.transfer(TransferKind::Interrupt, 0, &mut buffer).is_some())
+    }
     fn set_feature(&mut self, data: &[u8]) -> Result<bool> {
         self.last_error = 0;
         let size = if self.interface.feature_len > 0 {
@@ -1017,6 +1090,14 @@ impl HidDevice for WindowsHidDevice {
     }
 
     fn read_input(&mut self, timeout_ms: u32) -> Result<Option<Vec<u8>>> {
+        if self.prearmed {
+            self.last_error = 0;
+            let result = self.poll_query_input(timeout_ms);
+            if self.pending.is_none() {
+                self.prearmed = false;
+            }
+            return result;
+        }
         self.last_error = 0;
         if self.read_handle.is_invalid() || self.event.is_invalid() {
             return Ok(None);

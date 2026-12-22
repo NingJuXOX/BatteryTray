@@ -26,12 +26,18 @@
 
 - 提供 OMNI 配对的鼠标/键盘具体型号、官方显示电量，以及完整候选和来源文件。
 - 核对下游 PID、控制与事件集合、Report ID；接收器 manifest 的 hasPowerInfo=false 不能代替下游设备分析。
-- 当前 Windows 诊断 Output 使用 `DeviceIoControl(IOCTL_HID_SET_OUTPUT_REPORT)`，不会回退无限阻塞的同步 WriteFile。朋友的 Win32 31 出现在此路径；不能据此证明中断 Output 路径也失败。是否需要有超时的 WriteFile 路径，要结合目标型号和后续实机证据评估；本次没有悄悄更换传输方式或自动重发其他命令。
+- 首轮 Windows 诊断 Output 使用 `DeviceIoControl(IOCTL_HID_SET_OUTPUT_REPORT)`，不会回退无限阻塞的同步 WriteFile。朋友的 Win32 31 出现在此路径，不能据此证明中断 Output 路径也失败。
 - Win32 31 是通用失败，不是独占、休眠或报文错误的唯一证据。若需唤醒，只提醒用户手动操作。
 
 本轮修复可重新生成可信的失败结果，但没有宣称已解决 OMNI 电量读取。转发新版单 EXE 后，应使用完整协议和新报告重新验证，保留身份校验，不把现有候选作为已验证配置添加。
 
-后续分析修订号 3 已加入显式的有超时 WriteFile 和跨集合原始接收，仅作用于新的 raw-only 诊断，不自动改托盘的读取方式。朋友的电脑只需新版 EXE 和已有查询/来源数据文件，无需源码、Rust 或开发环境。复测步骤见 [朋友端提示词](omni-friend-retest.txt)；未完成该设备实机验证，也尚未支持把跨集合/WriteFile 方案持久化为托盘协议。
+## 后续单集合 WriteFile 复测
+
+[OMNI 鼠标候选 JSON](../tests/fixtures/rog-omni-mouse.json) 供这台接收器配对的鼠标复测，须用支持传输字段的新版程序。充电判定保持关闭，尚未在该设备上验证新版向导。请勿直接套用于其他下游型号或键盘。
+
+[第二次分享](https://workbuddy.link/p/Ajg9f3FK4xOEwMC6s1gMMZ?shareId=a285cb83-ff38-47c5-a3fd-a7ac95dd5da1) 报告 MI 2、FF01、ID 3 通过中断发送收到 `03 12 07 00 00 1E 02 14 B2 0E …`。完整偏移 5 的 0x1E 为 30%。分享中的最终 JSON 遗漏了成功时使用的传输方式，旧程序也只在原始诊断中支持显式 WriteFile。截图本身没有该次向导的 Win32 原码。
+
+当前版本的单集合协议支持保存 `request.output_method="interrupt"` 和 `request.input_before_output=true`，旧 JSON 仍默认走 control。回归测试按已知前缀补零模拟该响应，验证身份过滤、超时及写失败重试、保存重载和托盘读取。尚需用新版 EXE 在目标设备核对最终 JSON，详见[朋友端提示词](omni-friend-retest.txt)。跨集合接收仅用于诊断。
 
 ## 修复后验证
 

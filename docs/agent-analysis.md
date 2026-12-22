@@ -6,6 +6,23 @@
 
 把新的 `BattleTray.exe` 发给朋友，在「接入」选择设备并复制提示词给 Agent 即可。提示词要求先通过此 EXE 诊断；所有实际 HID 查询也必须由它执行。失败后把本轮 `.json` 和 `.json.md` 两份报告一起发回来，暂时不关驱动、不改服务或提权。
 
+## 普通协议的 Output 传输
+
+普通自定义 Output 协议可在 `request` 内指定两个字段。旧 JSON 省略时沿用 `"output_method": "control"` 和 `"input_before_output": false`，不会根据 Win32 31 自动改用中断传输。外部协议中方法必须是字符串，预监听必须是 JSON 布尔值。
+
+若有目标型号官方只读依据，且实测在同一集合通过 `--raw-only --output-method interrupt` 取得匹配响应，将以下两项合入原有 `request`，保留查询、接口和身份校验。
+
+```json
+{
+  "output_method": "interrupt",
+  "input_before_output": true
+}
+```
+
+- `interrupt` 使用有超时的重叠 WriteFile。预监听仅适用于 Output→Input，发送前丢弃已排队的旧报告，连续取到 8 个则停止发送。原有重试策略仍生效，预监听重试会在同一接口锁下先关闭上轮句柄，再打开新句柄。
+- 普通单集合原始采包、候选分析、`--try-protocol`、接入试读和托盘读取都使用 JSON 指定的发送方式。单独的 CLI 选项只影响本轮原始诊断。将成功条件写回最终 JSON 后，核实来源和只读用途，用同一份文件执行 `--try-protocol 候选.json --protocol-exit --confirm-query`，有参考电量时加 `--expect`。通过解码后仍需核对实际电量及在线状态。
+- 纠错提示词的 `trial.wire` 保留 `arm_input`、`output_interrupt` 或 `output` 的顺序、结果和 Win32 码。预监听失败时没有发送，写入失败时不把准备的字节标为已发送。仅保留符合原有隐私过滤条件的响应。
+
 ## 命令
 
 以下以当前目录中的 `BattleTray.exe` 为例。终端没有回显不代表失败；这是 Windows GUI 子系统程序，调用方必须等待进程退出，然后读报告。PowerShell 可以用 `Start-Process -Wait` 等待。
@@ -135,11 +152,11 @@ BattleTray.exe --analyze --vid 0x0B05 --pid 0x1ACE --interface-id 控制集合ID
 ```
 
 - `--output-method interrupt`：重叠 WriteFile；单次写超时 2 秒，短写报错；复用现有 CancelIoEx、取消等待与缓冲区保留机制，避免超时后的悬垂访问。
-- `--output-method control`：原有 IOCTL 路径。两者都只在显式新原始诊断中使用，不自动切换或重发。省略这些新参数时，现有查询和托盘行为保持原样。
+- `--output-method control` 使用 IOCTL。显式 `--output-method` 优先于 JSON，仅对本轮原始诊断有效。指定该选项或额外输入集合都会先挂 Input。只指定额外集合时沿用 JSON 的发送方式。原始报告的尝试项记录本轮选定的 `output_method` 和 `input_before_output`。
 - `--input-interface-ids`：逗号分隔，最多 3 个额外厂商 Input 集合，控制集合自身始终监听。要求相同 VID/PID、相同可证明的物理 USB 父设备，拒绝重复、失效或跨设备 ID。不会采集普通键鼠集合。
 - 新参数仅接受有目标的 `--raw-only --protocol` 单轮 Output→Input 查询；私有查询仍需来源 evidence。
 - 获取所有接口锁并打开后，先排空有界的输入队列、挂起各集合的 ReadFile，再发送一次。每个原始包标注接口和 before_send/after_send；发送前收到的数据不能作为这次查询响应。保留未匹配的厂商包，供后续核对路由。队列持续繁忙时停止，不盲目发送。
-- 报告记录 `matched_response_seen`，但始终 `candidate_read=false`，不输出可导入协议。该能力用于诊断和取证，尚未把跨集合/WriteFile 写进持久设备配置。
+- 显式对照报告记录 `matched_response_seen`，但始终 `candidate_read=false`，不输出可导入协议。单集合 WriteFile 可持久化。若匹配响应仅出现在其他输入集合，普通协议仍无法复现，不得作为可用协议交付。
 - WebHID 的一个逻辑设备可对应 Windows 多个集合句柄；应按实际声明的 Report ID 选择物理集合，不将 JS 中复用的 controlDevice 对象直接等同于唯一 Windows 路径。
 
 验证覆盖了先挂所有输入再发送、跨集合响应、错误身份与发送前数据、挂输入失败不发送、写失败不切路径，以及通过 Windows NUL 句柄实际调用重叠 WriteFile（不触碰外设）。本机没有 OMNI，仍须朋友实测，不宣称此型号已读通。

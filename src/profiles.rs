@@ -99,6 +99,10 @@ impl Default for MatchConfig {
 /// Request bytes and timing for a device protocol.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct RequestConfig {
+    /// Output transport: control or interrupt.
+    pub output_method: String,
+    /// Arm Input before sending an Output query.
+    pub input_before_output: bool,
     /// Full request report in hexadecimal, including report ID.
     pub bytes_hex: String,
     /// Delay between write and read.
@@ -135,6 +139,8 @@ pub struct RequestConfig {
 impl Default for RequestConfig {
     fn default() -> Self {
         Self {
+            output_method: "control".into(),
+            input_before_output: false,
             bytes_hex: String::new(),
             settle_ms: 20,
             timeout_ms: 1000,
@@ -476,6 +482,8 @@ fn optional_query_id(data: &Map<String, Value>, key: &str) -> Option<i32> {
 
 fn normalize_request(data: &Map<String, Value>) -> RequestConfig {
     RequestConfig {
+        output_method: text(data, "output_method", "control"),
+        input_before_output: boolean(data, "input_before_output", false),
         bytes_hex: text(data, "bytes_hex", ""),
         settle_ms: integer(data, "settle_ms", 20, 0, 5000) as u32,
         timeout_ms: integer(data, "timeout_ms", 1000, 50, 10000) as u32,
@@ -789,6 +797,17 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
             errors.push(format!("{name} 的图标无法读取：{error}"));
         }
     }
+    if !["control", "interrupt"].contains(&profile.request.output_method.as_str()) {
+        errors.push(format!("{name} 的 output_method 无效"));
+    }
+    let (write, read) = transfer_modes(profile);
+    let output = write == "output" && profile.protocol != "logitech_hidpp";
+    if profile.request.output_method == "interrupt" && !output {
+        errors.push(format!("{name} 的 output_method=interrupt 仅支持自定义 Output 查询"));
+    }
+    if profile.request.input_before_output && !(output && read == "input") {
+        errors.push(format!("{name} 的 input_before_output 仅支持 Output→Input"));
+    }
     if profile.request.read_report_id.is_some_and(|id| !(0..=255).contains(&id)) {
         errors.push(format!("{name} 的 read_report_id 必须在 0..=255"));
     }
@@ -847,7 +866,6 @@ pub fn validate_profile(profile: &DeviceProfile) -> Vec<String> {
             errors.push(format!("{name} 的 battery_scale 不能为 0"));
         }
         let offset = last_response_offset(profile);
-        let (_, read) = transfer_modes(profile);
         let feature = if profile.request.read_len > 0 {
             profile.request.read_len
         } else {
@@ -1014,6 +1032,11 @@ pub(crate) fn move_device(store: &ConfigStore, key: &str, target: &str) -> Resul
     })
 }
 
+/// Shared by onboarding and post-trial correction. CLI flags do not persist in JSON.
+pub(crate) const OUTPUT_GUIDANCE: &str = r#"request.output_method 取字符串 "control"（默认 IOCTL）或 "interrupt"（有超时的 WriteFile，仅自定义 Output）。request.input_before_output 取布尔值，默认 false，只有 Output→Input 可用 true，先排空旧包并预监听。程序不根据错误码自动切换。
+Output 遇 Win32 31 时先核对接口、Report ID 和补零长度。只有目标型号官方只读查询有依据时，才可用 --analyze 的 --raw-only --output-method interrupt 配合单轮 hid_exchange、--protocol 和 --evidence 对照同一报文。显式参数仅本轮覆盖 JSON，并先挂 Input。只看发送后身份匹配的响应。若仅其他集合收到响应，普通协议无法复现，停止并说明限制。
+若该单集合对照成功，最终 JSON 必须保留 request.output_method="interrupt" 和 request.input_before_output=true。其他路径也须保留实测发送方式、时序和身份校验。交付前用同一份最终 JSON 执行 --try-protocol，私有查询经用户确认只读用途后加 --confirm-query。未通过时报告失败阶段，不得把采包成功当作协议通过。"#;
+
 /// Builds the device-onboarding prompt copied by the add-device wizard.
 ///
 /// The wizard pastes this into an external model and expects JSON back. It
@@ -1041,6 +1064,7 @@ const AI_PROMPT_TEMPLATE: &str = r##"为 BatteryTray 接入向导生成 Windows 
 明确填写 protocol、match.vid/pid 和响应 battery_offset。MI、usage_page、usage、包长同时匹配，勿混用同 MI 的集合。完整包含 Report ID（无编号为00），WebHID payload 偏移通常加1。Output 短包补零，超长拒绝。
 hid_feature 是 SetFeature→GetFeature，hid_output_input 是 Output→Input，hid_event 监听 Input（可先发 Output）。hid_exchange 的 request.write=none/feature/output，request.read=feature/input/both（先 Feature 后 Input），none 留空 bytes_hex。hid_feature、hid_output_input、hid_exchange 的 attempts 1–5（总次数，默认1，每次重发已配置的查询），settle_ms、interval_ms 0–5000，timeout_ms 50–10000，单轮累计等待≤15000 ms。
 {hidpp}
+{output_guidance}
 request.read_len 和 read_report_id 仅用于 GetFeature，默认接口长度及 response.report_id（未知用0）。Input 按接口长度读取。response.report_id 校验实际 ID。主动查询有命令、子命令或槽位时，按响应证据逐项填 match_bytes（每项含 offset、mask、value），最多32项，全部满足 (响应[offset] & mask)==value，mask 1–255。不能只看 valid_offset 或照抄请求头，通知包也可能落在 0–100。
 match_bytes 仅放固定身份。若有状态码证据，成功码填 valid_offset/valid_equals，忙与离线分别用互斥的 busy_bytes/offline_bytes（同 match_bytes 格式，空数组禁用），先验身份再判状态。勿用状态码替代命令校验。offline_bytes 中一个条件可用 values 数组替换 value 表示任选其一。仅按型号证据用 invalid_raw 数组过滤掩码和移位后的无效原值，勿默认排除 0 或 255。
 电量按 battery_endian 取1或2字节，按 mask（0不掩码）、shift、scale、adjust、battery_round=round/floor 计算。valid/online 为单字节校验，-1关闭。充电判断 (byte & charging_mask) == charging_equals。官方驱动明确同一响应的偏移、掩码和含义时可先启用，标注待用户插拔线复核；或用插拔前后两组响应确认。缺证据设 charging_mask=0，勿套用独立查询偏移。
@@ -1058,6 +1082,7 @@ freshness_verified=false 时 ok 仍为 false，不得绕过。decoded_read、que
     "output_len": 0, "feature_len": 0},
   "request": {"bytes_hex": "", "settle_ms": 50, "timeout_ms": 1000,
     "feature_len": 0, "read_len": 0, "write": "none", "read": "feature",
+    "output_method": "control", "input_before_output": false,
     "attempts": 1, "interval_ms": 0, "read_report_id": null{slot}},
   "response": {"battery_offset": -1, "battery_bytes": 1, "battery_endian": "le",
     "battery_mask": 0, "battery_shift": 0, "battery_scale": 1, "battery_adjust": 0,
@@ -1141,6 +1166,7 @@ pub fn make_ai_prompt_for(profile: &DeviceProfile, evidence: &str, expected_perc
     }
     let logitech = profile.match_.vid == 0x046d;
     AI_PROMPT_TEMPLATE
+        .replace("{output_guidance}", OUTPUT_GUIDANCE)
         .replace("{hidpp}",if logitech{"logitech_hidpp 仅用厂商 Output/Input，bytes_hex 为空，无需静态偏移。HID++ 2.x 动态发现 0x1004/0x1000，device_index=null 自动查找，255 直连或 1–6 槽位，多设备按 detail.device_indices 确认。"}else{""})
         .replace("{slot}",if logitech{r#", "device_index": null"#}else{""})
         .replace("{name}", name)
@@ -1385,6 +1411,24 @@ mod tests {
             "response": {"battery_offset": 1}
         });
         let old = normalize_profile(&legacy, None, None);
+        assert_eq!(old.request.output_method, "control");
+        assert!(!old.request.input_before_output);
+        let mut explicit = raw.clone();
+        explicit["request"]["output_method"] = "interrupt".into();
+        explicit["request"]["input_before_output"] = true.into();
+        explicit["request"]["read"] = "input".into();
+        let profile = normalize_profile(&explicit, None, None);
+        let exported = serde_json::to_value(&profile).unwrap_or_default();
+        assert_eq!(exported["request"]["output_method"], "interrupt");
+        assert_eq!(exported["request"]["input_before_output"], true);
+        explicit["request"]["output_method"] = "automatic".into();
+        assert!(validate_profile(&normalize_profile(&explicit, None, None))
+            .iter()
+            .any(|e| e.contains("output_method")));
+        explicit["request"]["read"] = "feature".into();
+        assert!(validate_profile(&normalize_profile(&explicit, None, None))
+            .iter()
+            .any(|e| e.contains("input_before_output")));
         assert_eq!(old.protocol, "hid_feature");
         assert!(old.request.write.is_empty());
         assert!(old.request.read.is_empty());
@@ -1398,6 +1442,22 @@ mod tests {
             assert!(request.and_then(|section| section.get("write")).is_none());
             assert!(request.and_then(|section| section.get("read")).is_none());
         }
+    }
+
+    #[test]
+    fn onboard_prompt_preserves_tested_output_settings() -> Result<()> {
+        let mut p = sample_profiles()[0].clone();
+        p.match_.vid = 0x0b05;
+        p.match_.pid = 0x1ace;
+        let prompt = make_ai_prompt(&p);
+        assert!(prompt.contains(OUTPUT_GUIDANCE));
+        assert!(prompt.contains("--raw-only --output-method interrupt"));
+        assert!(prompt.contains("同一份最终 JSON 执行 --try-protocol"));
+        let (_, template) = prompt.split_once("【JSON 模板】").ok_or("missing JSON template")?;
+        let parsed: Value = serde_json::from_str(template)?;
+        assert_eq!(parsed["request"]["output_method"], "control");
+        assert_eq!(parsed["request"]["input_before_output"], false);
+        Ok(())
     }
 
     #[test]

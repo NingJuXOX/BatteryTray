@@ -300,6 +300,15 @@ pub(crate) fn check_import(value: &Value) -> std::result::Result<(), String> {
     if value["request"].get("bytes_hex").is_some_and(|v| !v.is_string()) {
         return Err("request.bytes_hex 必须是字符串".into());
     }
+    if value["request"]
+        .get("output_method")
+        .is_some_and(|v| !matches!(v.as_str(), Some("control" | "interrupt")))
+    {
+        return Err("request.output_method 必须为字符串 control 或 interrupt".into());
+    }
+    if value["request"].get("input_before_output").is_some_and(|v| !v.is_boolean()) {
+        return Err("request.input_before_output 必须为布尔值 true 或 false".into());
+    }
     if value["match"]
         .get("product_contains")
         .is_some_and(|v| v.as_str().is_none_or(|s| s.chars().count() > 80))
@@ -357,6 +366,12 @@ mod tests {
             ("settle_ms", json!(-1)),
             ("interval_ms", json!(5001)),
             ("read_report_id", json!(256)),
+            ("output_method", json!(null)),
+            ("output_method", json!(false)),
+            ("output_method", json!("auto")),
+            ("input_before_output", json!("true")),
+            ("input_before_output", json!(1)),
+            ("input_before_output", json!(null)),
         ] {
             let mut v = candidate();
             v["request"][key] = value;
@@ -370,6 +385,20 @@ mod tests {
         v["match"]["usage_page"] = json!("wrong");
         assert!(import_protocol(&seed, &v).is_err());
     }
+    #[test]
+    fn transport_settings_require_an_applicable_query() {
+        let mut p = normalize_profile(&candidate(), None, None);
+        p.request.output_method = "interrupt".into();
+        p.request.input_before_output = true;
+        for protocol in ["hid_feature", "logitech_hidpp", "hid_event", "hid_exchange"] {
+            p.protocol = protocol.into();
+            p.request.bytes_hex.clear();
+            p.request.write = "none".into();
+            let problems = validate_profile(&p).join(" ");
+            assert!(problems.contains("output_method") && problems.contains("input_before_output"), "{protocol}");
+        }
+    }
+
     #[test]
     fn import_keeps_local_identity_and_warns_for_weak_input() -> std::result::Result<(), String> {
         let mut seed = custom_profile("test", "Keep", 5);
