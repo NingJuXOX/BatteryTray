@@ -473,7 +473,6 @@ dependencies = [
 [[package]]
 name = "ningora"
 version = "0.3.0"
-source = "git+https://github.com/NingJuXOX/ningora.git?tag=snapshot-batterytray-1.0.0-8898fa1#8898fa13f126fc0b006f9d029a8c865674e4cb39"
 dependencies = [
  "accesskit",
  "accesskit_windows",

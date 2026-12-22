@@ -4,76 +4,43 @@
 //! product only maps messages back to Shell actions and keeps its own model.
 use super::*;
 use ningora::interact::Visual;
-use ningora::ui::{Align, Justify, View};
+use ningora::prelude::{col, row, Align, Justify, View};
 
-const PROTOCOL_HINT: &str = "操作说明：点提示词复制模板 → 粘贴 AI 返回的 JSON → 试读验证 → 下一步";
-const IDENTITY_H: f32 = 258.0;
-const FOOTER_H: f32 = 36.0;
 const GAP: f32 = 16.0;
 
-fn spacer(height: f32) -> View<UiMessage> {
-    View::column().height(height.max(0.0))
-}
-
 fn footer(items: &[(&str, u32, Role)]) -> View<UiMessage> {
-    let mut row = View::row()
-        .gap(8.0)
-        .height(FOOTER_H)
-        .width_percent(100.0)
-        .justify_content(Justify::Center);
-    for (label, id, role) in items {
-        let width = match label.chars().count() {
-            0..=2 => 72.0,
-            3 => 84.0,
-            4 => 96.0,
-            5 => 116.0,
-            _ => 134.0,
+    let mut row = View::row().gap(8.0).justify_content(Justify::End);
+    for &(label, id, role) in items {
+        let button = View::button(label, UiMessage::Activate(id))
+            .key(format!("action-{id}"))
+            .min_width(72.0)
+            .height(36.0);
+        row = match role {
+            Role::Primary => row.child(button.primary()),
+            Role::Danger => row.child(button.danger()).child(View::spacer()),
+            _ => row.child(button),
         };
-        let button = View::button(*label, UiMessage::Activate(*id)).width(width).height(36.0);
-        row = row.child(match *role {
-            Role::Primary => button.primary(),
-            Role::Danger => button.danger(),
-            _ => button,
-        });
     }
     row
 }
 
 impl Shell {
-    /// Build the current wizard page without painting it. Kept separate so
-    /// layout and accessibility can be exercised without a Direct2D target.
     pub(super) fn connect_view(&self, origin: Rect) -> View<UiMessage> {
         let editing = self.session.focus().is_some();
-        let right_w = (origin.w - 236.0).max(280.0);
-        let top = if editing { 20.0 } else { 84.0 };
-        let list_h = if self.candidates.is_empty() {
-            24.0
-        } else {
-            let count = self.candidates.len().min(24) as f32;
-            count * 36.0 + (count - 1.0) * 8.0
-        };
-        let note_h = self.protocol_notes.len() as f32 * 24.0;
-        let minimum_h = if editing && self.step == 1 {
-            top + list_h + GAP + FOOTER_H + 12.0
+        let sidebar = (origin.w * 0.23).clamp(164.0, 220.0);
+        let width = (origin.w - sidebar - GAP - 40.0).clamp(360.0, 680.0);
+        let mut content = View::column().gap(GAP).align_items(Align::Center);
+        if !editing {
+            let step = self.step as usize;
+            let progress = View::custom(width, 68.0, move |paint, rect, _| {
+                widgets::stepper(paint, rect, &["方式", "选择", "协议", "显示"], step);
+            })
+            .accessible_name(format!("第 {} 步，共 4 步", step + 1));
+            content = content.child(progress);
+        }
+        let body = if self.step == 1 {
+            self.candidate_view(width)
         } else if editing {
-            438.0 + FOOTER_H + GAP + note_h
-        } else {
-            match self.step {
-                0 => 362.0,
-                1 => top + list_h + 16.0 + FOOTER_H + 12.0,
-                2 => top + 116.0 + 2.0 * GAP + FOOTER_H + 12.0 + note_h,
-                _ => top + IDENTITY_H + GAP + FOOTER_H + 12.0,
-            }
-        };
-        let card_h = origin.h.max(120.0).max(minimum_h);
-        let inner_w = (right_w - 56.0)
-            .min(if !editing && self.step == 2 { 640.0 } else { 520.0 })
-            .max(220.0);
-        let body_h = (card_h - top - 12.0).max(1.0);
-        let body = if editing && self.step == 1 {
-            self.candidate_view(inner_w, body_h, list_h)
-        } else if editing {
-            let text_h = (body_h - IDENTITY_H - 3.0 * GAP - 2.0 * FOOTER_H).max(80.0 + note_h);
             let mut items = self.protocol_actions();
             items.push(("保存", ID_SAVE, Role::Primary));
             let mut modes = Vec::new();
@@ -89,7 +56,7 @@ impl Shell {
                     Role::Subtle,
                 ));
             } else {
-                items.push(("删除", ID_DELETE, Role::Danger));
+                items.insert(0, ("删除", ID_DELETE, Role::Danger));
                 if self.draft.alternate_json.is_empty() {
                     modes.push(("复用协议", ID_REUSE, Role::Subtle));
                 } else {
@@ -105,64 +72,53 @@ impl Shell {
                     ));
                 }
             }
-            View::column()
-                .width(inner_w)
-                .height(body_h)
-                .gap(GAP)
-                .child(self.identity_view(inner_w))
-                .child(footer(&modes))
-                .child(self.protocol_editor(inner_w, text_h, ""))
-                .child(footer(&items))
+            col![
+                self.identity_view(width),
+                View::divider(),
+                row![View::text("连接协议"), View::spacer(), footer(&modes)].align_items(Align::Center),
+                self.protocol_editor(width, 104.0, "协议 JSON"),
+                footer(&items),
+            ]
+            .width(width)
+            .gap(12.0)
         } else {
             match self.step {
-                0 => self.method_view(inner_w, body_h),
-                1 => self.candidate_view(inner_w, body_h, list_h),
+                0 => Self::method_view(width),
                 2 => {
-                    let text_h = (body_h - 36.0 - 2.0 * GAP - FOOTER_H).max(80.0);
                     let mut items = self.protocol_actions();
                     items.push(("上一步", ID_BACK, Role::Subtle));
                     items.push(("下一步", ID_NEXT, Role::Primary));
-                    View::column()
-                        .width(inner_w)
-                        .height(body_h)
-                        .gap(GAP)
-                        .child(self.reference_input(inner_w.min(250.0)))
-                        .child(self.protocol_editor(inner_w, text_h, PROTOCOL_HINT))
-                        .child(footer(&items))
+                    col![
+                        View::setting_row("协议 JSON", "", self.reference_input(204.0)),
+                        self.protocol_editor(width, 160.0, "在此粘贴协议 JSON"),
+                        footer(&items),
+                    ]
+                    .width(width)
+                    .gap(GAP)
                 }
                 _ => {
-                    let filler = (body_h - IDENTITY_H - FOOTER_H).max(0.0);
                     let mut items = vec![("上一步", ID_BACK, Role::Subtle), ("保存", ID_SAVE, Role::Primary)];
                     if self.correction.is_some() {
                         items.insert(0, ("复制纠错提示词", ID_CORRECTION, Role::Subtle));
                     }
-                    View::column()
-                        .width(inner_w)
-                        .height(body_h)
-                        .gap(0.0)
-                        .child(self.identity_view(inner_w))
-                        .child(spacer(filler))
-                        .child(footer(&items))
+                    col![self.identity_view(width), View::divider(), footer(&items)]
+                        .width(width)
+                        .gap(GAP)
                 }
             }
         };
-        let step = self.step as usize;
-        let card = View::<UiMessage>::custom(right_w, card_h, move |paint, rect, _| {
-            paint::fill(paint.target, rect, 16.0, paint.palette.card, 1.0);
-            if !editing {
-                widgets::stepper(paint, rect, &["方式", "选择", "协议", "显示"], step);
-            }
-        })
-        .key("connect-card")
-        .accessible_name("设备接入步骤")
-        .align_items(Align::Center)
-        .padding_xy(0.0, top)
-        .child(body);
+        // Leave the footer in the normal flow. Only the protocol editor
+        // consumes spare height, so notes can wrap without hiding actions.
+        let card = View::card(content.child(body.grow(1.0)).grow(1.0))
+            .min_height(if self.step == 2 { origin.h } else { 0.0 })
+            .padding_xy(20.0, 16.0)
+            .key("connect-card")
+            .accessible_name(if editing { "编辑设备" } else { "设备接入步骤" })
+            .grow(1.0);
         let new_button = View::button("新建设备", UiMessage::Activate(ID_ADD))
             .key("new-device")
-            .width(220.0)
-            .height(36.0);
-        let new_button = if editing { new_button } else { new_button.primary() };
+            .accessible_selected(!editing)
+            .height(38.0);
         let mut list = View::column().gap(6.0);
         let artwork_px = devices::artwork_px(self.dpi);
         let sortable = self.state.cards.len() > 1;
@@ -194,105 +150,79 @@ impl Shell {
                 widgets::device_label(paint, label, &device.name, true);
             };
             list = list.child(
-                View::<UiMessage>::custom(220.0, 42.0, renderer)
+                View::custom(sidebar, 42.0, renderer)
                     .key(format!("device-choice-{}", card.device.key))
                     .accessible_name(accessible_name)
                     .accessible_selected(selected)
                     .on_click(UiMessage::SelectDevice(card.device.key.clone())),
             );
         }
-        let left = View::<UiMessage>::column()
-            .width(220.0)
-            .gap(12.0)
-            .child(new_button)
-            .child(list);
-        View::<UiMessage>::row()
-            .width_percent(100.0)
-            .gap(GAP)
-            .align_items(Align::Start)
-            .child(left)
-            .child(card)
+        let left = col![new_button, list].width(sidebar).shrink(0.0).gap(12.0);
+        row![left, card].gap(GAP).align_items(Align::Start)
     }
 
-    fn method_view(&self, width: f32, height: f32) -> View<UiMessage> {
-        let ai_hint = View::caption("选择设备 → 复制提示词 → AI 生成协议").height(22.0);
-        let json_hint = View::caption("粘贴已有 JSON，直接验证").height(22.0);
-        View::column()
-            .width(width)
-            .height(height)
-            .gap(0.0)
-            .child(spacer(28.0))
-            .child(View::title("先选择一种导入方式").height(28.0))
-            .child(spacer(4.0))
-            .child(View::text("保存前请核对试读电量。未通过时可重试或停用保存。").height(24.0))
-            .child(spacer(16.0))
-            .child(
-                View::primary_button("AI 分析", UiMessage::Activate(ID_METHOD_AI))
-                    .width(width)
-                    .height(52.0),
-            )
-            .child(spacer(4.0))
-            .child(ai_hint)
-            .child(spacer(10.0))
-            .child(
-                View::button("JSON 导入", UiMessage::Activate(ID_METHOD_JSON))
-                    .width(width)
-                    .height(52.0),
-            )
-            .child(spacer(4.0))
-            .child(json_hint)
+    fn method_view(width: f32) -> View<UiMessage> {
+        const BREAKPOINT: f32 = 510.0;
+        let item_width = if width < BREAKPOINT { width } else { (width - GAP) * 0.5 };
+        let ai = col![
+            View::primary_button("AI 分析", UiMessage::Activate(ID_METHOD_AI))
+                .key("method-ai")
+                .height(46.0),
+            View::caption("选择设备，复制提示词让 AI 生成协议"),
+        ]
+        .gap(8.0)
+        .width(item_width);
+        let json = col![
+            View::button("JSON 导入", UiMessage::Activate(ID_METHOD_JSON))
+                .key("method-json")
+                .height(46.0),
+            View::caption("已有协议，直接粘贴并试读"),
+        ]
+        .gap(8.0)
+        .width(item_width);
+        col![
+            View::title("先选择一种导入方式"),
+            row![ai, json].gap(GAP).stack_below(BREAKPOINT),
+        ]
+        .width(width)
+        .gap(20.0)
+        .padding_xy(0.0, 24.0)
     }
 
-    fn candidate_view(&self, width: f32, height: f32, list_h: f32) -> View<UiMessage> {
+    fn candidate_view(&self, width: f32) -> View<UiMessage> {
         let mut rows = View::column().gap(8.0);
-        if self.candidates.is_empty() {
+        if self.session.busy() {
             rows = rows.child(
-                View::caption(if self.session.busy() {
-                    "正在列出已经插入的设备。"
-                } else {
-                    "未找到候选，请连接设备后刷新。"
-                })
-                .height(24.0),
+                row![View::spinner().accessible_name("正在扫描"), View::text("正在查找设备…")]
+                    .align_items(Align::Center)
+                    .justify_content(Justify::Center)
+                    .gap(10.0),
             );
+        } else if self.candidates.is_empty() {
+            rows = rows.child(View::empty_state("未找到设备", "连接设备后点击刷新"));
         }
         for (index, item) in self.candidates.iter().enumerate().take(24) {
-            let label = if item.auto {
-                format!("标准电量 · {}  {:04X}:{:04X}", item.name, item.vid, item.pid)
-            } else {
-                format!("{}  {:04X}:{:04X}", item.name, item.vid, item.pid)
-            };
+            let prefix = if item.auto { "标准电量 · " } else { "" };
+            let label = format!("{prefix}{}  {:04X}:{:04X}", item.name, item.vid, item.pid);
             let button = View::button(label, UiMessage::Activate(ID_CANDIDATE + index as u32))
                 .key(format!("candidate-{index}"))
                 .accessible_selected(index == self.pick)
-                .width(width)
                 .height(36.0);
             rows = rows.child(if index == self.pick { button.primary() } else { button });
         }
-        let filler = (height - list_h - GAP - FOOTER_H).max(0.0);
-        View::column()
-            .width(width)
-            .height(height)
-            .gap(0.0)
-            .child(rows)
-            .child(spacer(GAP))
-            .child(spacer(filler))
-            .child(footer(&[
-                ("上一步", ID_BACK, Role::Subtle),
-                ("刷新", ID_SCAN, Role::Subtle),
-                ("下一步", ID_NEXT, Role::Primary),
-            ]))
+        let actions = footer(&[
+            ("上一步", ID_BACK, Role::Subtle),
+            ("刷新", ID_SCAN, Role::Subtle),
+            ("下一步", ID_NEXT, Role::Primary),
+        ]);
+        col![rows, actions].width(width).gap(GAP)
     }
 
-    fn protocol_editor(&self, width: f32, height: f32, hint: &str) -> View<UiMessage> {
-        let mut view = View::column().width(width).height(height).gap(0.0).child(self.protocol_input(
-            width,
-            (height - 24.0 * self.protocol_notes.len() as f32).max(80.0),
-            hint,
-        ));
-        for note in &self.protocol_notes {
-            view = view.child(View::caption(*note).height(24.0).width(width));
-        }
-        view
+    fn protocol_editor(&self, width: f32, min_height: f32, hint: &str) -> View<UiMessage> {
+        col![self.protocol_input(width, min_height, hint).grow(1.0)]
+            .grow(1.0)
+            .gap(6.0)
+            .children(self.protocol_notes.iter().map(|note| View::caption(*note)))
     }
 
     fn protocol_input(&self, width: f32, height: f32, hint: &str) -> View<UiMessage> {
@@ -314,72 +244,33 @@ impl Shell {
     }
 
     fn identity_view(&self, width: f32) -> View<UiMessage> {
-        let name = View::text_input(self.draft.name.clone(), "设备名", |value| UiMessage::Text(ID_NAME, value))
+        let name = View::text_input(&self.draft.name, "设备名", |value| UiMessage::Text(ID_NAME, value))
             .key("name-input")
             .accessible_name("设备名称")
             .accessible_description("显示在设备卡片和托盘提示中的名称")
-            .width(if self.session.focus().is_some() {
-                (width * 0.55).min(280.0)
-            } else {
-                width.min(280.0)
-            })
-            .height(36.0)
-            .align_self(Align::Start);
+            .height(36.0);
         let name = if self.session.focus().is_some() {
-            View::row()
-                .gap(8.0)
-                .height(36.0)
-                .child(name)
-                .child(self.reference_input(width * 0.45 - 8.0))
+            row![name.grow(1.0), self.reference_input(204.0)].gap(8.0)
         } else {
             name
         };
-        let enabled = View::row()
-            .gap(8.0)
-            .align_items(Align::Center)
-            .child(View::text("启用"))
-            .child(
-                View::toggle(self.draft.enabled, UiMessage::Activate(ID_FORM_ENABLED))
-                    .key("form-enabled")
-                    .accessible_name("启用设备")
-                    .accessible_description("持续轮询这台设备的电量"),
-            );
-        let tray = View::row()
-            .gap(8.0)
-            .align_items(Align::Center)
-            .child(View::text("托盘"))
-            .child(
-                View::toggle(self.draft.show_in_tray, UiMessage::Activate(ID_FORM_TRAY))
-                    .key("form-tray")
-                    .accessible_name("显示在托盘")
-                    .accessible_description("在通知区域显示设备图标"),
-            );
-        let notify = View::row()
-            .gap(8.0)
-            .align_items(Align::Center)
-            .child(View::text("通知"))
-            .child(
-                View::toggle(self.draft.notify, UiMessage::Activate(ID_FORM_NOTIFY))
-                    .key("form-notify")
-                    .accessible_name("低电量通知")
-                    .accessible_description("低电量时发送系统通知"),
-            );
-        let switches = View::row()
-            .height(30.0)
-            .gap(24.0)
-            .align_items(Align::Center)
-            .child(enabled)
-            .child(tray)
-            .child(notify);
-        View::column()
+        let switch = |title: &str, hint: &str, value, id, key: &str| {
+            View::switch_row(title, "", value, UiMessage::Activate(id))
+                .key(key)
+                .accessible_description(hint)
+                .grow(1.0)
+                .min_height(34.0)
+        };
+        let switches = row![
+            switch("启用设备", "持续轮询这台设备的电量", self.draft.enabled, ID_FORM_ENABLED, "form-enabled"),
+            switch("显示在托盘", "在通知区域显示设备图标", self.draft.show_in_tray, ID_FORM_TRAY, "form-tray"),
+            switch("低电量通知", "低电量时发送系统通知", self.draft.notify, ID_FORM_NOTIFY, "form-notify"),
+        ]
+        .gap(20.0)
+        .stack_below(468.0);
+        col![name, self.icon_line(false, width), self.icon_line(true, width), switches]
             .width(width)
-            .height(IDENTITY_H)
-            .gap(12.0)
-            .child(name)
-            .child(self.icon_line(false, width))
-            .child(self.icon_line(true, width))
-            .child(View::text("启用=持续轮询电量 · 托盘=在托盘区显示 · 通知=低电量提醒").height(20.0))
-            .child(switches)
+            .gap(14.0)
     }
 
     fn icon_line(&self, tray: bool, width: f32) -> View<UiMessage> {
@@ -395,41 +286,34 @@ impl Shell {
         } else {
             ("界面图标", self.draft.icon.as_str(), self.draft.icon_path.clone(), ID_ICON, ID_PICK, "panel-icon")
         };
-        let mut glyphs = View::row().gap(6.0).height(32.0);
-        for (offset, (kind, label)) in ICON_KINDS.iter().enumerate() {
-            let button = View::button(*label, UiMessage::Activate(base + offset as u32))
-                .key(format!("{key}-{}", kind))
+        let mut choices = View::row().gap(6.0).grow(1.0);
+        for (offset, &(kind, label)) in ICON_KINDS.iter().enumerate() {
+            let button = View::button(label, UiMessage::Activate(base + offset as u32))
+                .key(format!("{key}-{kind}"))
                 .accessible_name(format!("{title}：{label}"))
-                .accessible_selected(selected == *kind)
-                .width(62.0)
-                .height(32.0);
-            glyphs = glyphs.child(if selected == *kind { button.primary() } else { button });
+                .accessible_selected(selected == kind)
+                .grow(1.0);
+            choices = choices.child(if selected == kind { button.primary() } else { button });
         }
+        let custom = selected == "custom";
         let choose = View::button("选图片", UiMessage::Activate(pick))
             .key(format!("{key}-pick"))
             .accessible_name(format!("为{title}选择图片"))
-            .width(84.0)
-            .height(32.0);
+            .accessible_selected(custom)
+            .min_width(76.0)
+            .grow(1.0);
+        choices = choices.child(if custom { choose.primary() } else { choose });
         let selected = selected.to_owned();
-        let well = View::<UiMessage>::custom(32.0, 32.0, move |paint, rect, _| {
-            let path = if selected == "custom" { path.as_str() } else { "" };
-            draw_art(paint, rect, &selected, path, 64);
+        let well = View::custom(32.0, 32.0, move |paint, rect, _| {
+            draw_art(paint, rect, &selected, if custom { path.as_str() } else { "" }, 64);
         })
         .key(format!("{key}-preview"));
-        let row = View::row()
+        let label = row![well, View::text(title)].gap(8.0).align_items(Align::Center).shrink(0.0);
+        row![label, choices]
             .width(width)
-            .height(32.0)
-            .gap(10.0)
+            .gap(12.0)
             .align_items(Align::Center)
-            .child(glyphs)
-            .child(choose)
-            .child(well);
-        View::column()
-            .width(width)
-            .height(62.0)
-            .gap(2.0)
-            .child(View::caption(title).height(18.0))
-            .child(row)
+            .stack_below(468.0)
     }
 
     /// A failed trial replaces the first-pass prompt with its own feedback.
@@ -440,7 +324,7 @@ impl Shell {
         } else if self.method == "ai" || self.draft.json.trim().is_empty() {
             items.push(("提示词", ID_PROMPT, Role::Subtle));
         }
-        items.push(("试读", ID_TEST, Role::Primary));
+        items.push(("试读", ID_TEST, Role::Subtle));
         items
     }
 }
@@ -449,19 +333,11 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::config::ConfigStore;
-    use ningora::ui::{AccessibilityRole, Size2, TextMeasure, TextRequest, Ui};
-
-    struct TestMeter;
-
-    impl TextMeasure for TestMeter {
-        fn measure(&self, request: &TextRequest<'_>) -> Size2 {
-            let width = request.text.chars().count() as f32 * 12.0;
-            Size2::new(width.min(request.max_width.unwrap_or(width)), 20.0)
-        }
-    }
+    use ningora::testing::TestMeter;
+    use ningora::ui::{AccessibilityRole, Size2, Ui};
 
     fn test_shell() -> std::io::Result<(tempfile::TempDir, Shell)> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::test_support::temp_dir()?;
         let store = ConfigStore::new(directory.path().to_path_buf());
         Ok((directory, Shell::new(Session::open("connect", None, store))))
     }
@@ -702,7 +578,7 @@ mod tests {
         ui.prepare_scrolled(&view, Size2::new(900.0, 520.0), &TestMeter);
         assert!(ui
             .accessibility_node("connect-card")
-            .is_some_and(|node| { node.role == AccessibilityRole::Custom && node.name == "设备接入步骤" && node.visible }));
+            .is_some_and(|node| { node.role == AccessibilityRole::Group && node.name == "设备接入步骤" && node.visible }));
         assert!(ui
             .accessibility_node("new-device")
             .is_some_and(|node| { node.role == AccessibilityRole::Button && node.name == "新建设备" && node.enabled }));

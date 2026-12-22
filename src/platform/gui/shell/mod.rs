@@ -34,6 +34,8 @@ use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 mod connect;
 mod devices;
 #[cfg(test)]
+mod headless;
+#[cfg(test)]
 mod live_uia;
 mod settings;
 
@@ -886,8 +888,8 @@ impl Shell {
                         | ID_FORM_NOTIFY
                         | ID_PROTOCOL
                 ) || (ID_CANDIDATE..ID_CANDIDATE + 24).contains(&id)
-                    || (ID_ICON..ID_ICON + 5).contains(&id)
-                    || (ID_ICON_TRAY..ID_ICON_TRAY + 5).contains(&id)
+                    || (ID_ICON..ID_ICON + ICON_KINDS.len() as u32).contains(&id)
+                    || (ID_ICON_TRAY..ID_ICON_TRAY + ICON_KINDS.len() as u32).contains(&id)
             }
             _ => matches!(id, ID_REFRESH | ID_ADD),
         }
@@ -1114,18 +1116,14 @@ impl Shell {
             }
             return;
         }
-        if (ID_ICON..ID_ICON + 5).contains(&id) {
+        if (ID_ICON..ID_ICON + ICON_KINDS.len() as u32).contains(&id) {
             self.draft.icon = ICON_KINDS[(id - ID_ICON) as usize].0.to_owned();
-            if self.draft.icon != "custom" {
-                self.draft.icon_path.clear();
-            }
+            self.draft.icon_path.clear();
             return;
         }
-        if (ID_ICON_TRAY..ID_ICON_TRAY + 5).contains(&id) {
+        if (ID_ICON_TRAY..ID_ICON_TRAY + ICON_KINDS.len() as u32).contains(&id) {
             self.draft.tray_icon = ICON_KINDS[(id - ID_ICON_TRAY) as usize].0.to_owned();
-            if self.draft.tray_icon != "custom" {
-                self.draft.tray_icon_path.clear();
-            }
+            self.draft.tray_icon_path.clear();
             return;
         }
         if (ID_CANDIDATE..ID_CANDIDATE + 24).contains(&id) {
@@ -1221,7 +1219,7 @@ impl Shell {
     }
 
     fn controls_moving(&self) -> bool {
-        self.anim.moving() || self.pages.iter().any(PageUi::wants_frames) || !self.indicator.settled() || self.probe_hot()
+        self.anim.moving() || self.page_ui().wants_frames() || !self.indicator.settled() || self.probe_hot()
     }
 
     fn page_title(&self) -> &'static str {
@@ -1234,51 +1232,41 @@ impl Shell {
 
     fn page_sub(&self) -> String {
         match self.session.page() {
-            "settings" => "外观和电量动效仅保存在这台电脑上。".to_owned(),
-            "connect" => {
-                if self.session.focus().is_some() {
-                    if self.step == 1 {
-                        "选择同一设备的另一种连接模式。请核对型号和 PID。"
-                    } else if self.draft.editing_alternate {
-                        "正在编辑备用连接。确认后单独保存，返回主连接会放弃本次更改。"
-                    } else if self.draft.remove_alternate {
-                        "保存后将移除备用连接，主连接保持不变。"
-                    } else if self.draft.alternate_json.is_empty() {
-                        "可将已验证的协议复用到同一设备的另一种连接模式。"
-                    } else {
-                        "已绑定备用连接。两种连接同时存在时优先使用主连接。"
-                    }
-                    .to_owned()
-                } else {
-                    match self.step {
-                        0 => "先选择一种导入方式。两种方式都会验证设备是否真的能读出电量。",
-                        1 => "插拔设备后点「刷新」核对列表，选中后点「下一步」。",
-                        2 => {
-                            if self.method == "ai" {
-                                "复制提示词交给 AI，或直接粘贴协议 JSON。可以先试读，再进入下一步。"
-                            } else {
-                                "粘贴协议 JSON 后，可以先试读，再进入下一步。"
-                            }
-                        }
-                        _ => "改好名称和图标再保存。保存时会先试读电量。",
-                    }
-                    .to_owned()
-                }
+            "settings" => "外观和动效仅在本机生效".to_owned(),
+            "connect" if self.session.focus().is_some() => if self.step == 1 {
+                "选择同一设备的另一种连接方式，请核对型号和 PID"
+            } else if self.draft.editing_alternate {
+                "正在编辑备用连接，返回主连接将放弃更改"
+            } else if self.draft.remove_alternate {
+                "保存后将移除备用连接"
+            } else if self.draft.alternate_json.is_empty() {
+                "可复用协议，为同一设备添加另一种连接方式"
+            } else {
+                "已绑定备用连接，两者同时在线时优先使用主连接"
             }
-            _ => summary_line(self.state.sequence, self.state.published_ms, self.state.stale),
+            .to_owned(),
+            "connect" => match self.step {
+                0 => "保存前请核对试读电量，未通过时可重试或停用保存",
+                1 => "选择要接入的设备，插拔后请刷新列表",
+                2 if self.method == "ai" => "复制提示词交给 AI，再粘贴返回的协议并试读",
+                2 => "粘贴协议后可试读，核对当前电量",
+                _ => "确认名称和图标，保存时会先试读电量",
+            }
+            .to_owned(),
+            _ => self.devices_summary(),
         }
     }
 
-    fn paint_page(&mut self, paint: &mut widgets::Paint<'_>, mut origin: Rect) {
-        let view = match self.session.page() {
-            "settings" => {
-                origin.h = origin.h.max(120.0);
-                paint::fill(paint.target, origin, 16.0, paint.palette.card, 1.0);
-                self.settings_view()
-            }
+    fn page_view(&self, origin: Rect) -> ningora::ui::View<UiMessage> {
+        match self.session.page() {
+            "settings" => self.settings_view(),
             "connect" => self.connect_view(origin),
             _ => self.devices_view(origin),
-        };
+        }
+    }
+
+    fn paint_page(&mut self, paint: &mut widgets::Paint<'_>, origin: Rect) {
+        let view = self.page_view(origin);
         let viewport = ningora::ui::Size2::new(origin.w, origin.h.max(1.0));
         self.page_ui_mut()
             .paint_scrolled_at(&view, paint.target, paint.fonts, paint.palette, viewport, origin.x, origin.y);
@@ -1588,9 +1576,9 @@ impl Scene for Shell {
         self.theme.sync(&mut self.anim);
         let now = Instant::now();
         let mut moving = self.anim.tick(now, dt);
-        for page in &mut self.pages {
-            moving |= page.tick(now, dt);
-        }
+        // A spinner belongs to the visible page. Hidden pages keep their
+        // input state but must not keep the window's frame loop alive.
+        moving |= self.page_ui_mut().tick(now, dt);
         let line = self.indicator.tick(dt);
         moving |= self.gauges.tick(self.session.page(), dt);
         // A settled toast stays visible without a frame loop. The idle timer
@@ -1684,6 +1672,10 @@ impl Scene for Shell {
     }
 
     fn key(&mut self, vk: u16, shift: bool) -> bool {
+        self.key_with_modifiers(vk, shift, false)
+    }
+
+    fn key_with_modifiers(&mut self, vk: u16, shift: bool, ctrl: bool) -> bool {
         if self.dialog.is_some() {
             return self.dialog_key(vk, shift);
         }
@@ -1691,7 +1683,7 @@ impl Scene for Shell {
             self.cancel_page_pointer();
             return true;
         }
-        let handled = self.page_ui_mut().key_with_modifiers(vk, shift, ctrl_down());
+        let handled = self.page_ui_mut().key_with_modifiers(vk, shift, ctrl);
         self.apply_page_messages();
         if handled || vk != 0x1B {
             return handled;
@@ -1756,11 +1748,13 @@ impl Scene for Shell {
             let title = self.page_title();
             let sub = self.page_sub();
             paint::text(target, &fonts.title, title, Rect::new(RAIL_W + 28.0, 16.0 + dy, 280.0, 40.0), palette.text, 1.0);
-            let subtitle = Rect::new(RAIL_W + 28.0, 58.0 + dy, (w - RAIL_W - 250.0).max(160.0), 24.0);
+            let devices = self.session.page() == "devices" && !self.state.cards.is_empty();
+            let right = if devices { 250.0 } else { 28.0 };
+            let subtitle = Rect::new(RAIL_W + 28.0, 58.0 + dy, (w - RAIL_W - 28.0 - right).max(160.0), 24.0);
             widgets::muted(&mut paint, subtitle, &sub);
-            if self.session.page() == "devices" {
+            if devices {
                 if self.state.cards.len() > 1 {
-                    widgets::accent_suffix(&mut paint, subtitle, &sub, "·  拖动卡片可排序，顺序自动保存");
+                    widgets::accent_suffix(&mut paint, subtitle, &sub, "·  拖动卡片排序");
                 }
                 let count = self.state.cards.len();
                 let amount = format!("{count} 台");
@@ -1994,12 +1988,11 @@ fn autostart_hint(state: AutostartState) -> &'static str {
     }
 }
 
-const ICON_KINDS: [(&str, &str); 5] = [
+const ICON_KINDS: [(&str, &str); 4] = [
     ("mouse", "鼠标"),
     ("keyboard", "键盘"),
     ("headphone", "耳机"),
     ("gamepad", "手柄"),
-    ("custom", "图片"),
 ];
 
 fn glyph_of(kind: &str) -> Glyph {
@@ -2035,11 +2028,6 @@ fn paint_caption(raw: isize, bg: [u8; 3], ink: [u8; 3]) {
 
 fn hex_color(color: [u8; 3]) -> String {
     format!("{:02X}{:02X}{:02X}", color[0], color[1], color[2])
-}
-
-fn ctrl_down() -> bool {
-    // SAFETY: GetKeyState reads the calling thread's key state. VK_CONTROL is 0x11.
-    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0 }
 }
 
 fn read_appearance(path: &Path) -> Value {
@@ -2458,7 +2446,7 @@ mod tests {
     #[test]
     fn icon_kinds_have_labels_and_start_with_the_tray_glyphs() {
         assert_eq!(ICON_KINDS[0].0, "mouse");
-        assert_eq!(ICON_KINDS[4].0, "custom");
+        assert!(ICON_KINDS.iter().all(|(id, _)| *id != "custom"));
         assert!(ICON_KINDS.iter().all(|(id, label)| !id.is_empty() && !label.is_empty()));
     }
 

@@ -4,126 +4,79 @@
 //! press, focus, text cursors, animation and page scrolling belong to Ui;
 //! business changes still go through Shell::activate / Shell::call.
 use super::*;
-use ningora::ui::{Align, TextFilter, View};
-
-fn label<M>(title: &str, hint: &str) -> View<M> {
-    View::column()
-        .gap(2.0)
-        .min_height(48.0)
-        .grow(1.0)
-        .basis(0.0)
-        .child(View::text(title.to_owned()))
-        .child(View::caption(hint.to_owned()))
-}
-
-fn choice(label_text: &str, id: u32, selected: bool, width: f32) -> View<UiMessage> {
-    let button = View::button(label_text, UiMessage::Activate(id))
-        .key(format!("choice-{id}"))
-        .accessible_selected(selected)
-        .width(width)
-        .height(38.0);
-    if selected {
-        button.primary()
-    } else {
-        button
-    }
-}
+use ningora::prelude::{col, row, Align, TextFilter, View};
 
 fn number_row(title: &str, hint: &str, text: &str, placeholder: &str, id: u32, apply: u32) -> View<UiMessage> {
-    View::row()
-        .width_percent(100.0)
-        .align_items(Align::Center)
-        .gap(8.0)
-        .min_height(48.0)
-        .child(label(title, hint))
-        .child(
-            View::text_input(text.to_owned(), placeholder, move |value| UiMessage::Text(id, value))
-                .key(format!("input-{id}"))
-                .accessible_name(title.to_owned())
-                .accessible_description(hint.to_owned())
-                .text_filter(TextFilter::Digits)
-                .width(96.0)
-                .height(34.0),
-        )
-        .child(
-            View::primary_button("应用", UiMessage::Activate(apply))
-                .key(format!("apply-{id}"))
-                .accessible_name(format!("应用{title}"))
-                .width(72.0)
-                .height(34.0),
-        )
+    let input = View::text_input(text, placeholder, move |value| UiMessage::Text(id, value))
+        .key(format!("input-{id}"))
+        .accessible_name(title)
+        .accessible_description(hint)
+        .text_filter(TextFilter::Digits)
+        .width(96.0);
+    let button = View::button("应用", UiMessage::Activate(apply))
+        .key(format!("apply-{id}"))
+        .accessible_name(format!("应用{title}"))
+        .width(72.0);
+    View::setting_row(title, hint, row![input, button].gap(8.0)).stack_below(460.0)
 }
 
 fn toggle_row(title: &str, hint: &str, value: bool, id: u32) -> View<UiMessage> {
-    View::row()
-        .width_percent(100.0)
-        .align_items(Align::Center)
-        .gap(12.0)
-        .min_height(48.0)
-        .child(label(title, hint))
-        .child(
-            View::toggle(value, UiMessage::Activate(id))
-                .key(format!("toggle-{id}"))
-                .accessible_name(title.to_owned())
-                .accessible_description(hint.to_owned())
-                .width(56.0)
-                .height(30.0),
-        )
+    View::switch_row(title, hint, value, UiMessage::Activate(id))
+        .key(format!("toggle-{id}"))
+        .min_height(36.0)
 }
 
 impl Shell {
-    pub(super) fn settings_view(&self) -> View<UiMessage> {
+    fn appearance_card(&self) -> View<UiMessage> {
         let modes = [
-            ("跟随系统", ID_THEME, self.theme.mode == ThemeMode::System),
-            ("深色", ID_THEME + 2, self.theme.mode == ThemeMode::Dark),
-            ("浅色", ID_THEME + 1, self.theme.mode == ThemeMode::Light),
+            ("跟随系统", ID_THEME, ThemeMode::System),
+            ("浅色", ID_THEME + 1, ThemeMode::Light),
+            ("深色", ID_THEME + 2, ThemeMode::Dark),
         ];
-        let mut mode_row = View::row()
-            .width_percent(100.)
-            .gap(10.0)
-            .align_items(Align::Center)
-            .child(label("外观", "跟随系统或指定明暗模式"));
-        for (text, id, selected) in modes {
-            mode_row = mode_row.child(choice(text, id, selected, 116.0));
-        }
-        let mut accent_row = View::row()
-            .width_percent(100.)
-            .gap(8.0)
-            .align_items(Align::Center)
-            .child(label("主题色", "选取颜色，或粘贴 #RRGGBB 色号"));
+        let mode_row = View::row().gap(8.0).children(modes.map(|(text, id, mode)| {
+            let selected = self.theme.mode == mode;
+            let button = View::button(text, UiMessage::Activate(id))
+                .key(format!("choice-{id}"))
+                .accessible_selected(selected)
+                .width(120.0);
+            if selected {
+                button.primary()
+            } else {
+                button
+            }
+        }));
+        let mut accent_row = View::row().gap(6.0).align_items(Align::Center);
         for (index, &(color, name)) in ACCENTS.iter().enumerate() {
             let selected = self.theme.accent == color;
             let id = ID_ACCENT + index as u32;
             accent_row = accent_row.child(
-                View::custom(36., 38., move |paint, rect, visual| widgets::color_choice(paint, rect, visual, color, selected))
+                View::custom(30., 36., move |paint, rect, visual| widgets::color_choice(paint, rect, visual, color, selected))
                     .key(format!("choice-{id}"))
                     .accessible_selected(selected)
                     .accessible_name(format!("主题色：{name}"))
                     .on_click(UiMessage::Activate(id)),
             );
         }
-        accent_row = accent_row.child(
-            View::text_input(self.accent_text.clone(), "1B6B4A", |value| UiMessage::Text(ID_ACCENT_HEX, value))
-                .key("accent-hex")
-                .accessible_name("自定义主题色")
-                .accessible_description("输入六位色号，也可直接粘贴 #1B6B4A 或 #ABC")
-                .text_filter(TextFilter::HexColor)
-                .width(96.0)
-                .height(38.0),
-        );
         let color = preview_color(&self.accent_text).unwrap_or(self.theme.accent);
-        accent_row = accent_row.child(
-            View::custom(86., 38., move |paint, rect, visual| widgets::color_picker_button(paint, rect, visual, color, "选色"))
+        let accent_row = accent_row
+            .child(
+                View::text_input(&self.accent_text, "1B6B4A", |value| UiMessage::Text(ID_ACCENT_HEX, value))
+                    .key("accent-hex")
+                    .accessible_name("自定义主题色")
+                    .accessible_description("输入六位色号，或粘贴 #1B6B4A")
+                    .text_filter(TextFilter::HexColor)
+                    .width(82.0),
+            )
+            .child(
+                View::custom(72., 34., move |paint, rect, visual| {
+                    widgets::color_picker_button(paint, rect, visual, color, "选色")
+                })
                 .key("accent-preview")
                 .accessible_name(format!("选取主题色，当前 #{}", hex_color(color)))
                 .on_click(UiMessage::Activate(ID_PICK_ACCENT)),
-        );
+            );
 
-        let mut gauge_row = View::row()
-            .width_percent(100.)
-            .gap(10.)
-            .align_items(Align::Center)
-            .child(label("电量样式", "选择设备卡片上的电量显示效果"));
+        let mut gauge_row = View::row().gap(8.0);
         for (style, key, title) in devices::STYLES {
             let selected = self.gauges.style == style;
             let motion = if selected && self.gauges.enabled() {
@@ -132,7 +85,7 @@ impl Shell {
                 GaugeMotion::still(Some(76))
             };
             gauge_row = gauge_row.child(
-                View::custom(116., 50., move |paint, rect, visual| {
+                View::custom(120., 46., move |paint, rect, visual| {
                     widgets::gauge_choice(paint, rect, visual, style, title, selected, motion);
                 })
                 .key(format!("gauge-{key}"))
@@ -141,11 +94,7 @@ impl Shell {
                 .on_click(UiMessage::Gauge(style)),
             );
         }
-        let mut tray_row = View::row()
-            .width_percent(100.)
-            .gap(10.)
-            .align_items(Align::Center)
-            .child(label("托盘电量", "保留设备图标，选择电量的显示方式"));
+        let mut tray_row = View::row().gap(8.0);
         for (style, key, title) in [
             (TrayStyle::Device, "tray-device", "底部条"),
             (TrayStyle::Ring, "tray-ring", "电量环"),
@@ -153,7 +102,7 @@ impl Shell {
         ] {
             let selected = self.tray_style == style;
             tray_row = tray_row.child(
-                View::custom(116., 50., move |paint, rect, visual| {
+                View::custom(120., 46., move |paint, rect, visual| {
                     let (dest, _) = widgets::preview_choice(paint, rect, visual, title, selected);
                     let light = !paint.palette.dark;
                     let id = image_key(key, u32::from(light));
@@ -171,81 +120,60 @@ impl Shell {
         let motion_hint = if self.gauges.high_contrast {
             "高对比度模式下暂停动画"
         } else {
-            "设备卡片在悬停、电量变化时播放"
+            ""
         };
-        let mut actions = View::row()
-            .gap(12.0)
-            .align_items(Align::Center)
-            .child(
-                View::button("打开项目主页", UiMessage::Activate(ID_OPEN_PROJECT))
-                    .key("open-project")
-                    .width(140.0)
-                    .height(36.0),
-            )
-            .child(
-                View::button("打开日志", UiMessage::Activate(ID_OPEN_LOG))
-                    .key("open-log")
-                    .width(116.0)
-                    .height(36.0),
-            )
-            .child(
-                View::button("检查更新", UiMessage::Activate(ID_UPDATE))
-                    .key("check-update")
-                    .width(116.0)
-                    .height(36.0),
-            );
-        if !self.update.tag.is_empty() {
-            actions = actions.child(
-                View::primary_button("下载新版本", UiMessage::Activate(ID_OPEN_RELEASE))
-                    .key("download-release")
-                    .width(132.0)
-                    .height(36.0),
-            );
-        }
-        let mut about = View::column()
-            .width_percent(100.0)
-            .gap(8.0)
-            .child(View::text(format!("关于 {}", env!("CARGO_PKG_VERSION"))));
-        if !self.update.hint.is_empty() {
-            about = about.child(View::caption(self.update.hint.clone()));
-        }
-        about = about.child(actions);
+        let setting = |title: &str, control| View::setting_row(title, "", control).stack_below(510.0);
+        View::card(
+            col![
+                setting("外观", mode_row),
+                setting("主题色", accent_row),
+                setting("电量样式", gauge_row),
+                setting("托盘电量", tray_row),
+                toggle_row("电量动效", motion_hint, self.gauges.animate, ID_GAUGE_MOTION),
+            ]
+            .gap(12.0),
+        )
+        .key("appearance")
+        .accessible_name("外观与图标")
+    }
 
-        View::column()
-            .width_percent(100.0)
-            .padding_xy(28.0, 22.0)
-            .gap(14.0)
-            .child(mode_row)
-            .child(accent_row)
-            .child(gauge_row)
-            .child(toggle_row("电量动效", motion_hint, self.gauges.animate, ID_GAUGE_MOTION))
-            .child(tray_row)
-            .child(View::divider().width_percent(100.0))
-            .child(number_row(
-                "刷新间隔",
-                "每次读取电量的间隔，30 到 1800 秒",
-                &self.interval_text,
-                "60",
-                ID_INTERVAL,
-                ID_INTERVAL_APPLY,
-            ))
-            .child(number_row(
-                "全局低电量",
-                "新设备的默认阈值（%），已有设备按各自的阈值提醒",
-                &self.low_text,
-                "20",
-                ID_LOW,
-                ID_LOW_APPLY,
-            ))
-            .child(toggle_row(
-                "开机自启",
-                autostart_hint(self.state.autostart),
-                self.state.autostart == AutostartState::Enabled,
-                ID_AUTOSTART,
-            ))
-            .child(toggle_row("通知", "在低电量、设备接入或断开时提醒", self.state.notify, ID_NOTIFY))
-            .child(View::divider().width_percent(100.0))
-            .child(about)
+    fn about_card(&self) -> View<UiMessage> {
+        let action = |label: &str, id, key: &str| View::button(label, UiMessage::Activate(id)).key(key);
+        let mut actions = row![
+            action("项目主页", ID_OPEN_PROJECT, "open-project"),
+            action("打开日志", ID_OPEN_LOG, "open-log"),
+            action("检查更新", ID_UPDATE, "check-update"),
+        ]
+        .gap(8.0);
+        if !self.update.tag.is_empty() {
+            actions = actions.child(action("下载新版本", ID_OPEN_RELEASE, "download-release").primary());
+        }
+        let version = format!("BatteryTray {}", env!("CARGO_PKG_VERSION"));
+        View::card(View::setting_row(&version, &self.update.hint, actions).stack_below(680.0))
+            .key("about")
+            .accessible_name("关于与更新")
+    }
+
+    pub(super) fn settings_view(&self) -> View<UiMessage> {
+        let preferences = View::card(
+            col![
+                number_row("刷新间隔", "30 到 1800 秒", &self.interval_text, "60", ID_INTERVAL, ID_INTERVAL_APPLY),
+                number_row("全局低电量", "新设备的默认提醒阈值（%）", &self.low_text, "20", ID_LOW, ID_LOW_APPLY),
+                toggle_row("通知", "低电量、设备接入或断开时提醒", self.state.notify, ID_NOTIFY),
+                toggle_row(
+                    "开机自启",
+                    autostart_hint(self.state.autostart),
+                    self.state.autostart == AutostartState::Enabled,
+                    ID_AUTOSTART
+                ),
+            ]
+            .gap(12.0),
+        )
+        .key("preferences")
+        .accessible_name("电量与通知");
+        col![self.appearance_card(), preferences, self.about_card()]
+            .gap(12.0)
+            .padding(6.0)
     }
 
     pub(super) fn pick_accent(&mut self) {
@@ -281,10 +209,11 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::config::ConfigStore;
-    use ningora::ui::{AccessibilityRole, Size2, TextMeasure, TextRequest, Ui};
+    use ningora::testing::TestMeter;
+    use ningora::ui::{AccessibilityRole, Size2, Ui};
 
     fn test_shell() -> std::io::Result<(tempfile::TempDir, Shell)> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::test_support::temp_dir()?;
         let store = ConfigStore::new(directory.path().to_path_buf());
         let session = Session::open("settings", None, store);
         Ok((directory, Shell::new(session)))
@@ -292,7 +221,7 @@ mod tests {
 
     #[test]
     fn gauge_preferences_are_local_and_preserve_older_theme_files() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::test_support::temp_dir()?;
         let store = ConfigStore::new(dir.path().to_path_buf());
         store.update([("interval".into(), json!(90)), ("notify".into(), json!(false))])?;
         let original = std::fs::read(store.path())?;
@@ -350,15 +279,6 @@ mod tests {
         assert_eq!(config.get("interval").and_then(Value::as_u64), Some(90));
         assert_eq!(config.get("low_percent").and_then(Value::as_u64), Some(15));
         Ok(())
-    }
-
-    struct TestMeter;
-
-    impl TextMeasure for TestMeter {
-        fn measure(&self, request: &TextRequest<'_>) -> Size2 {
-            let width = request.text.chars().count() as f32 * 12.0;
-            Size2::new(width.min(request.max_width.unwrap_or(width)), 20.0)
-        }
     }
 
     #[test]
@@ -652,7 +572,7 @@ mod tests {
 
     #[test]
     fn delete_modal_defaults_to_cancel_and_keeps_the_original_target() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::test_support::temp_dir()?;
         let store = ConfigStore::new(dir.path().to_path_buf());
         let mut devices = crate::profiles::sample_profiles();
         devices.truncate(2);

@@ -12,6 +12,7 @@
 | 托盘常驻、菜单、图标刷新 | `src/platform/tray.rs` | `run()` 启动原生通知区循环；`TrayState` 管轮询/配置/通知：`apply_interval`、`request_refresh`、`debounce_refresh`、`apply_result`、`drain_results`、`publish_snapshot`、`sync_configuration`、`note_low_battery`、`note_transitions`、`keep_present_receivers`、`ensure_capacity`。单个图标由 `TraySlot`（`create`/`hide`）与 `make_icon` 生成。 |
 | 面板窗口生命周期、输入、命中 | `src/platform/gui/shell/mod.rs` | `impl Scene for Shell` 接收输入，`page_ui_mut` 选择页面，`apply_page_messages` 和 `apply_message` 统一派发。弹窗打开时由 `dialog_key` 和 `hit_at` 接管。 |
 | 页面外观 | `src/platform/gui/shell/devices.rs`、`settings.rs`、`connect.rs` | `paint_page` 按页分派。设备卡片见 `devices_view`，设置页和接入页分别见 `settings_view` 和 `connect_view`。通用弹窗坐标由 ningora 的 `widgets::dialog_layout` 提供。 |
+| 页面无窗口测试 | `src/platform/gui/shell/headless.rs` | 通过 ningora 的 `TestApp` 驱动 `Shell::page_view` 和 `apply_message`，检查响应式布局、焦点和操作。运行 `cargo test --lib platform::gui::shell:: -- --skip live_uia`。 |
 | 设备电量动效 | `shell/devices.rs` 的 `Gauges`、`displayed_percent`、`power_state` | 按设备键绑定读数和动画，重排保留进度。样式和开关由 `shell/mod.rs` 的 `load_theme`、`save_theme` 读写本地 `ui-cache.json`。绘制见 ningora 的 `widgets/power.rs`。 |
 | 按钮与业务行为 | `src/platform/gui/studio.rs`、`studio/types.rs` | `Shell::call` → `Session::execute` → `Shell::apply_result`。按 `Command` 分支找操作。后台任务从 `Session::start` 启动，`Session::poll` 取回单次结果。 |
 | 业务状态回到 UI | `studio.rs`、`shell/mod.rs` | `Session::state_at` 构建并缓存 `PanelState`。`Shell::sync_state` 同步当前页面，切换设备时 `load_form` 从卡片载入 `DeviceDraft`。 |

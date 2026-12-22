@@ -3,7 +3,7 @@
 use super::super::studio::Card;
 use super::*;
 use crate::protocol::ReadingStatus;
-use ningora::ui::{Align, Justify, View};
+use ningora::prelude::{col, Align, Justify, View};
 use ningora::widgets::{PowerCard, PowerTone};
 use std::collections::HashMap;
 
@@ -138,28 +138,49 @@ fn power_state(card: &Card, stale: bool) -> (&'static str, PowerTone) {
 }
 
 impl Shell {
+    pub(super) fn devices_summary(&self) -> String {
+        if self.state.cards.is_empty() {
+            return String::new();
+        }
+        let updated = summary_line(self.state.sequence, self.state.published_ms, self.state.stale);
+        if self.state.cards.len() == 1 || self.state.stale {
+            return updated;
+        }
+        let low = self
+            .state
+            .cards
+            .iter()
+            .filter(|card| power_state(card, false).1 == PowerTone::Low)
+            .count();
+        if low == 0 {
+            updated
+        } else {
+            format!("{low} 台低电量  ·  {updated}")
+        }
+    }
+
     pub(super) fn devices_view(&self, origin: Rect) -> View<UiMessage> {
-        const GAP: f32 = 18.;
+        const GAP: f32 = 16.;
         let cards = &self.state.cards;
         if cards.is_empty() {
-            return View::column()
-                .width_percent(100.)
-                .height(origin.h)
-                .justify_content(Justify::Center)
-                .align_items(Align::Center)
-                .gap(18.0)
-                .child(View::custom(260., 128., |paint, rect, _| widgets::device_group(paint, rect)))
-                .child(View::text("还没有设备"))
-                .child(
-                    View::primary_button("接入第一台设备", UiMessage::Activate(ID_ADD))
-                        .key("devices-empty-add")
-                        .width(160.0)
-                        .height(38.0),
-                );
+            let add = View::primary_button("接入第一台设备", UiMessage::Activate(ID_ADD))
+                .key("devices-empty-add")
+                .width(160.0)
+                .height(38.0);
+            let empty = col![
+                View::custom(260., 128., |paint, rect, _| widgets::device_group(paint, rect)),
+                View::empty_state("还没有设备", "接入后即可在托盘查看电量").padding(0.0),
+                add,
+            ]
+            .align_items(Align::Center)
+            .gap(18.0);
+            return View::center(empty).min_height(origin.h);
         }
         let space = origin.w - 20.;
+        // Use the fewest columns that keep the same row count: 5 devices
+        // fit better as 3 + 2 than as 4 + 1 on a wide monitor.
         let fit = (((space + GAP) / (290. + GAP)) as usize).clamp(1, cards.len());
-        let columns = if cards.len() == 4 && fit == 3 { 2 } else { fit };
+        let columns = cards.len().div_ceil(cards.len().div_ceil(fit));
         let width = ((space + GAP) / columns as f32 - GAP).min(488.);
         let height = if cards.len() <= columns {
             (width * 1.055).min((origin.h - 20.).max(280.))
@@ -257,8 +278,28 @@ mod tests {
     }
 
     #[test]
+    fn summary_counts_only_current_low_readings() -> std::io::Result<()> {
+        let dir = crate::test_support::temp_dir()?;
+        let store = crate::config::ConfigStore::new(dir.path().to_owned());
+        let mut shell = Shell::new(Session::open("devices", None, store));
+        let state = Rc::make_mut(&mut shell.state);
+        state.stale = false;
+        state.sequence = 1;
+        state.cards = vec![
+            card("a", Some(35), ReadingStatus::Ok),
+            card("b", Some(10), ReadingStatus::Charging),
+            card("c", Some(5), ReadingStatus::Offline),
+            card("d", Some(0), ReadingStatus::Disabled),
+        ];
+        assert!(shell.devices_summary().starts_with("1 台低电量"));
+        Rc::make_mut(&mut shell.state).stale = true;
+        assert_eq!(shell.devices_summary(), "读数已过期");
+        Ok(())
+    }
+
+    #[test]
     fn tracks_follow_reordered_devices_and_sleep_when_hidden() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::test_support::temp_dir()?;
         let store = crate::config::ConfigStore::new(dir.path().to_owned());
         let mut session = Session::open("devices", None, store);
         let mut snapshot = session.state();
