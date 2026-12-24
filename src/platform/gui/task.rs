@@ -5,7 +5,6 @@
 //! stayed set and the refresh button stopped working for the rest of the
 //! session. This module keeps that invariant in one place.
 
-use native_windows_gui as nwg;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,11 +20,11 @@ impl Drop for BusyGuard {
 
 /// Runs `job` on a worker thread and always restores the busy flag.
 ///
-/// `sender` is notified after the job finishes, including when it panicked, so
-/// the UI can re-enable its controls and show an empty result. Returns `false`
-/// when the thread could not be spawned; the busy flag is already cleared in
-/// that case and the caller should report the failure.
-pub fn spawn(busy: Arc<AtomicBool>, sender: nwg::NoticeSender, job: impl FnOnce() + Send + 'static) -> bool {
+/// `notify` is invoked after the job finishes, including when it panicked, so
+/// the UI can re-enable its controls and drain results. Returns `false` when
+/// the thread could not be spawned; the busy flag is already cleared in that
+/// case and the caller should report the failure.
+pub fn spawn(busy: Arc<AtomicBool>, notify: impl FnOnce() + Send + 'static, job: impl FnOnce() + Send + 'static) -> bool {
     let reset_on_failure = Arc::clone(&busy);
     let worker = std::thread::Builder::new()
         .name("battery-tray-worker".to_owned())
@@ -38,7 +37,7 @@ pub fn spawn(busy: Arc<AtomicBool>, sender: nwg::NoticeSender, job: impl FnOnce(
             if outcome.is_err() {
                 crate::diag_warn!("后台任务异常退出");
             }
-            sender.notice();
+            notify();
         });
     match worker {
         Ok(_) => true,
@@ -65,5 +64,24 @@ mod tests {
         };
         assert!(worker.join().is_ok());
         assert!(!busy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn spawn_clears_busy_before_notify() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let observed = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let notify_busy = Arc::clone(&busy);
+        let notify_observed = Arc::clone(&observed);
+        assert!(spawn(
+            busy,
+            move || {
+                notify_observed.store(notify_busy.load(Ordering::Acquire), Ordering::Release);
+                let _sent = tx.send(());
+            },
+            || {}
+        ));
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
+        assert!(!observed.load(Ordering::Acquire));
     }
 }

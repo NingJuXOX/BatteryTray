@@ -61,10 +61,3 @@ impl From<windows::core::Error> for BatteryTrayError {
         Self::Shell(error.to_string())
     }
 }
-
-#[cfg(windows)]
-impl From<native_windows_gui::NwgError> for BatteryTrayError {
-    fn from(error: native_windows_gui::NwgError) -> Self {
-        Self::Gui(error.to_string())
-    }
-}

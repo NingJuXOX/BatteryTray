@@ -28,16 +28,6 @@ thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]
 ningora = { path = "../ningora", features = ["device-widgets", "file-dialog"] }
-# Only the features the tray still uses. Deleting the legacy windows dropped
-# file-dialog, list-view, listbox, combobox, textbox, clipboard and message-window.
-native-windows-gui = { version = "1.0.12", default-features = false, features = [
-    "timer",
-    "notice",
-    "cursor",
-    "image-decoder",
-    "tray-notification",
-    "menu",
-] }
 windows = { version = "0.58", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",

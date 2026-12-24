@@ -1,16 +1,16 @@
 //! Resident tray process.
 //!
-//! `run` starts the native notification-area loop. `TrayState` owns icon
-//! slots, debounces refresh requests, collects results from read workers,
-//! publishes snapshots, syncs configuration changes, and raises low-battery,
-//! connect and removal notifications; `TraySlot` builds and updates each
-//! percentage icon.
-#![allow(deprecated)]
+//! `run` starts the native Win32 notification-area loop on a single hidden
+//! window. `TrayState` owns icon slots (`Shell_NotifyIconW`), debounces refresh
+//! requests, collects results from read workers, publishes snapshots, syncs
+//! configuration changes, and raises low-battery, connect and removal
+//! notifications. Context menus are built on demand and icons are converted
+//! straight from RGBA to `HICON`.
 
 use crate::battery::{BatteryReader, HidInterface, SharedReadingCache};
 use crate::config::{ConfigStore, INTERVAL_CHOICES};
 use crate::error::{BatteryTrayError, Result};
-use crate::icon::{device_icon_rgba, icon_bytes, tray_icon_rgba, TrayStyle};
+use crate::icon::{device_icon_rgba, tray_icon_rgba, TrayStyle};
 use crate::platform::hid::WindowsHidBackend;
 use crate::platform::sync::{NamedMutex, TRAY_MUTEX_NAME};
 use crate::platform::system::{self, AutostartState};
@@ -19,21 +19,58 @@ use crate::profiles::{custom_profile, enabled_profiles, tray_profiles, DevicePro
 use crate::protocol::{Reading, ReadingStatus};
 use crate::refresh::{compose_tooltip, low_battery_action, LowBattery};
 use crate::snapshot;
-use native_windows_gui as nwg;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Command;
-use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, TRUE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPV5HEADER, BI_BITFIELDS, DIB_RGB_COLORS, HDC, HGDIOBJ,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+    GWLP_USERDATA, HICON, HMENU, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_POPUP,
+};
 
 /// Key of the placeholder icon shown while the device list is empty.
 const EMPTY_SLOT_KEY: &str = "__no_devices__";
+const TRAY_WINDOW_CLASS: &str = "BatteryTrayHost";
 const TRAY_WINDOW: &str = "BatteryTray · 托盘主窗口";
-const WM_DEVICE_ORDER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x52;
+const WM_DEVICE_ORDER: u32 = WM_APP + 0x52;
 const WM_TRAY_STYLE: u32 = WM_DEVICE_ORDER + 1;
 const WM_REFRESH: u32 = WM_TRAY_STYLE + 1;
 const WM_CONFIG_CHANGED: u32 = WM_REFRESH + 1;
+const WM_WORKER_DONE: u32 = WM_CONFIG_CHANGED + 1;
+const WM_TRAY_ICON: u32 = WM_WORKER_DONE + 1;
+
+const TIMER_REFRESH: usize = 1;
+const TIMER_CONFIG: usize = 2;
+const TIMER_DEBOUNCE: usize = 3;
+
+const MENU_OPEN: u32 = 1001;
+const MENU_REFRESH: u32 = 1002;
+const MENU_AUTOSTART: u32 = 1003;
+const MENU_EXIT: u32 = 1004;
+const MENU_INTERVAL_BASE: u32 = 2000;
+
+const WM_DEVICECHANGE: u32 = 0x0219;
+const DBT_DEVNODES_CHANGED: u32 = 0x0007;
+const DBT_DEVICEARRIVAL: u32 = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: u32 = 0x8004;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 
 /// Wake the tray after the atomic save. The configuration timer remains a fallback.
 #[cfg(not(test))]
@@ -58,14 +95,25 @@ pub(crate) fn notify_config_changed() {
 
 #[cfg(not(test))]
 fn post_tray_message(message: u32) {
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
     let title = crate::platform::wide(TRAY_WINDOW);
     // SAFETY: the title is NUL-terminated and the posted message contains no pointers.
     unsafe {
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
-            let _posted = PostMessageW(hwnd, message, None, None);
+            let _posted = PostMessageW(hwnd, message, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+fn post_hwnd_message(raw_hwnd: isize, message: u32) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    // SAFETY: `message` carries no pointers; if the window is already gone
+    // PostMessageW simply returns an error which we ignore.
+    unsafe {
+        let _posted = PostMessageW(hwnd, message, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -127,6 +175,16 @@ mod tests {
         assert!(order_visible(&mut visible, &profiles));
         assert_eq!(visible, [profiles[0].clone(), profiles[2].clone()]);
         assert!(!order_visible(&mut visible, &profiles));
+    }
+
+    #[test]
+    fn make_icon_builds_native_hicon_from_rgba() {
+        let image = device_icon_rgba("mouse", Some(75), 32, false, false);
+        let icon = make_icon(&image);
+        assert!(icon.is_ok(), "make_icon failed: {icon:?}");
+        if let Ok(icon) = icon {
+            assert!(!icon.raw().0.is_null());
+        }
     }
 
     fn interface(path: &str) -> HidInterface {
@@ -300,61 +358,71 @@ pub fn run() -> Result<()> {
     let store = ConfigStore::from_env();
     // Keep tray and windows on the same DPI awareness path.
     crate::platform::gui::enable_dpi_awareness();
-    nwg::init().map_err(|error| BatteryTrayError::Gui(error.to_string()))?;
-    if let Err(error) = nwg::Font::set_global_family("Microsoft YaHei UI") {
-        crate::diag_err!("设置默认字体失败：{error}");
+
+    // SAFETY: `GetModuleHandleW(None)` returns this process's module handle.
+    let module =
+        unsafe { GetModuleHandleW(None) }.map_err(|error| BatteryTrayError::Gui(format!("获取模块句柄失败：{error}")))?;
+    let hinstance = HINSTANCE(module.0);
+    let class_name = crate::platform::wide(TRAY_WINDOW_CLASS);
+    let title = crate::platform::wide(TRAY_WINDOW);
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    // SAFETY: `class_name` is NUL-terminated and outlives `RegisterClassW`.
+    if unsafe { RegisterClassW(&wc) } == 0 {
+        return Err(BatteryTrayError::Gui(format!("注册托盘窗口类失败：{}", std::io::Error::last_os_error())));
     }
+    // Create a hidden top-level popup window (not HWND_MESSAGE) so FindWindowW,
+    // WM_DEVICECHANGE, WM_POWERBROADCAST and TaskbarCreated are all delivered.
+    // SAFETY: class was registered above, buffers are NUL-terminated, and no
+    // parent window or extra creation data is passed.
+    let hwnd = match unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            -32000,
+            -32000,
+            1,
+            1,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(error) => {
+            // SAFETY: balances the RegisterClassW call above.
+            let _unreg = unsafe { UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance) };
+            return Err(BatteryTrayError::Gui(format!("创建托盘主窗口失败：{error}")));
+        }
+    };
+
+    let taskbar_msg_name = crate::platform::wide("TaskbarCreated");
+    // SAFETY: NUL-terminated static message name.
+    let taskbar_created = unsafe { RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr())) };
+
     let queue = Arc::new(Mutex::new(VecDeque::new()));
     let busy = Arc::new(AtomicBool::new(false));
     let interfaces = Arc::new(Mutex::new(Arc::<[HidInterface]>::default()));
     let dirty = Arc::new(AtomicBool::new(true));
-    let mut root = nwg::Window::default();
-    nwg::Window::builder()
-        .title(TRAY_WINDOW)
-        .size((1, 1))
-        .position((-32000, -32000))
-        .flags(nwg::WindowFlags::POPUP)
-        .build(&mut root)
-        .map_err(gui_error)?;
-    let mut notice = nwg::Notice::default();
-    nwg::Notice::builder().parent(&root).build(&mut notice).map_err(gui_error)?;
-    let mut refresh_timer = nwg::Timer::default();
-    nwg::Timer::builder()
-        .parent(&root)
-        .interval(60_000)
-        .stopped(false)
-        .build(&mut refresh_timer)
-        .map_err(gui_error)?;
-    let mut config_timer = nwg::Timer::default();
-    nwg::Timer::builder()
-        .parent(&root)
-        .interval(3000)
-        .stopped(false)
-        .build(&mut config_timer)
-        .map_err(gui_error)?;
-    let mut debounce_timer = nwg::Timer::default();
-    nwg::Timer::builder()
-        .parent(&root)
-        .interval(600)
-        .stopped(true)
-        .build(&mut debounce_timer)
-        .map_err(gui_error)?;
-    let mut state = TrayState {
+
+    let state = Box::new(RefCell::new(TrayState {
         style: crate::platform::gui::tray_style(store.directory()),
         store,
-        root,
-        notice,
-        refresh_timer,
-        config_timer,
-        debounce_timer,
+        hwnd,
+        taskbar_created,
         slots: Vec::new(),
-        handlers: Vec::new(),
-        raw_handler: None,
         policy: FailurePolicy::default(),
         readings: HashMap::new(),
         alerted: HashSet::new(),
         interval: 60,
-        autostart: AutostartState::Disabled,
+        autostart: system::autostart_state(),
         queue,
         busy,
         interfaces,
@@ -370,96 +438,276 @@ pub fn run() -> Result<()> {
         queued_manual: false,
         config_signature: Vec::new(),
         enabled_cache: Vec::new(),
-        menu_state: None,
         exit_requested: false,
         sequence: 0,
         last_request: None,
-        weak: Weak::new(),
-    };
-    state.interval = state.load_interval();
-    state.apply_interval();
-    let state = Rc::new(RefCell::new(state));
-    state.borrow_mut().weak = Rc::downgrade(&state);
+    }));
+
+    // SAFETY: `state` stays pinned on the heap inside `Box` for the entire
+    // message loop and is cleared from `GWLP_USERDATA` before `state` drops.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*state as *const RefCell<TrayState>) as isize);
+    }
+
     {
         let mut state_ref = state.borrow_mut();
-        let weak_root = Rc::downgrade(&state);
-        let root_handler = nwg::full_bind_event_handler(&state_ref.root.handle, move |event, data, handle| {
-            if let Some(state) = weak_root.upgrade() {
-                if let Ok(mut state) = state.try_borrow_mut() {
-                    state.on_event(event, data, handle);
-                }
-            }
-        });
-        state_ref.handlers.push(root_handler);
-        let weak_raw = Rc::downgrade(&state);
-        // SAFETY: NWG owns the subclass lifetime and unbinds it through the
-        // returned handle. The callback only touches Windows messages and the
-        // single-threaded UI state behind RefCell.
-        let raw = nwg::bind_raw_event_handler(&state_ref.root.handle, 0x10001, move |_hwnd, msg, wparam, _lparam| {
-            let Some(state) = weak_raw.upgrade() else {
-                return Some(0);
-            };
-            let Ok(mut state) = state.try_borrow_mut() else {
-                return None;
-            };
-            match msg {
-                WM_TRAY_STYLE => {
-                    state.style = crate::platform::gui::tray_style(state.store.directory());
-                    state.refresh_all_visuals();
-                    Some(0)
-                }
-                WM_REFRESH => {
-                    if let Some(token) = snapshot::take_request(state.store.directory()) {
-                        state.last_request = Some(token);
-                    }
-                    state.request_refresh(true);
-                    Some(0)
-                }
-                WM_CONFIG_CHANGED => {
-                    crate::config::forget_config(&state.store.path());
-                    if state.sync_configuration() {
-                        state.request_refresh(true);
-                    }
-                    Some(0)
-                }
-                WM_DEVICE_ORDER => {
-                    crate::config::forget_config(&state.store.path());
-                    let config = state.store.snapshot();
-                    state.sync_order(config.profiles());
-                    Some(0)
-                }
-                0x0219 if matches!(wparam as u32, 0x0007 | 0x8000 | 0x8004) => {
-                    state.policy.reset();
-                    state.interfaces_dirty.store(true, Ordering::Release);
-                    state.debounce_refresh(600);
-                    Some(0)
-                }
-                0x0218 if matches!(wparam as u32, 0x0007 | 0x0012) => {
-                    state.interfaces_dirty.store(true, Ordering::Release);
-                    state.debounce_refresh(1200);
-                    Some(0)
-                }
-                _ => None,
-            }
-        })
-        .map_err(gui_error)?;
-        state_ref.raw_handler = Some(raw);
+        state_ref.interval = state_ref.load_interval();
+        state_ref.apply_interval();
+        // SAFETY: `hwnd` is a live window owned by this thread.
+        let _config_timer = unsafe { SetTimer(hwnd, TIMER_CONFIG, 3000, None) };
         state_ref.sync_configuration();
         state_ref.request_refresh(true);
     }
-    nwg::dispatch_thread_events();
-    if let Ok(mut state) = state.try_borrow_mut() {
-        state.cleanup();
+
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: `msg` is a valid local buffer; passing None receives messages
+        // for all windows on this thread.
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 <= 0 {
+            break;
+        }
+        // SAFETY: forwards the retrieved message to the window procedure.
+        unsafe {
+            let _translated = TranslateMessage(&msg);
+            let _dispatched = DispatchMessageW(&msg);
+        }
+    }
+
+    state.borrow_mut().cleanup();
+    // SAFETY: clears our raw pointer before destroying the window and dropping
+    // `state`, then unregisters the class.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _destroyed = DestroyWindow(hwnd);
+        let _unreg = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
     }
     drop(state);
-    if let Some(instance) = instance {
-        drop(instance);
-    }
+    drop(instance);
     Ok(())
 }
 
-fn gui_error(error: nwg::NwgError) -> BatteryTrayError {
-    BatteryTrayError::Gui(error.to_string())
+/// Window procedure for the single hidden tray host window.
+///
+/// # Safety
+/// Called exclusively by Windows during message dispatch on the tray thread.
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+
+    match msg {
+        WM_CLOSE => {
+            // SAFETY: destroys this live window owned by the calling thread.
+            unsafe {
+                let _destroyed = DestroyWindow(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            // SAFETY: signals the thread's message loop to exit cleanly.
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+
+    // SAFETY: `GWLP_USERDATA` either holds 0 or the live `Box<RefCell<TrayState>>`
+    // address stored by `run` for the duration of the message loop.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<TrayState>;
+    if ptr.is_null() {
+        // SAFETY: forwards unhandled messages to the default window procedure.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: `ptr` is non-null and remains alive on this thread while the
+    // message loop runs.
+    let cell = unsafe { &*ptr };
+
+    if msg == WM_TRAY_ICON {
+        let event = (lparam.0 & 0xFFFF) as u32;
+        if event == WM_LBUTTONUP || event == NIN_BALLOONUSERCLICK {
+            launch("--panel");
+            return LRESULT(0);
+        }
+        if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+            // Never hold the RefCell borrow across TrackPopupMenu: it runs a
+            // nested message loop that may deliver timers or worker notices.
+            let interval = cell.try_borrow().map(|state| state.interval).unwrap_or(60);
+            let autostart = system::autostart_state();
+            if let Some(command) = show_context_menu(hwnd, autostart, interval) {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.autostart = autostart;
+                    state.handle_menu_command(command);
+                }
+            }
+            return LRESULT(0);
+        }
+        return LRESULT(0);
+    }
+
+    let Ok(mut state) = cell.try_borrow_mut() else {
+        // SAFETY: if re-entered while borrowed, fall back to default handling.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+
+    if state.taskbar_created != 0 && msg == state.taskbar_created {
+        state.readd_all_slots();
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_WORKER_DONE => {
+            state.drain_results();
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_REFRESH => state.request_refresh(false),
+                TIMER_CONFIG => {
+                    let mut refresh = state.sync_configuration();
+                    if let Some(token) = snapshot::take_request(state.store.directory()) {
+                        if state.last_request != Some(token) {
+                            state.last_request = Some(token);
+                            refresh = true;
+                        }
+                    }
+                    if refresh {
+                        state.request_refresh(true);
+                    }
+                }
+                TIMER_DEBOUNCE => {
+                    // SAFETY: stops the one-shot debounce timer on this window.
+                    let _killed = unsafe { KillTimer(hwnd, TIMER_DEBOUNCE) };
+                    state.request_refresh(false);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_STYLE => {
+            state.style = crate::platform::gui::tray_style(state.store.directory());
+            state.refresh_all_visuals();
+            LRESULT(0)
+        }
+        WM_REFRESH => {
+            if let Some(token) = snapshot::take_request(state.store.directory()) {
+                state.last_request = Some(token);
+            }
+            state.request_refresh(true);
+            LRESULT(0)
+        }
+        WM_CONFIG_CHANGED => {
+            crate::config::forget_config(&state.store.path());
+            if state.sync_configuration() {
+                state.request_refresh(true);
+            }
+            LRESULT(0)
+        }
+        WM_DEVICE_ORDER => {
+            crate::config::forget_config(&state.store.path());
+            let config = state.store.snapshot();
+            state.sync_order(config.profiles());
+            LRESULT(0)
+        }
+        WM_DEVICECHANGE if matches!(wparam.0 as u32, DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+            state.policy.reset();
+            state.interfaces_dirty.store(true, Ordering::Release);
+            state.debounce_refresh(600);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if matches!(wparam.0 as u32, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) => {
+            state.interfaces_dirty.store(true, Ordering::Release);
+            state.debounce_refresh(1200);
+            LRESULT(0)
+        }
+        // SAFETY: forwards all other messages to the default window procedure.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+enum MenuCommand {
+    Open,
+    Refresh,
+    Autostart,
+    Interval(u32),
+    Exit,
+}
+
+fn show_context_menu(hwnd: HWND, autostart: AutostartState, interval: u32) -> Option<MenuCommand> {
+    // SAFETY: creates, populates, displays and always destroys the temporary
+    // popup menu and its submenu on the UI thread.
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let submenu = match CreatePopupMenu() {
+            Ok(submenu) => submenu,
+            Err(_) => {
+                let _destroyed = DestroyMenu(menu);
+                return None;
+            }
+        };
+        let mut submenu_attached = false;
+        let append_item = |target: HMENU, flags, id: usize, text: &str| {
+            let wide = crate::platform::wide(text);
+            let _ok = AppendMenuW(target, flags, id, PCWSTR(wide.as_ptr()));
+        };
+
+        append_item(menu, MF_STRING, MENU_OPEN as usize, "打开面板");
+        let _sep = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        append_item(menu, MF_STRING, MENU_REFRESH as usize, "立即刷新");
+        let auto_flags = if autostart == AutostartState::Enabled {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        append_item(menu, auto_flags, MENU_AUTOSTART as usize, "开机自启");
+
+        for (index, (seconds, label)) in INTERVAL_CHOICES.iter().enumerate() {
+            let flags = if *seconds == interval {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            append_item(submenu, flags, (MENU_INTERVAL_BASE + index as u32) as usize, label);
+        }
+        let submenu_label = crate::platform::wide("刷新间隔");
+        if AppendMenuW(menu, MF_POPUP, submenu.0 as usize, PCWSTR(submenu_label.as_ptr())).is_ok() {
+            submenu_attached = true;
+        }
+        let _sep = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        append_item(menu, MF_STRING, MENU_EXIT as usize, "退出");
+
+        let mut pt = POINT::default();
+        let _got = GetCursorPos(&mut pt);
+        let _fg = SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        // Required per MSDN so the popup menu dismisses cleanly on subsequent clicks.
+        let _null = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        if !submenu_attached {
+            let _destroyed = DestroyMenu(submenu);
+        }
+        let _destroyed = DestroyMenu(menu);
+
+        let id = chosen.0 as u32;
+        match id {
+            MENU_OPEN => Some(MenuCommand::Open),
+            MENU_REFRESH => Some(MenuCommand::Refresh),
+            MENU_AUTOSTART => Some(MenuCommand::Autostart),
+            MENU_EXIT => Some(MenuCommand::Exit),
+            n if n >= MENU_INTERVAL_BASE => {
+                let index = (n - MENU_INTERVAL_BASE) as usize;
+                INTERVAL_CHOICES
+                    .get(index)
+                    .map(|(seconds, _)| MenuCommand::Interval(*seconds))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn launch(argument: &str) {
@@ -473,18 +721,120 @@ fn launch(argument: &str) {
     }
 }
 
+#[derive(Debug)]
+struct OwnedIcon(HICON);
+
+impl OwnedIcon {
+    fn raw(&self) -> HICON {
+        self.0
+    }
+}
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            // SAFETY: this wrapper exclusively owns the HICON created by `CreateIconIndirect`.
+            let _destroyed = unsafe { DestroyIcon(self.0) };
+        }
+    }
+}
+
+fn make_icon(image: &image::RgbaImage) -> Result<OwnedIcon> {
+    let width = i32::try_from(image.width()).map_err(|_| BatteryTrayError::Invalid("图标宽度超出范围".to_owned()))?;
+    let height = i32::try_from(image.height()).map_err(|_| BatteryTrayError::Invalid("图标高度超出范围".to_owned()))?;
+    if width <= 0 || height <= 0 {
+        return Err(BatteryTrayError::Invalid("图标尺寸无效".to_owned()));
+    }
+    let header = BITMAPV5HEADER {
+        bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
+        bV5Width: width,
+        // Negative height creates a top-down DIB matching `RgbaImage` row order.
+        bV5Height: -height,
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5RedMask: 0x00FF_0000,
+        bV5GreenMask: 0x0000_FF00,
+        bV5BlueMask: 0x0000_00FF,
+        bV5AlphaMask: 0xFF00_0000,
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `header` is a valid initialized BITMAPV5HEADER whose layout
+    // begins with `BITMAPINFOHEADER`; `bits` receives the DIB pixel pointer.
+    let color = unsafe {
+        CreateDIBSection(
+            HDC::default(),
+            (&header as *const BITMAPV5HEADER).cast::<BITMAPINFO>(),
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )
+    }
+    .map_err(|error| BatteryTrayError::Gui(format!("创建图标位图失败：{error}")))?;
+    if color.0.is_null() || bits.is_null() {
+        if !color.0.is_null() {
+            // SAFETY: frees the incomplete bitmap created above.
+            let _deleted = unsafe { DeleteObject(HGDIOBJ(color.0)) };
+        }
+        return Err(BatteryTrayError::Gui("CreateDIBSection 返回空指针".to_owned()));
+    }
+    let src = image.as_raw();
+    let len = src.len();
+    // SAFETY: `CreateDIBSection` allocated `width * height * 4 == len` writable bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), len) };
+    for (source, target) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        // RGBA -> BGRA
+        target[0] = source[2];
+        target[1] = source[1];
+        target[2] = source[0];
+        target[3] = source[3];
+    }
+    // SAFETY: creates a 1-bpp monochrome AND mask bitmap of matching dimensions.
+    let mask = unsafe { CreateBitmap(width, height, 1, 1, None) };
+    if mask.0.is_null() {
+        // SAFETY: releases the color bitmap before returning the error.
+        let _deleted = unsafe { DeleteObject(HGDIOBJ(color.0)) };
+        return Err(BatteryTrayError::Gui("创建图标掩码失败".to_owned()));
+    }
+    let info = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+    // SAFETY: `CreateIconIndirect` copies both bitmaps into the returned HICON,
+    // so both temporary bitmaps are deleted immediately afterwards.
+    let created = unsafe { CreateIconIndirect(&info) };
+    // SAFETY: releases the temporary bitmaps created above exactly once.
+    unsafe {
+        let _deleted_color = DeleteObject(HGDIOBJ(color.0));
+        let _deleted_mask = DeleteObject(HGDIOBJ(mask.0));
+    }
+    let hicon = created.map_err(|error| BatteryTrayError::Gui(format!("创建托盘图标失败：{error}")))?;
+    if hicon.0.is_null() {
+        return Err(BatteryTrayError::Gui("CreateIconIndirect 返回空句柄".to_owned()));
+    }
+    Ok(OwnedIcon(hicon))
+}
+
+fn copy_utf16<const N: usize>(dst: &mut [u16; N], text: &str) {
+    let mut index = 0;
+    for unit in text.encode_utf16() {
+        if index + 1 >= N {
+            break;
+        }
+        dst[index] = unit;
+        index += 1;
+    }
+    dst[index] = 0;
+}
+
+enum BalloonIcon {
+    Info,
+    Warning,
+}
+
 struct TraySlot {
-    window: nwg::Window,
-    tray: nwg::TrayNotification,
-    icon: nwg::Icon,
-    menu: nwg::Menu,
-    open: nwg::MenuItem,
-    refresh: nwg::MenuItem,
-    autostart: nwg::MenuItem,
-    _interval_menu: nwg::Menu,
-    intervals: Vec<(u32, nwg::MenuItem)>,
-    exit: nwg::MenuItem,
-    _separators: Vec<nwg::MenuSeparator>,
+    id: u32,
+    icon: OwnedIcon,
+    tip: String,
     profile: Option<DeviceProfile>,
     shown: bool,
     // assign_slots invalidates this whenever the profile (including icon paths) changes.
@@ -494,93 +844,12 @@ struct TraySlot {
 
 impl TraySlot {
     fn create(index: usize) -> Result<Self> {
-        let mut window = nwg::Window::default();
-        nwg::Window::builder()
-            .title("电量托盘 · 图标槽")
-            .size((1, 1))
-            .position((-32000, -32000 - index as i32))
-            .flags(nwg::WindowFlags::POPUP)
-            .build(&mut window)
-            .map_err(gui_error)?;
         let image = device_icon_rgba("device", None, 32, false, taskbar_is_light());
         let icon = make_icon(&image)?;
-        let mut tray = nwg::TrayNotification::default();
-        nwg::TrayNotification::builder()
-            .parent(&window)
-            .icon(Some(&icon))
-            .tip(Some("电量托盘"))
-            .visible(false)
-            .build(&mut tray)
-            .map_err(gui_error)?;
-        let mut menu = nwg::Menu::default();
-        nwg::Menu::builder()
-            .popup(true)
-            .parent(&window)
-            .build(&mut menu)
-            .map_err(gui_error)?;
-        let mut open = nwg::MenuItem::default();
-        nwg::MenuItem::builder()
-            .text("打开面板")
-            .parent(&menu)
-            .build(&mut open)
-            .map_err(gui_error)?;
-        let mut separator1 = nwg::MenuSeparator::default();
-        nwg::MenuSeparator::builder()
-            .parent(&menu)
-            .build(&mut separator1)
-            .map_err(gui_error)?;
-        let mut refresh = nwg::MenuItem::default();
-        nwg::MenuItem::builder()
-            .text("立即刷新")
-            .parent(&menu)
-            .build(&mut refresh)
-            .map_err(gui_error)?;
-        let mut autostart = nwg::MenuItem::default();
-        nwg::MenuItem::builder()
-            .text("开机自启")
-            .parent(&menu)
-            .check(false)
-            .build(&mut autostart)
-            .map_err(gui_error)?;
-        let mut interval_menu = nwg::Menu::default();
-        nwg::Menu::builder()
-            .text("刷新间隔")
-            .parent(&menu)
-            .build(&mut interval_menu)
-            .map_err(gui_error)?;
-        let mut intervals = Vec::new();
-        for (seconds, label) in INTERVAL_CHOICES {
-            let mut item = nwg::MenuItem::default();
-            nwg::MenuItem::builder()
-                .text(label)
-                .parent(&interval_menu)
-                .build(&mut item)
-                .map_err(gui_error)?;
-            intervals.push((*seconds, item));
-        }
-        let mut separator2 = nwg::MenuSeparator::default();
-        nwg::MenuSeparator::builder()
-            .parent(&menu)
-            .build(&mut separator2)
-            .map_err(gui_error)?;
-        let mut exit = nwg::MenuItem::default();
-        nwg::MenuItem::builder()
-            .text("退出")
-            .parent(&menu)
-            .build(&mut exit)
-            .map_err(gui_error)?;
         Ok(Self {
-            window,
-            tray,
+            id: 1 + index as u32,
             icon,
-            menu,
-            open,
-            refresh,
-            autostart,
-            _interval_menu: interval_menu,
-            intervals,
-            exit,
-            _separators: vec![separator1, separator2],
+            tip: "电量托盘".to_owned(),
             profile: None,
             shown: false,
             last_visual: None,
@@ -588,13 +857,79 @@ impl TraySlot {
         })
     }
 
+    fn base_data(&self, hwnd: HWND) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: self.id, ..Default::default() }
+    }
+
+    fn show(&mut self, hwnd: HWND) {
+        let mut data = self.base_data(hwnd);
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = WM_TRAY_ICON;
+        data.hIcon = self.icon.raw();
+        copy_utf16(&mut data.szTip, &self.tip);
+        // SAFETY: `data` is initialized with valid `cbSize`, `hwnd` and live `hIcon`.
+        let _ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+        self.shown = true;
+    }
+
+    fn readd(&self, hwnd: HWND) {
+        if !self.shown {
+            return;
+        }
+        let mut data = self.base_data(hwnd);
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = WM_TRAY_ICON;
+        data.hIcon = self.icon.raw();
+        copy_utf16(&mut data.szTip, &self.tip);
+        // SAFETY: re-registers the still-live icon after Explorer restarts.
+        let _ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+    }
+
+    fn set_icon(&mut self, hwnd: HWND, icon: OwnedIcon) {
+        let old = std::mem::replace(&mut self.icon, icon);
+        if self.shown {
+            let mut data = self.base_data(hwnd);
+            data.uFlags = NIF_ICON;
+            data.hIcon = self.icon.raw();
+            // SAFETY: `self.icon` is live; `old` stays alive until after the shell swaps it.
+            let _ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        }
+        drop(old);
+    }
+
+    fn set_tip(&mut self, hwnd: HWND, tip: String) {
+        self.tip = tip;
+        if self.shown {
+            let mut data = self.base_data(hwnd);
+            data.uFlags = NIF_TIP;
+            copy_utf16(&mut data.szTip, &self.tip);
+            // SAFETY: `data` carries a NUL-terminated tooltip string.
+            let _ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        }
+    }
+
+    fn show_balloon(&self, hwnd: HWND, message: &str, title: &str, kind: BalloonIcon) {
+        let mut data = self.base_data(hwnd);
+        data.uFlags = NIF_INFO;
+        copy_utf16(&mut data.szInfo, message);
+        copy_utf16(&mut data.szInfoTitle, title);
+        data.dwInfoFlags = match kind {
+            BalloonIcon::Info => NIIF_INFO,
+            BalloonIcon::Warning => NIIF_WARNING,
+        };
+        // SAFETY: `data` carries NUL-terminated info and title strings.
+        let _ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
     fn key(&self) -> Option<&str> {
         self.profile.as_ref().map(|profile| profile.key.as_str())
     }
 
-    fn hide(&mut self) {
+    fn hide(&mut self, hwnd: HWND) {
         if self.shown {
-            self.tray.set_visibility(false);
+            let data = self.base_data(hwnd);
+            // SAFETY: removes this slot's icon by `(hwnd, id)`.
+            let _ok = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
             self.shown = false;
         }
         self.profile = None;
@@ -611,15 +946,10 @@ struct WorkerResult {
 
 struct TrayState {
     store: ConfigStore,
-    root: nwg::Window,
-    notice: nwg::Notice,
-    refresh_timer: nwg::Timer,
-    config_timer: nwg::Timer,
-    debounce_timer: nwg::Timer,
+    hwnd: HWND,
+    taskbar_created: u32,
     style: TrayStyle,
     slots: Vec<TraySlot>,
-    handlers: Vec<nwg::EventHandler>,
-    raw_handler: Option<nwg::RawEventHandler>,
     policy: FailurePolicy,
     readings: HashMap<String, Reading>,
     /// Devices already notified for the current below-threshold episode.
@@ -649,12 +979,9 @@ struct TrayState {
     queued_manual: bool,
     config_signature: Vec<DeviceProfile>,
     enabled_cache: Vec<DeviceProfile>,
-    /// 上一次写进菜单的（开机自启, 刷新间隔）。勾选状态没变就不必再逐项调用。
-    menu_state: Option<(AutostartState, u32)>,
     exit_requested: bool,
     sequence: u64,
     last_request: Option<u128>,
-    weak: Weak<RefCell<TrayState>>,
 }
 
 impl TrayState {
@@ -663,89 +990,33 @@ impl TrayState {
     }
 
     fn apply_interval(&self) {
-        self.refresh_timer.set_interval(self.interval.saturating_mul(1000));
-        self.refresh_timer.start();
+        // SAFETY: `self.hwnd` is live while `TrayState` drives the message loop.
+        let _timer = unsafe { SetTimer(self.hwnd, TIMER_REFRESH, self.interval.saturating_mul(1000), None) };
     }
 
-    fn on_event(&mut self, event: nwg::Event, _data: nwg::EventData, handle: nwg::ControlHandle) {
-        if handle == self.notice.handle && event == nwg::Event::OnNotice {
-            self.drain_results();
-            return;
-        }
-        if handle == self.refresh_timer.handle && event == nwg::Event::OnTimerTick {
-            self.request_refresh(false);
-            return;
-        }
-        if handle == self.config_timer.handle && event == nwg::Event::OnTimerTick {
-            let mut refresh = self.sync_configuration();
-            if let Some(token) = snapshot::take_request(self.store.directory()) {
-                if self.last_request != Some(token) {
-                    self.last_request = Some(token);
-                    refresh = true;
-                }
-            }
-            if refresh {
-                self.request_refresh(true);
-            }
-            return;
-        }
-        if handle == self.debounce_timer.handle && event == nwg::Event::OnTimerTick {
-            self.debounce_timer.stop();
-            self.request_refresh(false);
-            return;
-        }
-        let action = self.action_for(&handle);
-        match (event, action) {
-            // NWG maps NIN_BALLOONUSERCLICK to OnTrayNotificationUserClose.
-            (nwg::Event::OnTrayNotificationUserClose, Some(Action::Tray(_)))
-            | (nwg::Event::OnMousePress(nwg::MousePressEvent::MousePressLeftUp), Some(Action::Tray(_))) => {
-                launch("--panel");
-            }
-            (nwg::Event::OnContextMenu, Some(Action::Tray(index))) => {
-                if let Some(slot) = self.slots.get(index) {
-                    let (x, y) = nwg::GlobalCursor::position();
-                    slot.menu.popup(x, y);
-                }
-            }
-            (nwg::Event::OnMenuItemSelected, Some(Action::Open)) => launch("--panel"),
-            (nwg::Event::OnMenuItemSelected, Some(Action::Refresh)) => self.request_refresh(true),
-            (nwg::Event::OnMenuItemSelected, Some(Action::Autostart)) => self.toggle_autostart(),
-            (nwg::Event::OnMenuItemSelected, Some(Action::Interval(seconds))) => self.set_interval(seconds),
-            (nwg::Event::OnMenuItemSelected, Some(Action::Exit)) => {
+    fn debounce_refresh(&self, interval_ms: u32) {
+        // SAFETY: replaces or creates the debounce timer on `self.hwnd`.
+        let _timer = unsafe { SetTimer(self.hwnd, TIMER_DEBOUNCE, interval_ms, None) };
+    }
+
+    fn handle_menu_command(&mut self, command: MenuCommand) {
+        match command {
+            MenuCommand::Open => launch("--panel"),
+            MenuCommand::Refresh => self.request_refresh(true),
+            MenuCommand::Autostart => self.toggle_autostart(),
+            MenuCommand::Interval(seconds) => self.set_interval(seconds),
+            MenuCommand::Exit => {
                 self.exit_requested = true;
-                nwg::stop_thread_dispatch();
+                // SAFETY: asks the message loop on this thread to exit.
+                unsafe { PostQuitMessage(0) };
             }
-            _ => {}
         }
     }
 
-    fn action_for(&self, handle: &nwg::ControlHandle) -> Option<Action> {
-        for (index, slot) in self.slots.iter().enumerate() {
-            if handle == &slot.tray.handle {
-                return Some(Action::Tray(index));
-            }
-            if handle == &slot.open.handle {
-                return Some(Action::Open);
-            }
-            if handle == &slot.refresh.handle {
-                return Some(Action::Refresh);
-            }
-            if handle == &slot.autostart.handle {
-                return Some(Action::Autostart);
-            }
-            if let Some((seconds, _)) = slot.intervals.iter().find(|(_, item)| handle == &item.handle) {
-                return Some(Action::Interval(*seconds));
-            }
-            if handle == &slot.exit.handle {
-                return Some(Action::Exit);
-            }
+    fn readd_all_slots(&self) {
+        for slot in &self.slots {
+            slot.readd(self.hwnd);
         }
-        None
-    }
-
-    fn debounce_refresh(&mut self, interval_ms: u32) {
-        self.debounce_timer.set_interval(interval_ms);
-        self.debounce_timer.start();
     }
 
     fn request_refresh(&mut self, manual: bool) {
@@ -773,43 +1044,47 @@ impl TrayState {
         let interfaces = Arc::clone(&self.interfaces);
         let dirty = Arc::clone(&self.interfaces_dirty);
         let reading_cache = Arc::clone(&self.reading_cache);
-        let sender = self.notice.sender();
+        let raw_hwnd = self.hwnd.0 as isize;
         let store = self.store.clone();
-        let started = crate::platform::gui::task::spawn(busy, sender, move || {
-            let cached = interfaces.lock().ok().map(|items| Arc::clone(&items));
-            let snapshot = if dirty.swap(false, Ordering::AcqRel) || cached.as_ref().is_none_or(|items| items.is_empty()) {
-                match crate::platform::hid::enumerate_hid() {
-                    Ok(found) => {
-                        let found: Arc<[HidInterface]> = found.into();
-                        if let Ok(mut cache) = interfaces.lock() {
-                            *cache = Arc::clone(&found);
+        let started = crate::platform::gui::task::spawn(
+            busy,
+            move || post_hwnd_message(raw_hwnd, WM_WORKER_DONE),
+            move || {
+                let cached = interfaces.lock().ok().map(|items| Arc::clone(&items));
+                let snapshot = if dirty.swap(false, Ordering::AcqRel) || cached.as_ref().is_none_or(|items| items.is_empty()) {
+                    match crate::platform::hid::enumerate_hid() {
+                        Ok(found) => {
+                            let found: Arc<[HidInterface]> = found.into();
+                            if let Ok(mut cache) = interfaces.lock() {
+                                *cache = Arc::clone(&found);
+                            }
+                            Some(found)
                         }
-                        Some(found)
+                        Err(error) => {
+                            crate::diag_err!("HID 枚举失败：{error}");
+                            None
+                        }
                     }
-                    Err(error) => {
-                        crate::diag_err!("HID 枚举失败：{error}");
-                        None
-                    }
+                } else {
+                    cached
+                };
+                let mut reader = BatteryReader::with_cache(WindowsHidBackend::new(), store, reading_cache);
+                let readings = match &snapshot {
+                    Some(found) => reader.read_profiles_with_interfaces(&wanted, found),
+                    None => wanted
+                        .iter()
+                        .map(|profile| {
+                            let mut reading = Reading::new(profile, None, ReadingStatus::Error, "HID 接口枚举失败");
+                            reading.source = "Windows HID".to_owned();
+                            reading
+                        })
+                        .collect(),
+                };
+                if let Ok(mut queue) = queue.lock() {
+                    queue.push_back(WorkerResult { readings, manual });
                 }
-            } else {
-                cached
-            };
-            let mut reader = BatteryReader::with_cache(WindowsHidBackend::new(), store, reading_cache);
-            let readings = match &snapshot {
-                Some(found) => reader.read_profiles_with_interfaces(&wanted, found),
-                None => wanted
-                    .iter()
-                    .map(|profile| {
-                        let mut reading = Reading::new(profile, None, ReadingStatus::Error, "HID 接口枚举失败");
-                        reading.source = "Windows HID".to_owned();
-                        reading
-                    })
-                    .collect(),
-            };
-            if let Ok(mut queue) = queue.lock() {
-                queue.push_back(WorkerResult { readings, manual });
-            }
-        });
+            },
+        );
         if !started {
             self.queued_manual = false;
             crate::diag_err!("无法启动后台刷新任务");
@@ -936,7 +1211,7 @@ impl TrayState {
                 }
                 if let Some(slot) = self.slots.get_mut(index) {
                     if slot.shown {
-                        slot.hide();
+                        slot.hide(self.hwnd);
                     }
                 }
             }
@@ -996,7 +1271,7 @@ impl TrayState {
             .collect();
         for (index, key) in &removals {
             if key == EMPTY_SLOT_KEY {
-                self.slots[*index].hide();
+                self.slots[*index].hide(self.hwnd);
             } else {
                 self.notify_slot_removal(*index, key);
             }
@@ -1008,22 +1283,7 @@ impl TrayState {
         }
         self.assign_slots(desired);
         if changed {
-            // Registry and COM reads are only needed when the configuration
-            // changed; the menu state is reused otherwise.
             self.autostart = system::autostart_state();
-        }
-        // Check marks are per-menu-item Win32 calls: with 32 slots and 8 interval
-        // choices that is 288 calls every three seconds for values that rarely
-        // move. Rewrite them only when the state behind them actually changed.
-        let menu_state = (self.autostart, self.interval);
-        if self.menu_state != Some(menu_state) {
-            for slot in &self.slots {
-                slot.autostart.set_checked(self.autostart == AutostartState::Enabled);
-                for (seconds, item) in &slot.intervals {
-                    item.set_checked(*seconds == self.interval);
-                }
-            }
-            self.menu_state = Some(menu_state);
         }
         changed
     }
@@ -1048,37 +1308,23 @@ impl TrayState {
             }
             if !slot.shown {
                 add -= 1;
-                slot.tray.set_visibility(true);
-                slot.shown = true;
+                slot.show(self.hwnd);
             }
         }
     }
 
-    /// Creates tray slots for the configured devices on demand.
-    ///
-    /// Slots own a hidden window, a tray icon and a popup menu, so creating all
-    /// 32 up front wastes handles when only one or two devices are configured.
+    /// Creates tray icon slots on demand. Each slot is just a lightweight
+    /// `uID` + `HICON` registered on the single host window.
     fn ensure_capacity(&mut self, needed: usize) -> bool {
         while self.slots.len() < needed.min(MAX_PROFILES) {
             let index = self.slots.len();
-            let slot = match TraySlot::create(index) {
-                Ok(slot) => slot,
+            match TraySlot::create(index) {
+                Ok(slot) => self.slots.push(slot),
                 Err(error) => {
                     crate::diag_err!("创建托盘图标槽失败：{error}");
                     return false;
                 }
-            };
-            let weak = self.weak.clone();
-            let handler = nwg::full_bind_event_handler(&slot.window.handle, move |event, data, handle| {
-                if let Some(state) = weak.upgrade() {
-                    if let Ok(mut state) = state.try_borrow_mut() {
-                        state.on_event(event, data, handle);
-                    }
-                }
-            });
-            self.handlers.push(handler);
-            self.slots.push(slot);
-            self.menu_state = None;
+            }
         }
         true
     }
@@ -1164,7 +1410,7 @@ impl TrayState {
             };
             let percent = reading.percent.unwrap_or(0);
             let message = format!("{name} 已接入，电量 {percent}%");
-            self.show_slot_message(&key, &message, "设备接入", nwg::TrayNotificationFlags::INFO_ICON);
+            self.show_slot_message(&key, &message, "设备接入", BalloonIcon::Info);
         }
     }
 
@@ -1183,7 +1429,7 @@ impl TrayState {
         let notify = self.device_notify(key);
         if !disconnected || !notify {
             crate::diag!("断开通知未弹：{key} disconnected={disconnected} notify={notify}");
-            self.slots[index].hide();
+            self.slots[index].hide(self.hwnd);
             return;
         }
         let name = self.slots[index]
@@ -1202,19 +1448,17 @@ impl TrayState {
         let shown = self.slots.iter().map(|slot| slot.shown).collect::<Vec<_>>();
         let (target, defer) = notice_plan(index, &shown);
         crate::diag!("断开通知已弹：{key} target={target} defer={defer}");
-        self.slots[target]
-            .tray
-            .show(&message, Some("设备断开"), Some(nwg::TrayNotificationFlags::INFO_ICON), None);
+        self.slots[target].show_balloon(self.hwnd, &message, "设备断开", BalloonIcon::Info);
         if defer {
             // The balloon must outlive the icon delete: hide two syncs later
             // so the notice has time to be read before the icon goes away.
             self.hide_queue.push((index, 2));
         } else {
-            self.slots[index].hide();
+            self.slots[index].hide(self.hwnd);
         }
     }
 
-    fn show_slot_message(&self, key: &str, message: &str, title: &str, flags: nwg::TrayNotificationFlags) {
+    fn show_slot_message(&self, key: &str, message: &str, title: &str, kind: BalloonIcon) {
         let slot = self
             .slots
             .iter()
@@ -1223,7 +1467,7 @@ impl TrayState {
         let Some(slot) = slot else {
             return;
         };
-        slot.tray.show(message, Some(title), Some(flags), None);
+        slot.show_balloon(self.hwnd, message, title, kind);
     }
 
     fn show_low_alert(&self, reading: &Reading, threshold: u8) -> bool {
@@ -1243,12 +1487,7 @@ impl TrayState {
         } else {
             reading.name.trim()
         };
-        slot.tray.show(
-            &format!("{name} 电量 {percent}%，已低于 {threshold}%"),
-            Some("电量偏低"),
-            Some(nwg::TrayNotificationFlags::WARNING_ICON),
-            None,
-        );
+        slot.show_balloon(self.hwnd, &format!("{name} 电量 {percent}%，已低于 {threshold}%"), "电量偏低", BalloonIcon::Warning);
         true
     }
 
@@ -1264,15 +1503,11 @@ impl TrayState {
             let percent = reading.and_then(|item| item.percent);
             let charging = reading.is_some_and(|item| item.status == ReadingStatus::Charging);
             let visual = (percent, charging, light, icon_size, self.style);
-            if slot.last_visual != Some(visual) {
+            let new_icon = (slot.last_visual != Some(visual)).then(|| {
                 let pixels =
                     tray_icon_rgba(self.style, profile.tray_kind(), profile.tray_image(), percent, icon_size, charging, light);
-                if let Ok(icon) = make_icon(&pixels) {
-                    slot.tray.set_icon(&icon);
-                    slot.icon = icon;
-                    slot.last_visual = Some(visual);
-                }
-            }
+                make_icon(&pixels).ok()
+            });
             let tip = if key == EMPTY_SLOT_KEY {
                 "电量托盘 · 尚未添加设备，右键打开面板点「新增」".to_owned()
             } else if let Some(reading) = reading {
@@ -1280,10 +1515,14 @@ impl TrayState {
             } else {
                 compose_tooltip(&Reading::new(profile, None, ReadingStatus::Unknown, "等待首次读取"))
             };
-            // set_tip re-creates a shell tooltip every call; text usually does
-            // not move, so compare first.
+            if let Some(Some(icon)) = new_icon {
+                slot.set_icon(self.hwnd, icon);
+                slot.last_visual = Some(visual);
+            }
+            // Shell_NotifyIconW updates the tooltip on every call; text usually
+            // does not move, so compare first.
             if slot.last_tip.as_deref() != Some(tip.as_str()) {
-                slot.tray.set_tip(&tip);
+                slot.set_tip(self.hwnd, tip.clone());
                 slot.last_tip = Some(tip);
             }
         }
@@ -1298,9 +1537,6 @@ impl TrayState {
             }
             Err(error) => crate::diag_err!("设置开机自启失败：{error}"),
         }
-        for slot in &self.slots {
-            slot.autostart.set_checked(self.autostart == AutostartState::Enabled);
-        }
     }
 
     fn set_interval(&mut self, seconds: u32) {
@@ -1308,62 +1544,28 @@ impl TrayState {
             Ok(value) => {
                 self.interval = value;
                 self.apply_interval();
-                for slot in &self.slots {
-                    for (choice, item) in &slot.intervals {
-                        item.set_checked(*choice == value);
-                    }
-                }
             }
             Err(error) => crate::diag_err!("保存刷新间隔失败：{error}"),
         }
     }
 
     fn cleanup(&mut self) {
-        for slot in &self.slots {
-            if slot.shown {
-                slot.tray.set_visibility(false);
-            }
+        for slot in &mut self.slots {
+            slot.hide(self.hwnd);
         }
-        for handler in self.handlers.drain(..) {
-            nwg::unbind_event_handler(&handler);
+        // SAFETY: stops timers registered on this live host window.
+        unsafe {
+            let _t1 = KillTimer(self.hwnd, TIMER_REFRESH);
+            let _t2 = KillTimer(self.hwnd, TIMER_CONFIG);
+            let _t3 = KillTimer(self.hwnd, TIMER_DEBOUNCE);
         }
-        if let Some(raw) = self.raw_handler.take() {
-            if let Err(error) = nwg::unbind_raw_event_handler(&raw) {
-                crate::diag_err!("解除设备事件监听失败：{error}");
-            }
-        }
-        self.refresh_timer.stop();
-        self.config_timer.stop();
-        self.debounce_timer.stop();
         // Do not leave a stale snapshot behind: an open panel falls back to
         // reading locally when the file disappears.
         snapshot::clear(self.store.directory());
     }
 }
 
-enum Action {
-    Tray(usize),
-    Open,
-    Refresh,
-    Autostart,
-    Interval(u32),
-    Exit,
-}
-
-fn make_icon(image: &image::RgbaImage) -> Result<nwg::Icon> {
-    let size = image.width();
-    let bytes = icon_bytes(image)?;
-    let mut icon = nwg::Icon::default();
-    nwg::Icon::builder()
-        .source_bin(Some(&bytes))
-        .strict(true)
-        .size(Some((size, size)))
-        .build(&mut icon)?;
-    Ok(icon)
-}
-
 fn taskbar_is_light() -> bool {
-    use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let subkey = crate::platform::wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
     let value_name = crate::platform::wide("SystemUsesLightTheme");
