@@ -15,7 +15,7 @@
 3. 已有适用于该型号和连接方式的协议，选 **JSON 导入**。第一次接入未知设备，选 **AI 分析**，再从列表中选择当前使用的设备或接收器。
 4. 在协议页填入可选的参考电量，例如厂商软件刚显示的 `63`。设置名称和图标后选择 **保存**。向导会先试读，请核对读数和设备状态再确认。
 
-> 本文介绍当前源码。下载的发行版可能较早，尤其是中断发送、预监听和纠错记录等功能，请以对应版本的说明为准。
+> 本文对应 `v1.0.0` 及以后版本，已包含中断发送、预监听和纠错记录等功能。
 
 ## 我的设备能读吗？
 
@@ -131,15 +131,7 @@ Get-Content -LiteralPath $report -Raw -Encoding UTF8
 
 ## 从源码构建
 
-使用 Windows x64、Rust 1.85 或更新版本及匹配的 MSVC 或 GNU 工具链。当前 [Cargo.toml](Cargo.toml) 使用相邻目录 `../ningora`。请准备包含 `App` 和声明式控件的 [Ningora](https://github.com/NingJuXOX/ningora) 源码，旧标签 `v0.3.0` 缺少这些接口。
-
-```text
-workspace/
-├── BatteryTray/
-│   └── Cargo.toml
-└── ningora/
-    └── Cargo.toml
-```
+使用 Windows x64、Rust 1.85 或更新版本及匹配的 MSVC 或 GNU 工具链。[Cargo.toml](Cargo.toml) 已固定引用 `ningora` 的 `v0.4.0` 标签，直接克隆 `BatteryTray` 即可独立构建，无需提前准备相邻目录。
 
 在 `BatteryTray` 目录运行以下命令，生成的程序位于 `target\release\battery-tray.exe`。
 
@@ -150,7 +142,7 @@ cargo test --locked
 cargo build --locked --release
 ```
 
-修改设备协议时，从[导入校验](src/profiles/import.rs)、[读取调度](src/battery.rs)和 [Windows HID 实现](src/platform/hid.rs) 开始。托盘轮询位于 [tray.rs](src/platform/tray.rs)，面板的试读与保存位于 [studio.rs](src/platform/gui/studio.rs)。[OMNI 回归测试](src/analysis/omni_tests.rs) 使用模拟报文，不需要连接该设备。
+修改设备协议时，从[导入校验](src/profiles/import.rs)、[读取调度](src/battery.rs)和 [Windows HID 实现](src/platform/hid.rs) 开始。托盘轮询位于 [tray/mod.rs](src/platform/tray/mod.rs)，面板的试读与保存位于 [studio.rs](src/platform/gui/studio.rs)。[OMNI 回归测试](src/analysis/omni_tests.rs) 使用模拟报文，不需要连接该设备。
 
 ## 许可证
 
