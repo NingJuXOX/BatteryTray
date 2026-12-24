@@ -1,16 +1,21 @@
 //! Resident tray process.
 //!
 //! `run` starts the native Win32 notification-area loop on a single hidden
-//! window. `TrayState` owns icon slots (`Shell_NotifyIconW`), debounces refresh
+//! window. `TrayState` owns icon slots (`win32::TraySlot`), debounces refresh
 //! requests, collects results from read workers, publishes snapshots, syncs
 //! configuration changes, and raises low-battery, connect and removal
-//! notifications. Context menus are built on demand and icons are converted
-//! straight from RGBA to `HICON`.
+//! notifications.
+
+mod win32;
+
+use win32::*;
+#[cfg(not(test))]
+pub(crate) use win32::{notify_config_changed, notify_order_changed, notify_refresh, notify_style_changed};
 
 use crate::battery::{BatteryReader, HidInterface, SharedReadingCache};
-use crate::config::{ConfigStore, INTERVAL_CHOICES};
+use crate::config::ConfigStore;
 use crate::error::{BatteryTrayError, Result};
-use crate::icon::{device_icon_rgba, tray_icon_rgba, TrayStyle};
+use crate::icon::{tray_icon_rgba, TrayStyle};
 use crate::platform::hid::WindowsHidBackend;
 use crate::platform::sync::{NamedMutex, TRAY_MUTEX_NAME};
 use crate::platform::system::{self, AutostartState};
@@ -25,97 +30,17 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, TRUE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPV5HEADER, BI_BITFIELDS, DIB_RGB_COLORS, HDC, HGDIOBJ,
-};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
-};
+use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-    GWLP_USERDATA, HICON, HMENU, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongPtrW, KillTimer, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterClassW, GWLP_USERDATA, MSG,
+    WINDOW_EX_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 /// Key of the placeholder icon shown while the device list is empty.
 const EMPTY_SLOT_KEY: &str = "__no_devices__";
-const TRAY_WINDOW_CLASS: &str = "BatteryTrayHost";
-const TRAY_WINDOW: &str = "BatteryTray · 托盘主窗口";
-const WM_DEVICE_ORDER: u32 = WM_APP + 0x52;
-const WM_TRAY_STYLE: u32 = WM_DEVICE_ORDER + 1;
-const WM_REFRESH: u32 = WM_TRAY_STYLE + 1;
-const WM_CONFIG_CHANGED: u32 = WM_REFRESH + 1;
-const WM_WORKER_DONE: u32 = WM_CONFIG_CHANGED + 1;
-const WM_TRAY_ICON: u32 = WM_WORKER_DONE + 1;
-
-const TIMER_REFRESH: usize = 1;
-const TIMER_CONFIG: usize = 2;
-const TIMER_DEBOUNCE: usize = 3;
-
-const MENU_OPEN: u32 = 1001;
-const MENU_REFRESH: u32 = 1002;
-const MENU_AUTOSTART: u32 = 1003;
-const MENU_EXIT: u32 = 1004;
-const MENU_INTERVAL_BASE: u32 = 2000;
-
-const WM_DEVICECHANGE: u32 = 0x0219;
-const DBT_DEVNODES_CHANGED: u32 = 0x0007;
-const DBT_DEVICEARRIVAL: u32 = 0x8000;
-const DBT_DEVICEREMOVECOMPLETE: u32 = 0x8004;
-const WM_POWERBROADCAST: u32 = 0x0218;
-const PBT_APMRESUMESUSPEND: u32 = 0x0007;
-const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
-
-/// Wake the tray after the atomic save. The configuration timer remains a fallback.
-#[cfg(not(test))]
-pub(crate) fn notify_order_changed() {
-    post_tray_message(WM_DEVICE_ORDER);
-}
-
-#[cfg(not(test))]
-pub(crate) fn notify_style_changed() {
-    post_tray_message(WM_TRAY_STYLE);
-}
-
-#[cfg(not(test))]
-pub(crate) fn notify_refresh() {
-    post_tray_message(WM_REFRESH);
-}
-
-#[cfg(not(test))]
-pub(crate) fn notify_config_changed() {
-    post_tray_message(WM_CONFIG_CHANGED);
-}
-
-#[cfg(not(test))]
-fn post_tray_message(message: u32) {
-    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-    let title = crate::platform::wide(TRAY_WINDOW);
-    // SAFETY: the title is NUL-terminated and the posted message contains no pointers.
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
-            let _posted = PostMessageW(hwnd, message, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-fn post_hwnd_message(raw_hwnd: isize, message: u32) {
-    if raw_hwnd == 0 {
-        return;
-    }
-    let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
-    // SAFETY: `message` carries no pointers; if the window is already gone
-    // PostMessageW simply returns an error which we ignore.
-    unsafe {
-        let _posted = PostMessageW(hwnd, message, WPARAM(0), LPARAM(0));
-    }
-}
 
 /// How many consecutive enumerations a receiver may be missing before its
 /// tray icon is removed. `WM_DEVICECHANGE` fires for unrelated hardware, and a
@@ -147,145 +72,6 @@ fn order_visible(visible: &mut [DeviceProfile], profiles: &[DeviceProfile]) -> b
     }
     visible.sort_by_key(rank);
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_device_list_keeps_one_placeholder_icon() {
-        let slots = desired_slots(Vec::new());
-        assert_eq!(slots.len(), 1);
-        assert_eq!(slots[0].key, EMPTY_SLOT_KEY);
-        assert!(!slots[0].enabled, "placeholder must never be queried");
-
-        let real = vec![custom_profile("my_mouse", "我的鼠标", 1)];
-        let slots = desired_slots(real);
-        assert_eq!(slots.len(), 1);
-        assert_eq!(slots[0].key, "my_mouse");
-    }
-
-    #[test]
-    fn reordering_keeps_only_existing_visible_devices() {
-        let mut profiles = crate::profiles::sample_profiles();
-        let mut visible = profiles.clone();
-        profiles.reverse();
-        profiles.insert(1, custom_profile("absent", "Absent", 3));
-        assert!(order_visible(&mut visible, &profiles));
-        assert_eq!(visible, [profiles[0].clone(), profiles[2].clone()]);
-        assert!(!order_visible(&mut visible, &profiles));
-    }
-
-    #[test]
-    fn make_icon_builds_native_hicon_from_rgba() {
-        let image = device_icon_rgba("mouse", Some(75), 32, false, false);
-        let icon = make_icon(&image);
-        assert!(icon.is_ok(), "make_icon failed: {icon:?}");
-        if let Ok(icon) = icon {
-            assert!(!icon.raw().0.is_null());
-        }
-    }
-
-    fn interface(path: &str) -> HidInterface {
-        HidInterface {
-            path: path.to_owned(),
-            vendor_id: 0x374A,
-            product_id: 0xA322,
-            product: "接收器".to_owned(),
-            manufacturer: String::new(),
-            serial: String::new(),
-            usage_page: 0xFFFF,
-            usage: 0x0002,
-            input_len: 0,
-            output_len: 0,
-            feature_len: 65,
-            interface_number: 2,
-        }
-    }
-
-    /// An interface from a different device, used to model "the receiver is
-    /// gone but other HID hardware is still plugged in".
-    fn foreign_interface() -> HidInterface {
-        let mut item = interface(r"\\?\hid#vid_1ca6&pid_300a&mi_01#8&1f2e3d4c&0&0000");
-        item.vendor_id = 0x1CA6;
-        item.product_id = 0x300A;
-        item
-    }
-
-    fn receiver_device() -> DeviceProfile {
-        let mut profile = custom_profile("mouse", "鼠标", 1);
-        profile.match_.vid = 0x374A;
-        profile.match_.pid = 0xA322;
-        profile.match_.usage_page = Some(0xFFFF);
-        profile.match_.usage = Some(0x0002);
-        profile
-    }
-
-    #[test]
-    fn unplugged_receiver_loses_its_slot_after_two_misses() {
-        let usb = interface(r"\\?\hid#vid_374a&pid_a322&mi_02#9&aa0cfae&0&0000");
-        let mut rounds = HashMap::new();
-
-        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&usb), &mut rounds);
-        assert_eq!(kept.len(), 1);
-
-        // One miss is not proof: a re-enumeration can briefly look empty.
-        let kept = keep_present_receivers(vec![receiver_device()], &[], &mut rounds);
-        assert_eq!(kept.len(), 1, "an empty enumeration must not hide anything");
-
-        let other = foreign_interface();
-        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
-        assert_eq!(kept.len(), 1, "the first miss is tolerated");
-        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
-        assert!(kept.is_empty(), "the second miss removes the icon");
-    }
-
-    /// The bug that made a headphone icon survive while its receiver was out:
-    /// a device that was never seen at all used to be kept forever.
-    #[test]
-    fn receiver_missing_at_startup_is_hidden_too() {
-        let other = foreign_interface();
-        let mut rounds = HashMap::new();
-        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
-        assert_eq!(kept.len(), 1, "the first miss is tolerated");
-        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
-        assert!(kept.is_empty(), "a never-seen device is hidden as well");
-    }
-
-    #[test]
-    fn remembered_receiver_forgets_removed_devices() {
-        let other = foreign_interface();
-        let mut rounds = HashMap::new();
-        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
-        assert_eq!(kept.len(), 1);
-        assert!(rounds.contains_key("mouse"));
-
-        // The user deletes the device: its absence count goes away with it.
-        let kept = keep_present_receivers(Vec::new(), std::slice::from_ref(&other), &mut rounds);
-        assert!(kept.is_empty());
-        assert!(rounds.is_empty());
-    }
-
-    #[test]
-    fn pending_disconnects_are_consumed_once() {
-        let mut pending = vec!["mouse".to_owned()];
-        assert!(take_pending(&mut pending, "mouse"));
-        assert!(!take_pending(&mut pending, "mouse"));
-        assert!(pending.is_empty());
-    }
-
-    #[test]
-    fn disconnect_balloon_prefers_a_surviving_icon() {
-        // Two visible icons: the removed slot hands the balloon to the other.
-        assert_eq!(notice_plan(0, &[true, true]), (1, false));
-        // A surviving icon elsewhere carries the balloon, no defer needed.
-        assert_eq!(notice_plan(1, &[true, false]), (0, false));
-        // Single icon: the balloon rides on the removed icon and the hide waits.
-        assert_eq!(notice_plan(0, &[true]), (0, true));
-        // Nothing visible: still deferred so nothing races the delete.
-        assert_eq!(notice_plan(0, &[false]), (0, true));
-    }
 }
 
 /// Drops the devices whose 2.4G receiver is no longer plugged in.
@@ -344,6 +130,17 @@ fn notice_plan(removed: usize, shown: &[bool]) -> (usize, bool) {
     match shown.iter().enumerate().find(|(index, flag)| **flag && *index != removed) {
         Some((index, _)) => (index, false),
         None => (removed, true),
+    }
+}
+
+fn launch(argument: &str) {
+    match std::env::current_exe() {
+        Ok(executable) => {
+            if let Err(error) = Command::new(executable).arg(argument).spawn() {
+                crate::diag_err!("启动 {argument} 失败：{error}");
+            }
+        }
+        Err(error) => crate::diag_err!("获取程序路径失败：{error}"),
     }
 }
 
@@ -491,9 +288,7 @@ pub fn run() -> Result<()> {
 ///
 /// # Safety
 /// Called exclusively by Windows during message dispatch on the tray thread.
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::LRESULT;
-
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
             // SAFETY: destroys this live window owned by the calling thread.
@@ -620,321 +415,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         // SAFETY: forwards all other messages to the default window procedure.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-enum MenuCommand {
-    Open,
-    Refresh,
-    Autostart,
-    Interval(u32),
-    Exit,
-}
-
-fn show_context_menu(hwnd: HWND, autostart: AutostartState, interval: u32) -> Option<MenuCommand> {
-    // SAFETY: creates, populates, displays and always destroys the temporary
-    // popup menu and its submenu on the UI thread.
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        let submenu = match CreatePopupMenu() {
-            Ok(submenu) => submenu,
-            Err(_) => {
-                let _destroyed = DestroyMenu(menu);
-                return None;
-            }
-        };
-        let mut submenu_attached = false;
-        let append_item = |target: HMENU, flags, id: usize, text: &str| {
-            let wide = crate::platform::wide(text);
-            let _ok = AppendMenuW(target, flags, id, PCWSTR(wide.as_ptr()));
-        };
-
-        append_item(menu, MF_STRING, MENU_OPEN as usize, "打开面板");
-        let _sep = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_item(menu, MF_STRING, MENU_REFRESH as usize, "立即刷新");
-        let auto_flags = if autostart == AutostartState::Enabled {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        append_item(menu, auto_flags, MENU_AUTOSTART as usize, "开机自启");
-
-        for (index, (seconds, label)) in INTERVAL_CHOICES.iter().enumerate() {
-            let flags = if *seconds == interval {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            append_item(submenu, flags, (MENU_INTERVAL_BASE + index as u32) as usize, label);
-        }
-        let submenu_label = crate::platform::wide("刷新间隔");
-        if AppendMenuW(menu, MF_POPUP, submenu.0 as usize, PCWSTR(submenu_label.as_ptr())).is_ok() {
-            submenu_attached = true;
-        }
-        let _sep = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_item(menu, MF_STRING, MENU_EXIT as usize, "退出");
-
-        let mut pt = POINT::default();
-        let _got = GetCursorPos(&mut pt);
-        let _fg = SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        );
-        // Required per MSDN so the popup menu dismisses cleanly on subsequent clicks.
-        let _null = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        if !submenu_attached {
-            let _destroyed = DestroyMenu(submenu);
-        }
-        let _destroyed = DestroyMenu(menu);
-
-        let id = chosen.0 as u32;
-        match id {
-            MENU_OPEN => Some(MenuCommand::Open),
-            MENU_REFRESH => Some(MenuCommand::Refresh),
-            MENU_AUTOSTART => Some(MenuCommand::Autostart),
-            MENU_EXIT => Some(MenuCommand::Exit),
-            n if n >= MENU_INTERVAL_BASE => {
-                let index = (n - MENU_INTERVAL_BASE) as usize;
-                INTERVAL_CHOICES
-                    .get(index)
-                    .map(|(seconds, _)| MenuCommand::Interval(*seconds))
-            }
-            _ => None,
-        }
-    }
-}
-
-fn launch(argument: &str) {
-    match std::env::current_exe() {
-        Ok(executable) => {
-            if let Err(error) = Command::new(executable).arg(argument).spawn() {
-                crate::diag_err!("启动 {argument} 失败：{error}");
-            }
-        }
-        Err(error) => crate::diag_err!("获取程序路径失败：{error}"),
-    }
-}
-
-#[derive(Debug)]
-struct OwnedIcon(HICON);
-
-impl OwnedIcon {
-    fn raw(&self) -> HICON {
-        self.0
-    }
-}
-
-impl Drop for OwnedIcon {
-    fn drop(&mut self) {
-        if !self.0 .0.is_null() {
-            // SAFETY: this wrapper exclusively owns the HICON created by `CreateIconIndirect`.
-            let _destroyed = unsafe { DestroyIcon(self.0) };
-        }
-    }
-}
-
-fn make_icon(image: &image::RgbaImage) -> Result<OwnedIcon> {
-    let width = i32::try_from(image.width()).map_err(|_| BatteryTrayError::Invalid("图标宽度超出范围".to_owned()))?;
-    let height = i32::try_from(image.height()).map_err(|_| BatteryTrayError::Invalid("图标高度超出范围".to_owned()))?;
-    if width <= 0 || height <= 0 {
-        return Err(BatteryTrayError::Invalid("图标尺寸无效".to_owned()));
-    }
-    let header = BITMAPV5HEADER {
-        bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
-        bV5Width: width,
-        // Negative height creates a top-down DIB matching `RgbaImage` row order.
-        bV5Height: -height,
-        bV5Planes: 1,
-        bV5BitCount: 32,
-        bV5Compression: BI_BITFIELDS,
-        bV5RedMask: 0x00FF_0000,
-        bV5GreenMask: 0x0000_FF00,
-        bV5BlueMask: 0x0000_00FF,
-        bV5AlphaMask: 0xFF00_0000,
-        ..Default::default()
-    };
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    // SAFETY: `header` is a valid initialized BITMAPV5HEADER whose layout
-    // begins with `BITMAPINFOHEADER`; `bits` receives the DIB pixel pointer.
-    let color = unsafe {
-        CreateDIBSection(
-            HDC::default(),
-            (&header as *const BITMAPV5HEADER).cast::<BITMAPINFO>(),
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
-        )
-    }
-    .map_err(|error| BatteryTrayError::Gui(format!("创建图标位图失败：{error}")))?;
-    if color.0.is_null() || bits.is_null() {
-        if !color.0.is_null() {
-            // SAFETY: frees the incomplete bitmap created above.
-            let _deleted = unsafe { DeleteObject(HGDIOBJ(color.0)) };
-        }
-        return Err(BatteryTrayError::Gui("CreateDIBSection 返回空指针".to_owned()));
-    }
-    let src = image.as_raw();
-    let len = src.len();
-    // SAFETY: `CreateDIBSection` allocated `width * height * 4 == len` writable bytes.
-    let dst = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), len) };
-    for (source, target) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        // RGBA -> BGRA
-        target[0] = source[2];
-        target[1] = source[1];
-        target[2] = source[0];
-        target[3] = source[3];
-    }
-    // SAFETY: creates a 1-bpp monochrome AND mask bitmap of matching dimensions.
-    let mask = unsafe { CreateBitmap(width, height, 1, 1, None) };
-    if mask.0.is_null() {
-        // SAFETY: releases the color bitmap before returning the error.
-        let _deleted = unsafe { DeleteObject(HGDIOBJ(color.0)) };
-        return Err(BatteryTrayError::Gui("创建图标掩码失败".to_owned()));
-    }
-    let info = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
-    // SAFETY: `CreateIconIndirect` copies both bitmaps into the returned HICON,
-    // so both temporary bitmaps are deleted immediately afterwards.
-    let created = unsafe { CreateIconIndirect(&info) };
-    // SAFETY: releases the temporary bitmaps created above exactly once.
-    unsafe {
-        let _deleted_color = DeleteObject(HGDIOBJ(color.0));
-        let _deleted_mask = DeleteObject(HGDIOBJ(mask.0));
-    }
-    let hicon = created.map_err(|error| BatteryTrayError::Gui(format!("创建托盘图标失败：{error}")))?;
-    if hicon.0.is_null() {
-        return Err(BatteryTrayError::Gui("CreateIconIndirect 返回空句柄".to_owned()));
-    }
-    Ok(OwnedIcon(hicon))
-}
-
-fn copy_utf16<const N: usize>(dst: &mut [u16; N], text: &str) {
-    let mut index = 0;
-    for unit in text.encode_utf16() {
-        if index + 1 >= N {
-            break;
-        }
-        dst[index] = unit;
-        index += 1;
-    }
-    dst[index] = 0;
-}
-
-enum BalloonIcon {
-    Info,
-    Warning,
-}
-
-struct TraySlot {
-    id: u32,
-    icon: OwnedIcon,
-    tip: String,
-    profile: Option<DeviceProfile>,
-    shown: bool,
-    // assign_slots invalidates this whenever the profile (including icon paths) changes.
-    last_visual: Option<(Option<u8>, bool, bool, u32, TrayStyle)>,
-    last_tip: Option<String>,
-}
-
-impl TraySlot {
-    fn create(index: usize) -> Result<Self> {
-        let image = device_icon_rgba("device", None, 32, false, taskbar_is_light());
-        let icon = make_icon(&image)?;
-        Ok(Self {
-            id: 1 + index as u32,
-            icon,
-            tip: "电量托盘".to_owned(),
-            profile: None,
-            shown: false,
-            last_visual: None,
-            last_tip: None,
-        })
-    }
-
-    fn base_data(&self, hwnd: HWND) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: self.id, ..Default::default() }
-    }
-
-    fn show(&mut self, hwnd: HWND) {
-        let mut data = self.base_data(hwnd);
-        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        data.uCallbackMessage = WM_TRAY_ICON;
-        data.hIcon = self.icon.raw();
-        copy_utf16(&mut data.szTip, &self.tip);
-        // SAFETY: `data` is initialized with valid `cbSize`, `hwnd` and live `hIcon`.
-        let _ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
-        self.shown = true;
-    }
-
-    fn readd(&self, hwnd: HWND) {
-        if !self.shown {
-            return;
-        }
-        let mut data = self.base_data(hwnd);
-        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        data.uCallbackMessage = WM_TRAY_ICON;
-        data.hIcon = self.icon.raw();
-        copy_utf16(&mut data.szTip, &self.tip);
-        // SAFETY: re-registers the still-live icon after Explorer restarts.
-        let _ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
-    }
-
-    fn set_icon(&mut self, hwnd: HWND, icon: OwnedIcon) {
-        let old = std::mem::replace(&mut self.icon, icon);
-        if self.shown {
-            let mut data = self.base_data(hwnd);
-            data.uFlags = NIF_ICON;
-            data.hIcon = self.icon.raw();
-            // SAFETY: `self.icon` is live; `old` stays alive until after the shell swaps it.
-            let _ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
-        }
-        drop(old);
-    }
-
-    fn set_tip(&mut self, hwnd: HWND, tip: String) {
-        self.tip = tip;
-        if self.shown {
-            let mut data = self.base_data(hwnd);
-            data.uFlags = NIF_TIP;
-            copy_utf16(&mut data.szTip, &self.tip);
-            // SAFETY: `data` carries a NUL-terminated tooltip string.
-            let _ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
-        }
-    }
-
-    fn show_balloon(&self, hwnd: HWND, message: &str, title: &str, kind: BalloonIcon) {
-        let mut data = self.base_data(hwnd);
-        data.uFlags = NIF_INFO;
-        copy_utf16(&mut data.szInfo, message);
-        copy_utf16(&mut data.szInfoTitle, title);
-        data.dwInfoFlags = match kind {
-            BalloonIcon::Info => NIIF_INFO,
-            BalloonIcon::Warning => NIIF_WARNING,
-        };
-        // SAFETY: `data` carries NUL-terminated info and title strings.
-        let _ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
-    }
-
-    fn key(&self) -> Option<&str> {
-        self.profile.as_ref().map(|profile| profile.key.as_str())
-    }
-
-    fn hide(&mut self, hwnd: HWND) {
-        if self.shown {
-            let data = self.base_data(hwnd);
-            // SAFETY: removes this slot's icon by `(hwnd, id)`.
-            let _ok = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
-            self.shown = false;
-        }
-        self.profile = None;
-        self.last_visual = None;
-        self.last_tip = None;
     }
 }
 
@@ -1565,24 +1045,131 @@ impl TrayState {
     }
 }
 
-fn taskbar_is_light() -> bool {
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    let subkey = crate::platform::wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    let value_name = crate::platform::wide("SystemUsesLightTheme");
-    let mut value = 0_u32;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    // SAFETY: `subkey` and `value_name` are NUL-terminated UTF-16 buffers that
-    // live for the call, and `value` holds `size` bytes.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            PCWSTR(value_name.as_ptr()),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&mut value as *mut u32).cast()),
-            Some(&mut size),
-        )
-    };
-    status.is_ok() && value != 0
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_device_list_keeps_one_placeholder_icon() {
+        let slots = desired_slots(Vec::new());
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].key, EMPTY_SLOT_KEY);
+        assert!(!slots[0].enabled, "placeholder must never be queried");
+
+        let real = vec![custom_profile("my_mouse", "我的鼠标", 1)];
+        let slots = desired_slots(real);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].key, "my_mouse");
+    }
+
+    #[test]
+    fn reordering_keeps_only_existing_visible_devices() {
+        let mut profiles = crate::profiles::sample_profiles();
+        let mut visible = profiles.clone();
+        profiles.reverse();
+        profiles.insert(1, custom_profile("absent", "Absent", 3));
+        assert!(order_visible(&mut visible, &profiles));
+        assert_eq!(visible, [profiles[0].clone(), profiles[2].clone()]);
+        assert!(!order_visible(&mut visible, &profiles));
+    }
+
+    fn interface(path: &str) -> HidInterface {
+        HidInterface {
+            path: path.to_owned(),
+            vendor_id: 0x374A,
+            product_id: 0xA322,
+            product: "接收器".to_owned(),
+            manufacturer: String::new(),
+            serial: String::new(),
+            usage_page: 0xFFFF,
+            usage: 0x0002,
+            input_len: 0,
+            output_len: 0,
+            feature_len: 65,
+            interface_number: 2,
+        }
+    }
+
+    /// An interface from a different device, used to model "the receiver is
+    /// gone but other HID hardware is still plugged in".
+    fn foreign_interface() -> HidInterface {
+        let mut item = interface(r"\\?\hid#vid_1ca6&pid_300a&mi_01#8&1f2e3d4c&0&0000");
+        item.vendor_id = 0x1CA6;
+        item.product_id = 0x300A;
+        item
+    }
+
+    fn receiver_device() -> DeviceProfile {
+        let mut profile = custom_profile("mouse", "鼠标", 1);
+        profile.match_.vid = 0x374A;
+        profile.match_.pid = 0xA322;
+        profile.match_.usage_page = Some(0xFFFF);
+        profile.match_.usage = Some(0x0002);
+        profile
+    }
+
+    #[test]
+    fn unplugged_receiver_loses_its_slot_after_two_misses() {
+        let usb = interface(r"\\?\hid#vid_374a&pid_a322&mi_02#9&aa0cfae&0&0000");
+        let mut rounds = HashMap::new();
+
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&usb), &mut rounds);
+        assert_eq!(kept.len(), 1);
+
+        // One miss is not proof: a re-enumeration can briefly look empty.
+        let kept = keep_present_receivers(vec![receiver_device()], &[], &mut rounds);
+        assert_eq!(kept.len(), 1, "an empty enumeration must not hide anything");
+
+        let other = foreign_interface();
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
+        assert_eq!(kept.len(), 1, "the first miss is tolerated");
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
+        assert!(kept.is_empty(), "the second miss removes the icon");
+    }
+
+    /// The bug that made a headphone icon survive while its receiver was out:
+    /// a device that was never seen at all used to be kept forever.
+    #[test]
+    fn receiver_missing_at_startup_is_hidden_too() {
+        let other = foreign_interface();
+        let mut rounds = HashMap::new();
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
+        assert_eq!(kept.len(), 1, "the first miss is tolerated");
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
+        assert!(kept.is_empty(), "a never-seen device is hidden as well");
+    }
+
+    #[test]
+    fn remembered_receiver_forgets_removed_devices() {
+        let other = foreign_interface();
+        let mut rounds = HashMap::new();
+        let kept = keep_present_receivers(vec![receiver_device()], std::slice::from_ref(&other), &mut rounds);
+        assert_eq!(kept.len(), 1);
+        assert!(rounds.contains_key("mouse"));
+
+        // The user deletes the device: its absence count goes away with it.
+        let kept = keep_present_receivers(Vec::new(), std::slice::from_ref(&other), &mut rounds);
+        assert!(kept.is_empty());
+        assert!(rounds.is_empty());
+    }
+
+    #[test]
+    fn pending_disconnects_are_consumed_once() {
+        let mut pending = vec!["mouse".to_owned()];
+        assert!(take_pending(&mut pending, "mouse"));
+        assert!(!take_pending(&mut pending, "mouse"));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn disconnect_balloon_prefers_a_surviving_icon() {
+        // Two visible icons: the removed slot hands the balloon to the other.
+        assert_eq!(notice_plan(0, &[true, true]), (1, false));
+        // A surviving icon elsewhere carries the balloon, no defer needed.
+        assert_eq!(notice_plan(1, &[true, false]), (0, false));
+        // Single icon: the balloon rides on the removed icon and the hide waits.
+        assert_eq!(notice_plan(0, &[true]), (0, true));
+        // Nothing visible: still deferred so nothing races the delete.
+        assert_eq!(notice_plan(0, &[false]), (0, true));
+    }
 }

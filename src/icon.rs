@@ -57,11 +57,16 @@ fn check_dimensions(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-/// Validates format, size and decodability of a custom PNG/ICO/BMP/SVG image.
+/// Validates format, size and decodability of a custom image.
 pub fn validate_image_file(path: &Path) -> Result<()> {
     let extension = path.extension().and_then(|item| item.to_str()).unwrap_or("").to_lowercase();
+    #[cfg(feature = "svg-icons")]
     if !matches!(extension.as_str(), "png" | "ico" | "bmp" | "svg") {
         return Err(BatteryTrayError::Invalid("图标必须是 PNG / ICO / BMP / SVG".to_owned()));
+    }
+    #[cfg(not(feature = "svg-icons"))]
+    if !matches!(extension.as_str(), "png" | "ico" | "bmp") {
+        return Err(BatteryTrayError::Invalid("图标必须是 PNG / ICO / BMP".to_owned()));
     }
     // One validation path: `load_image` also enforces size and decode limits,
     // so a file replaced after this check cannot cause a huge allocation.
@@ -82,7 +87,10 @@ fn load_image(path: &Path) -> Result<RgbaImage> {
         .and_then(|item| item.to_str())
         .is_some_and(|item| item.eq_ignore_ascii_case("svg"));
     if is_svg {
+        #[cfg(feature = "svg-icons")]
         return load_svg(&bytes);
+        #[cfg(not(feature = "svg-icons"))]
+        return Err(BatteryTrayError::Invalid("当前构建未启用 SVG 图标支持，请使用 PNG / ICO / BMP".to_owned()));
     }
     load_raster(&bytes)
 }
@@ -112,6 +120,7 @@ fn load_raster(bytes: &[u8]) -> Result<RgbaImage> {
 /// Rasterizer features are trimmed in `Cargo.toml` to keep the binary small:
 /// no text shaping and no raster image decoding, so `<text>` and `<image>`
 /// elements are not drawn. Geometry, gradients and clip paths all render.
+#[cfg(feature = "svg-icons")]
 fn load_svg(bytes: &[u8]) -> Result<RgbaImage> {
     let options = resvg::usvg::Options {
         image_href_resolver: resvg::usvg::ImageHrefResolver {
@@ -584,11 +593,12 @@ mod tests {
         assert!(icon_bytes(&rendered).is_ok());
     }
 
+    #[cfg(feature = "svg-icons")]
     const RED_SVG: &str =
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#dc1e28"/></svg>"##;
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "svg-icons"))]
     fn svg_icon_is_validated_rasterized_and_encoded() {
         let Some(directory) = crate::test_support::temp_dir().ok() else {
             return;
@@ -640,6 +650,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "svg-icons")]
     fn malformed_svg_is_rejected() {
         let temporary = crate::test_support::temp_dir();
         let Some(directory) = temporary.ok() else {
@@ -657,15 +668,16 @@ mod tests {
             return;
         };
         let path = directory.path().join("icon.gif");
-        assert!(std::fs::write(&path, RED_SVG).is_ok());
+        assert!(std::fs::write(&path, b"not an icon").is_ok());
         let message = match validate_image_file(&path) {
             Err(error) => error.to_string(),
             Ok(()) => String::new(),
         };
-        assert!(message.contains("PNG / ICO / BMP / SVG"));
+        assert!(message.contains("PNG / ICO / BMP"));
     }
 
     #[test]
+    #[cfg(feature = "svg-icons")]
     fn huge_svg_is_clamped_to_decode_limits() {
         let huge = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="50000"><rect width="100000" height="50000" fill="#dc1e28"/></svg>"##;
         let image = load_svg(huge.as_bytes());

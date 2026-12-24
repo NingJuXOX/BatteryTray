@@ -5,7 +5,6 @@
 //! episodes (`PresenceEpisodes`). Side effects (UI, notifications) are
 //! applied by the caller (`platform::tray`).
 use crate::protocol::{Reading, ReadingStatus};
-use chrono::Local;
 use std::collections::HashSet;
 
 /// Formats a tray tooltip with acquisition time and optional cache note.
@@ -132,24 +131,11 @@ impl PresenceEpisodes {
     }
 }
 
-/// Creates a fallback reading for a missing device response.
-pub fn missing_reading(key: &str, name: &str) -> Reading {
-    Reading {
-        key: key.to_owned(),
-        name: name.to_owned(),
-        percent: None,
-        status: ReadingStatus::NotFound,
-        message: "未返回该设备数据".to_owned(),
-        source: String::new(),
-        updated: Local::now(),
-        detail: Default::default(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::profiles::sample_profiles;
+    use chrono::Local;
 
     #[test]
     fn tooltip_matches_legacy_format_and_utf16_limit() {

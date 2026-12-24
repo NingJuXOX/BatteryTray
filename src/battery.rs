@@ -400,25 +400,6 @@ impl<B: HidBackend> BatteryReader<B> {
         reading
     }
 
-    /// Reads selected devices using an existing interface snapshot.
-    pub fn read_all_with_interfaces(&mut self, keys: Option<&[String]>, interfaces: &[HidInterface]) -> Vec<Reading> {
-        let wanted = select_profiles(enabled_profiles(self.config.snapshot().profiles()), keys);
-        self.read_profiles_with_interfaces(&wanted, interfaces)
-    }
-
-    /// Reads one configured device, including its disabled state.
-    pub fn read_device(&mut self, key: &str) -> Option<Reading> {
-        let snapshot = self.config.snapshot();
-        let profile = snapshot.profiles().iter().find(|item| item.key == key)?;
-        if !profile.enabled {
-            return Some(Reading::new(profile, None, ReadingStatus::Disabled, "该设备已关闭查询"));
-        }
-        match self.backend.enumerate() {
-            Ok(interfaces) => Some(self.read_with_retry(profile, &interfaces)),
-            Err(error) => Some(Reading::new(profile, None, ReadingStatus::Error, format!("HID 接口枚举失败：{error}"))),
-        }
-    }
-
     /// Tests an unsaved profile in the device manager.
     pub fn read_profile(&mut self, profile: &DeviceProfile) -> Reading {
         match self.backend.enumerate() {

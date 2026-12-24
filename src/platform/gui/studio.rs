@@ -4,12 +4,10 @@
 
 use crate::config::{clamp_interval, clamp_low_percent, ConfigStore, CONFIG_INTERVAL_MAX, CONFIG_INTERVAL_MIN};
 use crate::error::Result;
-use crate::platform::hid::WindowsHidBackend;
 use crate::platform::sync::{NamedMutex, PANEL_MUTEX_NAME};
 use crate::platform::system::{self, AutostartState};
 use crate::profiles::{
-    custom_profile, load_profiles, make_ai_prompt_for, next_uid, normalize_profile, protocol_document, save_profiles, slug,
-    unique_key, validate_profile, DeviceProfile, ICON_KINDS, MAX_PROFILES,
+    custom_profile, load_profiles, make_ai_prompt_for, normalize_profile, protocol_document, save_profiles, DeviceProfile,
 };
 use crate::protocol::ReadingStatus;
 use crate::snapshot;
@@ -20,8 +18,16 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod draft;
 mod release;
+mod trial;
 mod types;
+#[cfg(test)]
+use draft::merge_protocol;
+use draft::{compose, unchanged_protocol, validated_profile};
+#[cfg(test)]
+use trial::{correction_prompt, test_result};
+use trial::{list_candidates, run_test};
 pub(crate) use types::{CandidateState, Card, Command, DeviceDraft, Effect, OpenTarget, Outcome, PanelState, UpdateInfo};
 
 const NAV_FILE: &str = "ui.nav";
@@ -233,21 +239,23 @@ impl Session {
                 }
                 Effect::Changed("已删除。".into())
             }
-            Command::PickIcon { tray } => match ningora::file_dialog::open_file(
-                self.hwnd,
-                "选择设备图标",
-                &[("图标文件 (*.png;*.ico;*.bmp;*.svg)", "*.png;*.ico;*.bmp;*.svg")],
-            ) {
-                Some(path) => {
-                    let path = path.to_string_lossy().into_owned();
-                    if path.is_empty() {
-                        Effect::None
-                    } else {
-                        Effect::Icon { tray, path }
+            Command::PickIcon { tray } => {
+                #[cfg(feature = "svg-icons")]
+                let filters = &[("图标文件 (*.png;*.ico;*.bmp;*.svg)", "*.png;*.ico;*.bmp;*.svg")];
+                #[cfg(not(feature = "svg-icons"))]
+                let filters = &[("图标文件 (*.png;*.ico;*.bmp)", "*.png;*.ico;*.bmp")];
+                match ningora::file_dialog::open_file(self.hwnd, "选择设备图标", filters) {
+                    Some(path) => {
+                        let path = path.to_string_lossy().into_owned();
+                        if path.is_empty() {
+                            Effect::None
+                        } else {
+                            Effect::Icon { tray, path }
+                        }
                     }
+                    None => Effect::None,
                 }
-                None => Effect::None,
-            },
+            }
             Command::Open(target) => {
                 let url = match target {
                     OpenTarget::Project => system::PROJECT_URL.to_owned(),
@@ -466,132 +474,6 @@ pub(crate) enum TestPlan {
     Confirm(String),
 }
 
-fn unchanged_protocol(profiles: &[DeviceProfile], p: &DeviceProfile) -> bool {
-    profiles.iter().any(|old| {
-        old.key == p.key
-            && (!p.enabled || old.enabled)
-            && old.protocol == p.protocol
-            && old.match_ == p.match_
-            && old.request == p.request
-            && old.response == p.response
-    })
-}
-
-impl DeviceDraft {
-    fn reference_percent(&self) -> std::result::Result<Option<u8>, String> {
-        let text = self.reference.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        text.parse::<u8>()
-            .ok()
-            .filter(|n| *n <= 100)
-            .map(Some)
-            .ok_or_else(|| "参考电量请输入 0 到 100 的整数，或留空".into())
-    }
-
-    pub(crate) fn warnings(&self) -> Vec<&'static str> {
-        let Ok(value) = serde_json::from_str::<Value>(&self.json) else {
-            return Vec::new();
-        };
-        crate::profiles::import_protocol(&custom_profile("preview", "preview", 1), &value)
-            .map(|p| crate::profiles::protocol_warnings(&p))
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn begin_alternate(&mut self, target: Option<&CandidateState>) -> std::result::Result<(), String> {
-        if self.key.is_empty() || self.editing_alternate {
-            return Err("请先选择已保存的设备".into());
-        }
-        let next = if let Some(item) = target {
-            let mut doc: Value = serde_json::from_str(&self.json).map_err(|e| e.to_string())?;
-            let seed: Value = serde_json::from_str(&item.seed_json).map_err(|e| e.to_string())?;
-            if doc["match"]["vid"] != seed["match"]["vid"] || doc["match"]["pid"] == seed["match"]["pid"] {
-                return Err("请选择同一设备另一连接模式的 PID".into());
-            }
-            doc["match"] = seed["match"].clone();
-            serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
-        } else if !self.alternate_json.is_empty() {
-            self.alternate_json.clone()
-        } else {
-            return Err("未绑定备用连接".into());
-        };
-        self.seed_json = std::mem::replace(&mut self.json, next);
-        self.reference.clear();
-        self.editing_alternate = true;
-        self.remove_alternate = false;
-        Ok(())
-    }
-
-    pub(crate) fn blank(low_percent: u8) -> Self {
-        Self {
-            icon: "mouse".into(),
-            tray_icon: "mouse".into(),
-            enabled: true,
-            show_in_tray: true,
-            notify: true,
-            low_percent,
-            ..Self::default()
-        }
-    }
-
-    fn from_profile(profile: &DeviceProfile, notify: bool, editing: bool) -> Self {
-        let json = if editing {
-            protocol_document(profile)
-                .ok()
-                .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let icon = if profile.icon.is_empty() {
-            "mouse".into()
-        } else {
-            profile.icon.clone()
-        };
-        let icon_path = if icon == "custom" {
-            profile.icon_path.clone()
-        } else {
-            String::new()
-        };
-        let tray_icon = if profile.tray_icon.is_empty() {
-            icon.clone()
-        } else {
-            profile.tray_icon.clone()
-        };
-        let tray_icon_path = if tray_icon == "custom" {
-            profile.tray_icon_path.clone()
-        } else {
-            String::new()
-        };
-        Self {
-            key: profile.key.clone(),
-            name: profile.name.clone(),
-            icon,
-            icon_path,
-            tray_icon,
-            tray_icon_path,
-            enabled: profile.enabled,
-            notify,
-            show_in_tray: profile.show_in_tray,
-            low_percent: profile.low_percent,
-            json,
-            alternate_json: profile
-                .alternate_protocol
-                .as_ref()
-                .filter(|_| editing)
-                .and_then(|doc| serde_json::to_string_pretty(doc).ok())
-                .unwrap_or_default(),
-            editing_alternate: false,
-            prefer_alternate: false,
-            remove_alternate: false,
-            reference: String::new(),
-            evidence: String::new(),
-            seed_json: String::new(),
-        }
-    }
-}
-
 /// Opens the Direct2D studio, or focuses the one already open.
 pub fn run(page: &str, focus: Option<String>) -> Result<()> {
     super::enable_dpi_awareness();
@@ -664,228 +546,11 @@ fn save_error(error: crate::error::BatteryTrayError) -> String {
     format!("保存失败：{error}")
 }
 
-fn validated_profile(profiles: &[DeviceProfile], draft: &DeviceDraft) -> std::result::Result<DeviceProfile, String> {
-    let profile = compose(profiles, draft)?;
-    let errors = validate_profile(&profile);
-    if errors.is_empty() {
-        Ok(profile)
-    } else {
-        Err(errors.join("\n"))
-    }
-}
-
-fn compose(profiles: &[DeviceProfile], draft: &DeviceDraft) -> std::result::Result<DeviceProfile, String> {
-    let key = draft.key.trim();
-    let json_text = draft.json.trim();
-    let mut name = draft.name.trim().to_owned();
-    if name.is_empty() {
-        name = serde_json::from_str::<Value>(json_text)
-            .ok()
-            .and_then(|value| value.get("name").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_default();
-    }
-    if name.is_empty() {
-        return Err("请先填写设备名。".to_owned());
-    }
-    let existing = profiles.iter().find(|item| item.key == key && !key.is_empty());
-    let mut profile = if json_text.is_empty() {
-        match existing {
-            Some(seed) => seed.clone(),
-            None => return Err("新设备需要一份协议 JSON，里面要有 VID、PID 和请求字节。".to_owned()),
-        }
-    } else {
-        let seed = if let Some(seed) = existing {
-            seed.clone()
-        } else {
-            if profiles.len() >= MAX_PROFILES {
-                return Err(format!("最多支持 {MAX_PROFILES} 台设备。"));
-            }
-            let (new_key, uid) = allocate_identity(profiles, &name);
-            custom_profile(&new_key, &name, uid)
-        };
-        merge_protocol(&seed, json_text)?
-    };
-    if draft.editing_alternate {
-        let base = existing.ok_or("主设备已变化，请重新选择")?;
-        if json_text.is_empty() || profile.match_.vid != base.match_.vid || profile.match_.pid == base.match_.pid {
-            return Err("备用连接需填写同一 VID、不同 PID 的协议".into());
-        }
-        if profiles.iter().any(|item| {
-            item.key != base.key
-                && item.match_.vid == profile.match_.vid
-                && (item.match_.pid == profile.match_.pid
-                    || item
-                        .alternate()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|alt| alt.match_.pid == profile.match_.pid))
-        }) {
-            return Err("此连接的 PID 已属于其他设备，请先核对设备列表。".into());
-        }
-        if !base.enabled || !draft.enabled {
-            return Err("请先启用主设备，再单独验证备用连接".into());
-        }
-        if protocol_document(base).map_err(save_error)?
-            != serde_json::from_str::<Value>(&draft.seed_json).map_err(|e| e.to_string())?
-        {
-            return Err("主协议已变化，请重新选择设备".into());
-        }
-        profile.alternate_protocol = None;
-    } else if draft.remove_alternate {
-        profile.alternate_protocol = None;
-    }
-    profile.name = name;
-    profile.icon = accept_icon(draft.icon.trim(), &profile)?;
-    if !draft.tray_icon.trim().is_empty() {
-        profile.tray_icon = accept_icon(draft.tray_icon.trim(), &profile)?;
-    }
-    for (icon, path, picked) in [
-        (&profile.icon, &mut profile.icon_path, draft.icon_path.trim()),
-        (&profile.tray_icon, &mut profile.tray_icon_path, draft.tray_icon_path.trim()),
-    ] {
-        if icon == "custom" {
-            if !picked.is_empty() {
-                crate::icon::validate_image_file(Path::new(picked)).map_err(|error| error.to_string())?;
-                picked.clone_into(path);
-            }
-        } else if !icon.is_empty() {
-            path.clear();
-        }
-    }
-    profile.enabled = draft.enabled;
-    profile.show_in_tray = draft.show_in_tray;
-    profile.low_percent = draft.low_percent.min(100);
-    Ok(profile)
-}
-
-fn accept_icon(requested: &str, seed: &DeviceProfile) -> std::result::Result<String, String> {
-    let icon = if requested.is_empty() { seed.icon.as_str() } else { requested };
-    if ICON_KINDS.contains(&icon) {
-        Ok(icon.to_owned())
-    } else {
-        Err(format!("不支持的图标：{icon}"))
-    }
-}
-
-fn allocate_identity(profiles: &[DeviceProfile], name: &str) -> (String, u32) {
-    let key = unique_key(slug(name), |key| profiles.iter().any(|item| item.key == key));
-    (key, next_uid(profiles))
-}
-
-fn merge_protocol(seed: &DeviceProfile, text: &str) -> std::result::Result<DeviceProfile, String> {
-    let incoming: Value =
-        serde_json::from_str(text).map_err(|error| format!("JSON 格式错误：第 {} 行第 {} 列", error.line(), error.column()))?;
-    crate::profiles::import_protocol(seed, &incoming)
-}
-
-fn list_candidates() -> Outcome {
-    let items = crate::candidates::candidates().map_err(|error| format!("枚举 HID 设备失败：{error}"))?;
-    let devices = items
-        .into_iter()
-        .map(|item| {
-            let detected = item.standard_battery("new_device", 1);
-            let evidence = match &detected {
-                Some(found) => format!("{}\n{}", item.evidence(), found.evidence),
-                None => item.evidence(),
-            };
-            let seed = detected
-                .as_ref()
-                .map(|found| found.profile.clone())
-                .unwrap_or_else(|| item.seed_profile("new_device", 1));
-            let seed_json = protocol_document(&seed)
-                .and_then(|value| serde_json::to_string(&value).map_err(Into::into))
-                .unwrap_or_default();
-            CandidateState { name: item.name, vid: item.vid, pid: item.pid, evidence, auto: detected.is_some(), seed_json }
-        })
-        .collect();
-    Ok(Effect::Candidates(devices))
-}
-
-fn run_test(mut profile: DeviceProfile, reference: Option<u8>) -> Outcome {
-    // A trial must only validate the exact protocol shown in the editor.
-    profile.alternate_protocol = None;
-    let (reading, evidence) = crate::analysis::wizard_read(WindowsHidBackend::new(), &profile);
-    let mut result = test_result(&reading, reference);
-    if let Effect::Tested { eligible: false, correction, .. } = &mut result {
-        *correction = Some(correction_prompt(&profile, &reading, reference, &evidence)?);
-    }
-    Ok(result)
-}
-
-fn correction_prompt(
-    profile: &DeviceProfile,
-    reading: &crate::protocol::Reading,
-    reference: Option<u8>,
-    evidence: &Value,
-) -> std::result::Result<String, String> {
-    let mut document = protocol_document(profile).map_err(|e| e.to_string())?;
-    if let Some(fields) = document["match"].as_object_mut() {
-        fields.remove("product_contains");
-    }
-    let report = crate::device_api::protocol_probe_result(profile, reading, reference);
-    let mut fields = json!({"protocol_json":document,"trial":evidence});
-    for key in [
-        "status",
-        "expect",
-        "percent",
-        "reference_matches",
-        "failure_reason",
-        "attempts_used",
-        "read_report_id",
-        "read_report_id_source",
-        "feature_len",
-        "warnings",
-    ] {
-        fields[key] = report[key].clone();
-    }
-    for key in ["win32_code", "ignored_reports", "matched", "valid", "battery_raw"] {
-        if let Some(value) = reading.detail.get(key) {
-            fields[key] = value.clone();
-        }
-    }
-    // Avoid free-form OS errors, paths and protocol fields not intended for sharing.
-    let hint = match report["failure_reason"].as_str() {
-        Some("invalid_status") => "请核对成功码和忙、离线规则，不把通用失败一律判为休眠。",
-        Some("invalid_raw") => "原值命中排除列表，请核实设备在线和该型号的哨兵值定义。",
-        Some("short_response") => "响应长度不足，核对 Report ID、读长度与完整报告偏移。",
-        Some("transport_error") => "先排查系统错误码、接口和报文长度，勿放宽响应校验。",
-        _ if report["reference_matches"] == false && report["decoded_read"] == true => {
-            "读数偏离参考电量，请核对响应来源、偏移、倍率和取整。"
-        }
-        _ if report["failure_reason"].is_null() => "请核对接口选择、连接状态、访问权限和报告身份。",
-        _ => report["revise"].as_str().unwrap_or_default(),
-    };
-    let output = if crate::profiles::transfer_modes(profile).0 == "output" && profile.protocol != "logitech_hidpp" {
-        format!("\ntrial.wire 中 arm_input 表示预监听，output_interrupt 表示 WriteFile，output 表示默认发送路径。按 ok 和 win32_code 定位失败阶段。预监听失败时未发送，已用 interrupt 时勿重复盲试。\n{}", crate::profiles::OUTPUT_GUIDANCE)
-    } else {
-        String::new()
-    };
-    Ok(format!("请根据本次 BatteryTray 试读纠正协议。{hint}{output}\n仅用 BatteryTray 实机诊断，仅按目标型号官方只读查询证据修订，保留身份校验。不得遍历命令、自动唤醒或写配置。证据不足时说明还需什么。证据充分时只返回 protocol、match、request、response 组成的单个 JSON。产品字符串条件已省略，请提醒用户保留本地限定。未记录的输入不可猜测。\n{fields}"))
-}
-
-fn test_result(reading: &crate::protocol::Reading, reference: Option<u8>) -> Effect {
-    let decoded = crate::analysis::decoded_reading(reading);
-    let close = reading.percent.zip(reference).is_none_or(|(a, b)| a.abs_diff(b) <= 10);
-    let line = match (decoded, reading.percent, reference) {
-        (true, Some(n), Some(r)) if !close => format!("试读 {n}%，参考 {r}%，相差超过 10 个百分点。"),
-        (true, Some(n), _) => format!(
-            "试读 {n}%{}。请核对设备当前电量及在线状态。",
-            if reading.status == ReadingStatus::Charging {
-                "（充电中）"
-            } else {
-                ""
-            }
-        ),
-        _ if !reading.message.is_empty() => reading.message.clone(),
-        _ => reading.line(),
-    };
-    Effect::Tested { line, eligible: decoded && close, correction: None }
-}
-
 #[cfg(test)]
 mod tests {
     use super::release::version_tuple;
     use super::*;
+    use crate::profiles::slug;
     use std::error::Error;
 
     fn release_asset(body: &str, tag: &str) -> Option<release::ReleaseAsset> {
