@@ -1,10 +1,11 @@
 //! Cross-process synchronization primitives.
 //!
-//! Named mutexes guard single instances (tray, panel/editor/debug/about),
-//! config writes and per-interface HID locks (`NamedMutex` implements
-//! `battery::HidLock`); name helpers live here.
+//! Named mutexes guard single instances (tray, panel), config writes and
+//! per-interface HID locks (`NamedMutex` implements `battery::HidLock`); name
+//! helpers live here.
 use crate::battery::HidLock;
 use crate::error::{BatteryTrayError, Result};
+use crate::platform::wide;
 use windows::core::{HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -15,21 +16,11 @@ use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingl
 pub const TRAY_MUTEX_NAME: &str = "Local\\BatteryTray_SingleInstance_v1";
 /// Panel single-instance mutex name.
 pub const PANEL_MUTEX_NAME: &str = "Local\\BatteryTray.Panel";
-/// Add-device window single-instance mutex name.
-pub const EDITOR_MUTEX_NAME: &str = "Local\\BatteryTray.Editor";
-/// HID debugger single-instance mutex name.
-pub const DEBUG_MUTEX_NAME: &str = "Local\\BatteryTray.Debug";
-/// Guards the about window so it never opens twice.
-pub const ABOUT_MUTEX_NAME: &str = "Local\\BatteryTray.About";
 
 /// Cross-process configuration write mutex name.
 pub const CONFIG_MUTEX_NAME: &str = "Local\\BatteryTray_Config_v1";
 /// Prefix for per-device HID locks.
 pub const HID_LOCK_PREFIX: &str = "Local\\BatteryTray_Hid_";
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 /// Owned Windows named mutex.
 ///

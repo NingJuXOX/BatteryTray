@@ -69,9 +69,7 @@ const IOCTL_HID_SET_FEATURE: u32 = 0x000B_0191;
 const IOCTL_HID_GET_FEATURE: u32 = 0x000B_0192;
 const IOCTL_HID_SET_OUTPUT_REPORT: u32 = 0x000B_0195;
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
+use crate::platform::wide;
 
 fn output_report_buffer(data: &[u8], declared_len: u16) -> Result<Vec<u8>> {
     let size = if declared_len > 0 {

@@ -25,7 +25,6 @@ pub(super) fn update_result() -> Outcome {
 /// abandoned instead of stalling for the whole max-time budget.
 fn download_asset(url: &str, path_text: &str) -> bool {
     use std::os::windows::process::CommandExt;
-    const NO_WINDOW: u32 = 0x0800_0000;
     let output = std::process::Command::new("curl.exe")
         .args([
             "-L",
@@ -41,7 +40,7 @@ fn download_asset(url: &str, path_text: &str) -> bool {
             path_text,
             url,
         ])
-        .creation_flags(NO_WINDOW)
+        .creation_flags(crate::platform::CREATE_NO_WINDOW)
         .output();
     let Ok(output) = output else {
         return false;
@@ -173,10 +172,9 @@ fn feed_tag(feed: &str) -> Option<String> {
 
 fn curl_output(url: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
-    const NO_WINDOW: u32 = 0x0800_0000;
     let output = std::process::Command::new("curl.exe")
         .args(["-s", "--max-time", "8", url])
-        .creation_flags(NO_WINDOW)
+        .creation_flags(crate::platform::CREATE_NO_WINDOW)
         .output()
         .ok()?;
     if !output.status.success() {

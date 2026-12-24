@@ -71,7 +71,6 @@ pub(crate) fn verify_file(path: &Path, expected_size: u64, expected_digest: &[u8
 
 fn installer(target: &Path, staged: &Path, size: u64, digest: &[u8; 32], entry: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = std::process::Command::new("powershell.exe");
     command
         .args(["-NoProfile", "-NonInteractive", "-Command"])
@@ -81,7 +80,7 @@ fn installer(target: &Path, staged: &Path, size: u64, digest: &[u8; 32], entry: 
         .env("BT_STAGED", staged)
         .env("BT_SIZE", size.to_string())
         .env("BT_HASH", digest_text(digest).trim_start_matches("sha256:"))
-        .creation_flags(CREATE_NO_WINDOW);
+        .creation_flags(crate::platform::CREATE_NO_WINDOW);
     command
 }
 

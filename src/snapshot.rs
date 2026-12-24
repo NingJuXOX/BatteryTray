@@ -128,18 +128,23 @@ pub fn request(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Reads the current refresh-request token, if one has been posted.
+/// Reads and consumes the current refresh-request token, if one has been posted.
 ///
-/// The tray polls this every half second. Most polls find no file at all, so
-/// the missing case now costs one metadata query instead of a failed open,
-/// read and close.
+/// The marker file is removed after reading so it does not stay on disk and
+/// trigger repeated reads on subsequent polls. Missing files only cost one
+/// metadata query.
 pub fn take_request(directory: &Path) -> Option<u128> {
     let file = request_path(directory);
     if crate::config::file_signature(&file).1 == 0 {
         return None;
     }
-    let text = fs::read_to_string(&file).ok()?;
-    text.trim().parse::<u128>().ok()
+    let text = fs::read_to_string(&file).ok();
+    match fs::remove_file(&file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => crate::diag_err!("清理刷新请求标记失败（{}）：{error}", file.display()),
+    }
+    text?.trim().parse::<u128>().ok()
 }
 
 #[cfg(test)]
@@ -204,6 +209,7 @@ mod tests {
         assert!(request(&root).is_ok());
         let first = take_request(&root);
         assert!(first.is_some());
+        assert!(take_request(&root).is_none(), "request marker should be consumed once");
         assert!(request(&root).is_ok());
         assert_ne!(take_request(&root), first, "each request must be distinct");
     }

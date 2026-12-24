@@ -990,7 +990,7 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
         return Some(run_analysis(arguments, &options));
     }
     // GUI modes are handled by platform::gui::run.
-    if has("--panel") || has("--editor") || has("--about") || has("--anim-probe") {
+    if has("--panel") || has("--editor") || has("--about") || (cfg!(feature = "anim-probe") && has("--anim-probe")) {
         return None;
     }
 
@@ -1135,16 +1135,6 @@ pub fn run_command(arguments: &[String]) -> Option<i32> {
             Err(error) => fail(&error.to_string()),
         });
     }
-    if has("--install") {
-        return Some(match install(has("--no-startup")) {
-            Ok(()) => 0,
-            Err(error) => fail(&error.to_string()),
-        });
-    }
-    if has("--probe") {
-        probe_profile();
-        return Some(0);
-    }
     if has("--once") {
         print_once(has("--debug"));
         return Some(0);
@@ -1182,7 +1172,7 @@ fn print_help() {
     println!("--export-protocol 的标准输出就是这份 JSON，不是带 ok 字段的信封。");
     println!("  --apply-profile -                     从标准输入读取配置");
     println!();
-    println!("其它：--version / --once / --debug / --probe / --list-hid / --install / --install-desktop");
+    println!("其它：--version / --once / --debug / --list-hid / --install-desktop");
 }
 
 fn fail(message: &str) -> i32 {
@@ -1279,15 +1269,6 @@ fn print_once(debug: bool) {
     }
 }
 
-fn probe_profile() {
-    let store = ConfigStore::from_env();
-    let profiles = crate::profiles::load_profiles(&store);
-    let mut reader = crate::battery::BatteryReader::new(WindowsHidBackend::new(), store);
-    for profile in profiles.iter().filter(|item| item.enabled) {
-        println!("{}", reader.read_profile(profile).line());
-    }
-}
-
 fn list_hid() -> crate::error::Result<()> {
     for interface in enumerate_hid()? {
         println!(
@@ -1301,26 +1282,6 @@ fn list_hid() -> crate::error::Result<()> {
             interface.interface_number
         );
         println!("  {}", interface.path);
-    }
-    Ok(())
-}
-
-fn install(no_startup: bool) -> crate::error::Result<()> {
-    let executable = crate::platform::system::tray_executable()?;
-    let project = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    println!("项目目录：{}", project.display());
-    println!("托盘程序：{}", executable.display());
-    for path in crate::platform::system::legacy_entries() {
-        println!("检测到 Python 版入口（保持原样）：{}", path.display());
-    }
-    for entry in crate::platform::system::ensure_desktop_entries(&project, &executable)? {
-        println!("{}：{} -> {}（{}）", entry.kind, entry.path.display(), entry.target.display(), entry.method);
-    }
-    if no_startup {
-        crate::platform::system::set_autostart(false)?;
-        println!("开机自启：已关闭");
-    } else {
-        println!("开机自启：{}", crate::platform::system::set_autostart(true)?);
     }
     Ok(())
 }

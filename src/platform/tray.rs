@@ -32,6 +32,8 @@ const EMPTY_SLOT_KEY: &str = "__no_devices__";
 const TRAY_WINDOW: &str = "BatteryTray · 托盘主窗口";
 const WM_DEVICE_ORDER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x52;
 const WM_TRAY_STYLE: u32 = WM_DEVICE_ORDER + 1;
+const WM_REFRESH: u32 = WM_TRAY_STYLE + 1;
+const WM_CONFIG_CHANGED: u32 = WM_REFRESH + 1;
 
 /// Wake the tray after the atomic save. The configuration timer remains a fallback.
 #[cfg(not(test))]
@@ -45,10 +47,20 @@ pub(crate) fn notify_style_changed() {
 }
 
 #[cfg(not(test))]
+pub(crate) fn notify_refresh() {
+    post_tray_message(WM_REFRESH);
+}
+
+#[cfg(not(test))]
+pub(crate) fn notify_config_changed() {
+    post_tray_message(WM_CONFIG_CHANGED);
+}
+
+#[cfg(not(test))]
 fn post_tray_message(message: u32) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
-    let title: Vec<_> = TRAY_WINDOW.encode_utf16().chain([0]).collect();
+    let title = crate::platform::wide(TRAY_WINDOW);
     // SAFETY: the title is NUL-terminated and the posted message contains no pointers.
     unsafe {
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
@@ -327,18 +339,6 @@ pub fn run() -> Result<()> {
         .stopped(true)
         .build(&mut debounce_timer)
         .map_err(gui_error)?;
-    // The panel posts a small marker file when the user asks for a refresh.
-    // Polling just one stat is far cheaper than opening HID from a second
-    // process, and keeps the tray the single owner of device handles.
-    // A missing file now costs a single metadata call, so one second between
-    // checks is indistinguishable from half a second in practice.
-    let mut request_timer = nwg::Timer::default();
-    nwg::Timer::builder()
-        .parent(&root)
-        .interval(1000)
-        .stopped(false)
-        .build(&mut request_timer)
-        .map_err(gui_error)?;
     let mut state = TrayState {
         style: crate::platform::gui::tray_style(store.directory()),
         store,
@@ -347,7 +347,6 @@ pub fn run() -> Result<()> {
         refresh_timer,
         config_timer,
         debounce_timer,
-        request_timer,
         slots: Vec::new(),
         handlers: Vec::new(),
         raw_handler: None,
@@ -407,6 +406,20 @@ pub fn run() -> Result<()> {
                 WM_TRAY_STYLE => {
                     state.style = crate::platform::gui::tray_style(state.store.directory());
                     state.refresh_all_visuals();
+                    Some(0)
+                }
+                WM_REFRESH => {
+                    if let Some(token) = snapshot::take_request(state.store.directory()) {
+                        state.last_request = Some(token);
+                    }
+                    state.request_refresh(true);
+                    Some(0)
+                }
+                WM_CONFIG_CHANGED => {
+                    crate::config::forget_config(&state.store.path());
+                    if state.sync_configuration() {
+                        state.request_refresh(true);
+                    }
                     Some(0)
                 }
                 WM_DEVICE_ORDER => {
@@ -603,7 +616,6 @@ struct TrayState {
     refresh_timer: nwg::Timer,
     config_timer: nwg::Timer,
     debounce_timer: nwg::Timer,
-    request_timer: nwg::Timer,
     style: TrayStyle,
     slots: Vec<TraySlot>,
     handlers: Vec<nwg::EventHandler>,
@@ -665,7 +677,14 @@ impl TrayState {
             return;
         }
         if handle == self.config_timer.handle && event == nwg::Event::OnTimerTick {
-            if self.sync_configuration() {
+            let mut refresh = self.sync_configuration();
+            if let Some(token) = snapshot::take_request(self.store.directory()) {
+                if self.last_request != Some(token) {
+                    self.last_request = Some(token);
+                    refresh = true;
+                }
+            }
+            if refresh {
                 self.request_refresh(true);
             }
             return;
@@ -673,15 +692,6 @@ impl TrayState {
         if handle == self.debounce_timer.handle && event == nwg::Event::OnTimerTick {
             self.debounce_timer.stop();
             self.request_refresh(false);
-            return;
-        }
-        if handle == self.request_timer.handle && event == nwg::Event::OnTimerTick {
-            if let Some(token) = snapshot::take_request(self.store.directory()) {
-                if self.last_request != Some(token) {
-                    self.last_request = Some(token);
-                    self.request_refresh(true);
-                }
-            }
             return;
         }
         let action = self.action_for(&handle);
@@ -900,6 +910,11 @@ impl TrayState {
     fn sync_configuration(&mut self) -> bool {
         let snapshot = self.store.snapshot();
         let config = &snapshot.values;
+        let interval = crate::config::clamp_interval(config.get("interval"));
+        if interval != self.interval {
+            self.interval = interval;
+            self.apply_interval();
+        }
         self.notify_enabled = config.get("notify").and_then(|value| value.as_bool()).unwrap_or(true);
         self.notify_devices = config
             .get("notify_devices")
@@ -1320,7 +1335,6 @@ impl TrayState {
         self.refresh_timer.stop();
         self.config_timer.stop();
         self.debounce_timer.stop();
-        self.request_timer.stop();
         // Do not leave a stale snapshot behind: an open panel falls back to
         // reading locally when the file disappears.
         snapshot::clear(self.store.directory());
@@ -1349,9 +1363,24 @@ fn make_icon(image: &image::RgbaImage) -> Result<nwg::Icon> {
 }
 
 fn taskbar_is_light() -> bool {
-    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
-        .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme"))
-        .map(|value| value != 0)
-        .unwrap_or(false)
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let subkey = crate::platform::wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value_name = crate::platform::wide("SystemUsesLightTheme");
+    let mut value = 0_u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `subkey` and `value_name` are NUL-terminated UTF-16 buffers that
+    // live for the call, and `value` holds `size` bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && value != 0
 }

@@ -1,18 +1,20 @@
 //! Windows shell/system integration: shortcuts, startup-folder autostart,
-//! known folders, opening URLs, focusing existing windows, and desktop
-//! entries/legacy cleanup.
+//! known folders, opening URLs, focusing existing windows, and desktop shortcut
+//! installation.
 //!
 //! Not the UI shell: panel pages live in `platform::gui::shell`.
 use crate::error::{BatteryTrayError, Result};
+use crate::platform::wide;
 use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, STGM_READ,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RRF_RT_ANY,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Startup, IShellLinkW, SHGetKnownFolderPath, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT,
@@ -25,28 +27,12 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, 
 /// The Rust build uses its own namespace so installing it never overwrites or
 /// removes entries created by the Python version.
 pub const APP_NAME: &str = "电量托盘 Rust";
-/// Desktop launcher created by [`ensure_desktop_entries`].
-pub const LAUNCHER_NAME: &str = "启动电量托盘 Rust.lnk";
-/// Name owned by the original Python build; only ever inspected, never changed.
-pub const LEGACY_APP_NAME: &str = "电量托盘";
-/// Launcher owned by the original Python build.
-const LEGACY_LAUNCHER_NAME: &str = "启动电量托盘.lnk";
+/// Name owned by the original Python build; only cleared when turning autostart off.
+const LEGACY_APP_NAME: &str = "电量托盘";
 /// Panel window title shared with the Python version.
 pub const PANEL_TITLE: &str = "电量托盘 · 简洁面板";
-/// Add-device / device-settings window title.
-pub const EDITOR_TITLE: &str = "电量托盘 · 设备";
-/// HID debugger window title.
-pub const DEBUG_TITLE: &str = "电量托盘 · 调试版";
-/// Title of the about window.
-pub const ABOUT_TITLE: &str = "电量托盘 · 关于";
 /// Repository shown in the about window.
 pub const PROJECT_URL: &str = "https://github.com/NingJuXOX/BatteryTray";
-/// One-paragraph pitch shown in the about window.
-pub const ABOUT_SUMMARY: &str = "通过 USB HID 只读查询无线鼠标、耳机等外设的电量，\n结果显示在系统托盘图标和深色简洁面板里。单文件 exe，\n不需要 Python、.NET 或常驻后台服务。";
-
-fn wide(text: impl AsRef<str>) -> Vec<u16> {
-    text.as_ref().encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 struct ComApartment;
 
@@ -221,25 +207,48 @@ pub enum AutostartState {
     Mismatch,
 }
 
+const STARTUP_APPROVED_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder";
+
 fn startup_approved(name: &str) -> bool {
-    let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder");
-    match key.and_then(|key| key.get_raw_value(format!("{name}.lnk"))) {
-        Ok(data) => data.bytes.first().copied() != Some(0x02),
-        Err(_) => true,
+    let subkey = wide(STARTUP_APPROVED_KEY);
+    let value_name = wide(format!("{name}.lnk"));
+    let mut data = [0u8; 64];
+    let mut size = data.len() as u32;
+    // SAFETY: `subkey` and `value_name` are NUL-terminated UTF-16 buffers that
+    // live for the call, and `data` has capacity `size`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_ANY,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_ok() && size > 0 {
+        data[0] != 0x02
+    } else {
+        true
     }
 }
 
 fn clear_startup_approved(name: &str) {
-    if let Ok(key) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey_with_flags(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder",
-        winreg::enums::KEY_SET_VALUE,
-    ) {
-        if let Err(error) = key.delete_value(format!("{name}.lnk")) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                crate::diag_err!("清除启动项状态失败：{error}");
-            }
-        }
+    let subkey = wide(STARTUP_APPROVED_KEY);
+    let value_name = wide(format!("{name}.lnk"));
+    let mut key = HKEY::default();
+    // SAFETY: `subkey` is NUL-terminated and `key` is a valid local output slot.
+    let open = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_SET_VALUE, &mut key) };
+    if open.is_err() {
+        return;
+    }
+    // SAFETY: `key` was successfully opened above and `value_name` is NUL-terminated.
+    let deleted = unsafe { RegDeleteValueW(key, PCWSTR(value_name.as_ptr())) };
+    // SAFETY: closes the registry key handle opened above exactly once.
+    let _closed = unsafe { RegCloseKey(key) };
+    if deleted.is_err() && deleted != ERROR_FILE_NOT_FOUND {
+        crate::diag_err!("清除启动项状态失败：Win32 {}", deleted.0);
     }
 }
 
@@ -334,81 +343,6 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
         }
 }
 
-/// Returns whether a path is a symlink, junction or `.lnk` shortcut.
-pub fn is_link(path: &Path) -> bool {
-    if path
-        .extension()
-        .and_then(|item| item.to_str())
-        .is_some_and(|item| item.eq_ignore_ascii_case("lnk"))
-    {
-        return path.is_file();
-    }
-    fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || metadata.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
-/// Removes only a link, never its target.
-pub fn remove_link(path: &Path) -> Result<bool> {
-    if !is_link(path) {
-        return Ok(false);
-    }
-    if path.is_dir() {
-        fs::remove_dir(path)?;
-    } else {
-        fs::remove_file(path)?;
-    }
-    Ok(true)
-}
-
-/// Creates a directory symlink with junction fallback.
-pub fn create_dir_link(link: &Path, target: &Path) -> Result<&'static str> {
-    if !target.is_dir() {
-        return Err(BatteryTrayError::Invalid(format!("目标目录不存在：{}", target.display())));
-    }
-    if link.exists() && !remove_link(link)? {
-        return Err(BatteryTrayError::Invalid(format!("路径已存在且不是链接，拒绝覆盖：{}", link.display())));
-    }
-    if std::os::windows::fs::symlink_dir(target, link).is_ok() {
-        return Ok("symlink");
-    }
-    let status = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .status()?;
-    if !status.success() {
-        return Err(BatteryTrayError::Shell(format!("创建目录 junction 失败：{status}")));
-    }
-    Ok("junction")
-}
-
-/// Creates a file symlink, hard link or `.lnk` fallback.
-pub fn create_file_link(link: &Path, target: &Path) -> Result<&'static str> {
-    if link.exists() && !remove_link(link)? {
-        return Err(BatteryTrayError::Invalid(format!("路径已存在且不是链接，拒绝覆盖：{}", link.display())));
-    }
-    if target.is_file() {
-        if std::os::windows::fs::symlink_file(target, link).is_ok() {
-            return Ok("symlink");
-        }
-        if fs::hard_link(target, link).is_ok() {
-            return Ok("hardlink");
-        }
-    }
-    let shortcut = if link
-        .extension()
-        .and_then(|item| item.to_str())
-        .is_some_and(|item| item.eq_ignore_ascii_case("lnk"))
-    {
-        link.to_path_buf()
-    } else {
-        PathBuf::from(format!("{}.lnk", link.to_string_lossy()))
-    };
-    create_shortcut(&shortcut, target, "", target.parent().unwrap_or(Path::new(".")), "电量托盘启动入口")?;
-    Ok("shortcut")
-}
-
 /// Creates or replaces one desktop shortcut for the GUI executable without
 /// touching startup entries or any other desktop items.
 pub fn install_desktop_shortcut(name: &str) -> Result<PathBuf> {
@@ -427,59 +361,6 @@ pub fn install_desktop_shortcut(name: &str) -> Result<PathBuf> {
     Ok(link)
 }
 
-/// One installed desktop entry.
-#[derive(Debug, Clone)]
-pub struct DesktopEntry {
-    /// Entry type (`dir` or `file`).
-    pub kind: &'static str,
-    /// Link path.
-    pub path: PathBuf,
-    /// Link target.
-    pub target: PathBuf,
-    /// Creation method.
-    pub method: &'static str,
-}
-
-/// Returns startup and desktop entries created by the Python build.
-///
-/// Installation only warns about them. Turning autostart off removes the
-/// startup shortcut, because leaving it would keep launching a tray.
-pub fn legacy_entries() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    if let Ok(desktop) = known_folder("desktop") {
-        for name in [LEGACY_APP_NAME, LEGACY_LAUNCHER_NAME] {
-            let path = desktop.join(name);
-            if path.exists() {
-                found.push(path);
-            }
-        }
-    }
-    if let Ok(startup) = known_folder("startup") {
-        let path = startup.join(format!("{LEGACY_APP_NAME}.lnk"));
-        if path.exists() {
-            found.push(path);
-        }
-    }
-    found
-}
-
-/// Installs a project-directory link and native executable launcher on Desktop.
-pub fn ensure_desktop_entries(project_dir: &Path, executable: &Path) -> Result<Vec<DesktopEntry>> {
-    let desktop = known_folder("desktop")?;
-    let directory_link = desktop.join(APP_NAME);
-    let method = if directory_link.exists() && !is_link(&directory_link) {
-        "existing"
-    } else {
-        create_dir_link(&directory_link, project_dir)?
-    };
-    let launcher = desktop.join(LAUNCHER_NAME);
-    create_shortcut(&launcher, executable, "", executable.parent().unwrap_or(project_dir), "启动电量托盘（Rust 原生版）")?;
-    Ok(vec![
-        DesktopEntry { kind: "dir", path: directory_link, target: project_dir.to_path_buf(), method },
-        DesktopEntry { kind: "file", path: launcher, target: executable.to_path_buf(), method: "shortcut" },
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,8 +368,6 @@ mod tests {
     #[test]
     fn install_names_do_not_collide_with_python_build() {
         assert_ne!(APP_NAME, LEGACY_APP_NAME);
-        assert!(LAUNCHER_NAME.contains(APP_NAME));
-        assert_ne!(LAUNCHER_NAME, LEGACY_LAUNCHER_NAME);
         if let Ok(path) = startup_shortcut_path() {
             assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("电量托盘 Rust.lnk"));
         }

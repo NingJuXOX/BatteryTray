@@ -14,6 +14,9 @@ path = "src/lib.rs"
 name = "battery-tray"
 path = "src/main.rs"
 
+[features]
+anim-probe = []
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "bmp"] }
@@ -24,7 +27,7 @@ resvg = { version = "0.45.1", default-features = false }
 thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]
-ningora = { path = "../ningora", features = ["device-widgets"] }
+ningora = { path = "../ningora", features = ["device-widgets", "file-dialog"] }
 # Only the features the tray still uses. Deleting the legacy windows dropped
 # file-dialog, list-view, listbox, combobox, textbox, clipboard and message-window.
 native-windows-gui = { version = "1.0.12", default-features = false, features = [
@@ -38,34 +41,24 @@ native-windows-gui = { version = "1.0.12", default-features = false, features = 
 windows = { version = "0.58", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
-    "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
-    "Win32_Graphics_Direct2D_Common",
-    "Win32_Graphics_DirectWrite",
-    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
-    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Memory",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
-    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
-    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging"
 ] }
-winreg = "0.52"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }

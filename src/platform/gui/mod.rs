@@ -12,8 +12,11 @@ pub(crate) mod task;
 mod update;
 
 use crate::error::Result;
+use crate::platform::wide;
+#[cfg(feature = "anim-probe")]
 use std::io::Write;
 use windows::core::PCWSTR;
+#[cfg(feature = "anim-probe")]
 use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
@@ -35,13 +38,16 @@ pub fn run() -> Result<()> {
         studio::run("connect", key)
     } else if has("--panel") {
         studio::run("devices", None)
-    } else if has("--anim-probe") {
-        run_anim_probe()
     } else {
+        #[cfg(feature = "anim-probe")]
+        if has("--anim-probe") {
+            return run_anim_probe();
+        }
         crate::platform::tray::run()
     }
 }
 
+#[cfg(feature = "anim-probe")]
 fn run_anim_probe() -> Result<()> {
     // SAFETY: this binary is a Windows subsystem process. A console is only
     // attached for the probe so the summary is visible; the report file is the record.
@@ -73,8 +79,8 @@ fn run_anim_probe() -> Result<()> {
 
 /// Shows a startup error even when GUI initialization failed.
 pub fn show_error(title: &str, message: &str) {
-    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let message: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let title = wide(title);
+    let message = wide(message);
     // SAFETY: both UTF-16 buffers are NUL terminated and remain alive during
     // the modal call; no owner window is needed during startup failure.
     unsafe {

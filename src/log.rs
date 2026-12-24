@@ -109,7 +109,7 @@ fn rotated_path(path: &Path) -> PathBuf {
 #[macro_export]
 macro_rules! diag {
     ($($arg:tt)*) => {{
-        let message = ::std::format!("[正常] {}", ::std::format!($($arg)*));
+        let message = ::std::format!("[正常] {}", ::std::format_args!($($arg)*));
         $crate::log::note(&message);
     }};
 }
@@ -117,7 +117,7 @@ macro_rules! diag {
 #[macro_export]
 macro_rules! diag_warn {
     ($($arg:tt)*) => {{
-        let message = ::std::format!("[警告] {}", ::std::format!($($arg)*));
+        let message = ::std::format!("[警告] {}", ::std::format_args!($($arg)*));
         $crate::log::note(&message);
     }};
 }
@@ -125,7 +125,7 @@ macro_rules! diag_warn {
 #[macro_export]
 macro_rules! diag_err {
     ($($arg:tt)*) => {{
-        let message = ::std::format!("[报错] {}", ::std::format!($($arg)*));
+        let message = ::std::format!("[报错] {}", ::std::format_args!($($arg)*));
         $crate::log::note(&message);
     }};
 }

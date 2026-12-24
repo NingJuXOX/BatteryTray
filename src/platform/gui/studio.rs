@@ -117,6 +117,8 @@ impl Session {
         let effect = match command {
             Command::Refresh => {
                 snapshot::request(self.directory()).map_err(|error| format!("请求刷新失败：{error}"))?;
+                #[cfg(not(test))]
+                crate::platform::tray::notify_refresh();
                 Effect::Notice("已请求托盘刷新。".into())
             }
             Command::SetInterval(seconds) => {
@@ -231,9 +233,20 @@ impl Session {
                 }
                 Effect::Changed("已删除。".into())
             }
-            Command::PickIcon { tray } => match pick_icon_path().map_err(|error| format!("无法选择图片：{error}"))? {
-                Some(path) if !path.is_empty() => Effect::Icon { tray, path },
-                _ => Effect::None,
+            Command::PickIcon { tray } => match ningora::file_dialog::open_file(
+                self.hwnd,
+                "选择设备图标",
+                &[("图标文件 (*.png;*.ico;*.bmp;*.svg)", "*.png;*.ico;*.bmp;*.svg")],
+            ) {
+                Some(path) => {
+                    let path = path.to_string_lossy().into_owned();
+                    if path.is_empty() {
+                        Effect::None
+                    } else {
+                        Effect::Icon { tray, path }
+                    }
+                }
+                None => Effect::None,
             },
             Command::Open(target) => {
                 let url = match target {
@@ -247,6 +260,10 @@ impl Session {
         };
         if matches!(effect, Effect::Changed(_) | Effect::Saved | Effect::Reordered) {
             self.cache = None;
+        }
+        #[cfg(not(test))]
+        if matches!(effect, Effect::Changed(_) | Effect::Saved) {
+            crate::platform::tray::notify_config_changed();
         }
         Ok(effect)
     }
@@ -601,6 +618,7 @@ pub fn run(page: &str, focus: Option<String>) -> Result<()> {
 }
 
 /// Opens the studio for `--anim-probe`. A second instance cannot measure frames.
+#[cfg(feature = "anim-probe")]
 pub fn run_probe() -> Result<i32> {
     super::enable_dpi_awareness();
     let store = ConfigStore::from_env();
@@ -738,41 +756,6 @@ fn compose(profiles: &[DeviceProfile], draft: &DeviceDraft) -> std::result::Resu
     profile.show_in_tray = draft.show_in_tray;
     profile.low_percent = draft.low_percent.min(100);
     Ok(profile)
-}
-
-fn pick_icon_path() -> std::result::Result<Option<String>, String> {
-    use windows::core::HSTRING;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-
-    // SAFETY: CoInitializeEx is apartment-threaded, matching the UI thread wry
-    // already initialized. A second call returns a known failure and is ignored.
-    // The dialog is created, shown, and released on this same thread.
-    unsafe {
-        let _result = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(|error| error.to_string())?;
-        dialog
-            .SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)
-            .map_err(|error| error.to_string())?;
-        let title = HSTRING::from("选择设备图标");
-        let _result = dialog.SetTitle(&title);
-        if let Err(error) = dialog.Show(GetForegroundWindow()) {
-            if error.code().0 as u32 == 0x8007_04C7 {
-                return Ok(None);
-            }
-            return Err(error.to_string());
-        }
-        let item = dialog.GetResult().map_err(|error| error.to_string())?;
-        let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|error| error.to_string())?;
-        let text = name.to_string().map_err(|error| error.to_string())?;
-        if text.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(text))
-        }
-    }
 }
 
 fn accept_icon(requested: &str, seed: &DeviceProfile) -> std::result::Result<String, String> {
