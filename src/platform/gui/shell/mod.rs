@@ -1820,6 +1820,7 @@ impl Scene for Shell {
                             danger,
                             extra,
                             confirm_label,
+                            cancel_label: "取消",
                         },
                     );
                 }

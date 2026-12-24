@@ -24,7 +24,7 @@ resvg = { version = "0.45.1", default-features = false }
 thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]
-ningora = { path = "../ningora" }
+ningora = { path = "../ningora", features = ["device-widgets"] }
 # Only the features the tray still uses. Deleting the legacy windows dropped
 # file-dialog, list-view, listbox, combobox, textbox, clipboard and message-window.
 native-windows-gui = { version = "1.0.12", default-features = false, features = [

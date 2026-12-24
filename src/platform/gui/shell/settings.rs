@@ -46,7 +46,9 @@ impl Shell {
             }
         }));
         let mut accent_row = View::row().gap(6.0).align_items(Align::Center);
-        for (index, &(color, name)) in ACCENTS.iter().enumerate() {
+        const ACCENT_LABELS: [&str; 6] = ["绿", "蓝", "琥珀", "紫", "青", "红"];
+        for (index, &(color, english)) in ACCENTS.iter().enumerate() {
+            let name = ACCENT_LABELS.get(index).copied().unwrap_or(english);
             let selected = self.theme.accent == color;
             let id = ID_ACCENT + index as u32;
             accent_row = accent_row.child(
