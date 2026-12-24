@@ -29,7 +29,7 @@ resvg = { version = "0.45.1", default-features = false, optional = true }
 thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]
-ningora = { path = "../ningora", features = ["device-widgets", "file-dialog"] }
+ningora = { git = "https://github.com/NingJuXOX/ningora", tag = "v0.4.0", features = ["device-widgets", "file-dialog"] }
 windows = { version = "0.58", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
