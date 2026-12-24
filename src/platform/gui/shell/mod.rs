@@ -1,11 +1,13 @@
 //! Studio window drawn with ningora.
 //!
 //! All three pages render from the typed PanelState through a declarative
-//! ningora Ui. Theme is local; there is no theme operation.
+//! ningora Ui. Theme is local; there is no theme operation. Submodules own
+//! actions (`actions.rs`), modal dialogs (`dialog.rs`), host UIA (`a11y.rs`),
+//! appearance/theme persistence (`appearance.rs`), the three pages
+//! (`devices.rs`, `connect.rs`, `settings.rs`), and the feature-gated
+//! animation probe (`probe.rs`).
 
-use super::studio::{
-    CandidateState, Command, DeviceDraft, Effect, OpenTarget, Outcome, PanelState, Session, TestPlan, UpdateInfo,
-};
+use super::studio::{CandidateState, Command, DeviceDraft, OpenTarget, PanelState, Session, UpdateInfo};
 use super::update;
 use crate::error::{BatteryTrayError, Result};
 use crate::icon::TrayStyle;
@@ -13,34 +15,41 @@ use crate::icon::TrayStyle;
 use crate::platform::sync::{NamedMutex, TRAY_MUTEX_NAME};
 use crate::platform::system::{AutostartState, PANEL_TITLE};
 use ningora::anim::{Indicator, TrackId, CH_HOVER, CH_LIGHT, CH_PRESS, CH_REVEAL, HOVER, PRESS, REVEAL, THEME_ID};
-use ningora::clipboard;
 use ningora::frame::{self, Scene};
-use ningora::geom::{mix, Rect};
-use ningora::interact::{Glyph, Hot, HotKind, Role, Visual};
+use ningora::geom::Rect;
+use ningora::interact::{Glyph, Hot, Role, Visual};
 use ningora::paint::{self, Fonts};
-use ningora::theme::{Theme, ThemeMode, ACCENTS};
-use ningora::widgets;
-use ningora::widgets::{GaugeMotion, GaugeStyle};
-use serde_json::{json, Value};
+use ningora::theme::Theme;
+use ningora::widgets::{self, GaugeMotion, GaugeStyle};
+#[cfg(test)]
+use serde_json::json;
+#[cfg(test)]
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{COLORREF, HWND};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
-
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 
+mod a11y;
+mod actions;
+mod appearance;
 mod connect;
 mod devices;
+mod dialog;
 #[cfg(test)]
 mod headless;
 #[cfg(test)]
 mod live_uia;
 #[cfg(feature = "anim-probe")]
 mod probe;
+mod settings;
+
+use a11y::*;
+pub(crate) use appearance::tray_style;
+use appearance::*;
+use dialog::DialogKind;
 #[cfg(feature = "anim-probe")]
 pub(crate) use probe::probe_exit_code;
-mod settings;
 
 const CLASS_NAME: &str = "BatteryTrayStudioKit";
 const HEADER: f32 = 96.0;
@@ -48,22 +57,6 @@ const RAIL_W: f32 = 92.0;
 const NAV_DEVICES: u32 = 1;
 const NAV_SETTINGS: u32 = 2;
 const NAV_CONNECT: u32 = 3;
-// Host-owned semantic IDs live outside the hashed IDs produced by the
-// declarative runtime for page nodes. Keys below are their stable UIA IDs.
-const A11Y_NAV_BASE: u64 = 0xFFFF_0000_0000_0001;
-const A11Y_NAV: [(u32, &str, &str, &str); 3] = [
-    (NAV_DEVICES, "nav-devices", "devices", "切换到设备页"),
-    (NAV_CONNECT, "nav-connect", "connect", "切换到接入页"),
-    (NAV_SETTINGS, "nav-settings", "settings", "切换到设置页"),
-];
-// Stable host-owned modal nodes. Only the dialog subtree is published while
-// modal; its action IDs still route through Shell::activate.
-const A11Y_DIALOG_ROOT: u64 = 0xFFFF_0000_0000_0100;
-const A11Y_DIALOG_CONFIRM: u64 = A11Y_DIALOG_ROOT + 1;
-const A11Y_DIALOG_CANCEL: u64 = A11Y_DIALOG_ROOT + 2;
-const A11Y_DIALOG_EXTRA: u64 = A11Y_DIALOG_ROOT + 3;
-/// Host-painted transient toast, published only while it is visibly shown.
-const A11Y_STATUS: u64 = 0xFFFF_0000_0000_0200;
 const ID_REFRESH: u32 = 10;
 const ID_ADD: u32 = 11;
 const ID_INTERVAL: u32 = 220;
@@ -120,15 +113,12 @@ const ID_ACCENT_HEX: u32 = 216;
 const ID_PICK_ACCENT: u32 = 217;
 const ID_PROTOCOL: u32 = 370;
 
-/// Which modal overlay is on screen.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DialogKind {
-    Update,
-    SaveUnread,
-    SendQuery(bool),
-    ConfirmRead,
-    Delete,
-}
+const ICON_KINDS: [(&str, &str); 4] = [
+    ("mouse", "鼠标"),
+    ("keyboard", "键盘"),
+    ("headphone", "耳机"),
+    ("gamepad", "手柄"),
+];
 
 enum Pending {
     None,
@@ -321,63 +311,6 @@ impl Shell {
         true
     }
 
-    fn load_form(&mut self) {
-        self.scan_request = self.scan_request.wrapping_add(1);
-        let selected = self
-            .state
-            .focus
-            .as_deref()
-            .and_then(|key| self.state.cards.iter().find(|c| c.device.key == key));
-        self.draft = selected.map_or_else(|| DeviceDraft::blank(self.state.low), |c| c.device.clone());
-        self.step = if selected.is_some() { 2 } else { 0 };
-        self.protocol_changed();
-        self.name_auto = false;
-    }
-
-    fn protocol_changed(&mut self) {
-        self.trial_draft = None;
-        self.correction = None;
-        self.protocol_notes = self.draft.warnings();
-    }
-
-    fn switch_connection(&mut self, reuse: bool) {
-        if self.session.busy() {
-            self.raise_toast("请等待当前读取结束。");
-            return;
-        }
-        if self.draft.editing_alternate {
-            self.draft.json = std::mem::take(&mut self.draft.seed_json);
-            self.draft.editing_alternate = false;
-            self.draft.prefer_alternate = false;
-            self.draft.reference.clear();
-        } else {
-            if !self
-                .state
-                .cards
-                .iter()
-                .any(|c| c.device.key == self.draft.key && c.device.json == self.draft.json)
-            {
-                self.raise_toast("请先保存主协议的修改。");
-                return;
-            }
-            let target = if reuse {
-                let Some(candidate) = self.candidates.get(self.pick) else {
-                    self.raise_toast("请先选择备用连接。");
-                    return;
-                };
-                Some(candidate)
-            } else {
-                None
-            };
-            if let Err(e) = self.draft.begin_alternate(target) {
-                self.raise_toast(&e);
-                return;
-            }
-        }
-        self.step = 2;
-        self.protocol_changed();
-    }
-
     fn raise_toast(&mut self, message: &str) {
         self.show_toast(message, Duration::from_millis(2400));
     }
@@ -397,342 +330,6 @@ impl Shell {
         self.anim.set_goal(TrackId::new(TOAST_ID, CH_REVEAL), 0.0, REVEAL);
         if self.anim.get(TrackId::new(TOAST_ID, CH_REVEAL)) < 0.01 {
             self.toast.clear();
-        }
-    }
-
-    fn dialog_track(kind: DialogKind) -> TrackId {
-        match kind {
-            DialogKind::Update => TrackId::new(UPDATE_DIALOG_ID, CH_REVEAL),
-            DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead => {
-                TrackId::new(ID_SAVE_CANCEL, CH_REVEAL)
-            }
-            DialogKind::Delete => TrackId::new(ID_DELETE_CONFIRM, CH_REVEAL),
-        }
-    }
-
-    /// Single source for the text painted by widgets::dialog and published
-    /// to assistive technology, including the update excerpt length limit.
-    fn dialog_text(&self, kind: DialogKind) -> (&'static str, String) {
-        match kind {
-            DialogKind::Update => {
-                // 只取 release 概述段（首段纯文本）；完整变更留在 release 页。
-                let mut excerpt = self.update.body.split("\n\n").next().unwrap_or("").trim().replace('`', "");
-                if excerpt.chars().count() > 140 {
-                    excerpt = excerpt.chars().take(140).collect::<String>() + "…";
-                }
-                (
-                    "发现新版本",
-                    format!(
-                        "发现新版本 {}，当前 {}。是否下载并安装更新？\n{}",
-                        self.update.tag,
-                        env!("CARGO_PKG_VERSION"),
-                        excerpt
-                    ),
-                )
-            }
-            DialogKind::SaveUnread => {
-                let mut reason = self.review_text.chars().take(42).collect::<String>();
-                if self.review_text.chars().count() > 42 {
-                    reason.push('…')
-                }
-                if !reason.is_empty() {
-                    reason.push('\n')
-                }
-                ("试读未通过", format!("{reason}只能保存为停用设备，重新启用时需试读。"))
-            }
-            DialogKind::SendQuery(_) => ("确认发送自定义查询", self.review_text.clone()),
-            DialogKind::ConfirmRead => ("确认设备电量", format!("{}\n接收器可能返回旧值。读数一致后再保存。", self.review_text)),
-            DialogKind::Delete => {
-                let name = self
-                    .state
-                    .cards
-                    .iter()
-                    .find(|card| Some(&card.device.key) == self.delete_key.as_ref())
-                    .map_or("这台设备", |card| card.device.name.as_str());
-                ("删除设备", format!("确定删除「{name}」吗？托盘图标会在下一次刷新时移除。"))
-            }
-        }
-    }
-
-    fn open_dialog(&mut self, kind: DialogKind) {
-        self.dialog = Some(kind);
-        // The modal starts on its safe action, not on a destructive confirm.
-        self.dialog_focus = Some(Self::dialog_cancel_id(kind));
-        self.nav_focus = None;
-        self.cancel_page_pointer();
-        if self.hover != 0 {
-            self.aim(self.hover, CH_HOVER, 0.0);
-            self.hover = 0;
-        }
-        if self.press != 0 {
-            self.aim(self.press, CH_PRESS, 0.0);
-            self.press = 0;
-        }
-        self.anim.set_goal(Self::dialog_track(kind), 1.0, REVEAL);
-    }
-
-    fn close_dialog(&mut self) {
-        if let Some(kind) = self.dialog {
-            self.dialog = None;
-            self.delete_key = None;
-            self.dialog_focus = None;
-            self.anim.set_goal(Self::dialog_track(kind), 0.0, REVEAL);
-        }
-    }
-
-    fn dialog_layout(&self, kind: DialogKind) -> widgets::DialogLayout {
-        widgets::dialog_layout(self.last_rect, self.dialog_reveal(kind), kind == DialogKind::SaveUnread)
-    }
-
-    fn dialog_reveal(&self, kind: DialogKind) -> f32 {
-        self.anim.get(Self::dialog_track(kind))
-    }
-
-    fn dialog_plate_id(kind: DialogKind) -> u32 {
-        match kind {
-            DialogKind::Update => ID_UPDATE_PLATE,
-            DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead => ID_SAVE_CANCEL,
-            DialogKind::Delete => ID_DELETE_PLATE,
-        }
-    }
-
-    fn dialog_cancel_id(kind: DialogKind) -> u32 {
-        match kind {
-            DialogKind::Update => ID_UPDATE_CANCEL,
-            DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead => ID_SAVE_CANCEL,
-            DialogKind::Delete => ID_DELETE_CANCEL,
-        }
-    }
-
-    /// Left-to-right visual order; Tab and Shift+Tab cycle only these actions.
-    fn dialog_actions(kind: DialogKind) -> &'static [u32] {
-        match kind {
-            DialogKind::Update => &[ID_UPDATE_CANCEL, ID_UPDATE_OK],
-            DialogKind::SaveUnread => &[ID_SAVE_CANCEL, ID_SAVE_RETRY, ID_SAVE_FORCE],
-            DialogKind::SendQuery(_) | DialogKind::ConfirmRead => &[ID_SAVE_CANCEL, ID_SAVE_FORCE],
-            DialogKind::Delete => &[ID_DELETE_CANCEL, ID_DELETE_CONFIRM],
-        }
-    }
-
-    fn dialog_node_for(kind: DialogKind, action_id: u32) -> Option<u64> {
-        match kind {
-            DialogKind::Delete => match action_id {
-                ID_DELETE_CONFIRM => Some(A11Y_DIALOG_CONFIRM),
-                ID_DELETE_CANCEL => Some(A11Y_DIALOG_CANCEL),
-                _ => None,
-            },
-            DialogKind::Update => match action_id {
-                ID_UPDATE_OK => Some(A11Y_DIALOG_CONFIRM),
-                ID_UPDATE_CANCEL => Some(A11Y_DIALOG_CANCEL),
-                _ => None,
-            },
-            DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead => match action_id {
-                ID_SAVE_FORCE => Some(A11Y_DIALOG_CONFIRM),
-                ID_SAVE_CANCEL => Some(A11Y_DIALOG_CANCEL),
-                ID_SAVE_RETRY if kind == DialogKind::SaveUnread => Some(A11Y_DIALOG_EXTRA),
-                _ => None,
-            },
-        }
-    }
-
-    fn dialog_action_for_node(&self, node: u64) -> Option<u32> {
-        let kind = self.dialog?;
-        let action_id = match node {
-            A11Y_DIALOG_CONFIRM => match kind {
-                DialogKind::Update => ID_UPDATE_OK,
-                DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead => ID_SAVE_FORCE,
-                DialogKind::Delete => ID_DELETE_CONFIRM,
-            },
-            A11Y_DIALOG_CANCEL => Self::dialog_cancel_id(kind),
-            A11Y_DIALOG_EXTRA if kind == DialogKind::SaveUnread => ID_SAVE_RETRY,
-            _ => return None,
-        };
-        (Self::dialog_node_for(kind, action_id) == Some(node)).then_some(action_id)
-    }
-
-    fn dialog_key(&mut self, vk: u16, shift: bool) -> bool {
-        let Some(kind) = self.dialog else {
-            return false;
-        };
-        match vk {
-            0x1B => {
-                if matches!(kind, DialogKind::SaveUnread | DialogKind::SendQuery(_) | DialogKind::ConfirmRead) {
-                    self.save_draft = None;
-                }
-                self.close_dialog();
-            }
-            0x09 => {
-                let actions = Self::dialog_actions(kind);
-                let current = actions.iter().position(|id| Some(*id) == self.dialog_focus).unwrap_or(0);
-                let next = if shift {
-                    (current + actions.len() - 1) % actions.len()
-                } else {
-                    (current + 1) % actions.len()
-                };
-                self.dialog_focus = Some(actions[next]);
-            }
-            0x0D | 0x20 => {
-                if let Some(id) = self.dialog_focus.filter(|id| Self::dialog_actions(kind).contains(id)) {
-                    self.activate(id);
-                }
-            }
-            // Background pages cannot receive navigation keys, wheel or typed
-            // text while they are visually covered by the modal.
-            _ => {}
-        }
-        true
-    }
-
-    // Keep the draft separate from one-shot window actions. Only a test
-    // accepted by the single worker may arm a save.
-    fn prepare_test(&mut self, draft: DeviceDraft, save: bool) {
-        if self.session.busy() {
-            self.raise_toast("已有读取在进行，等它结束再试。");
-            return;
-        }
-        match self.session.preview(&draft, save) {
-            Err(e) => self.raise_toast(&e),
-            Ok(TestPlan::Metadata) => self.call(Command::Save(draft)),
-            Ok(TestPlan::Read) => self.start_test(draft, save, false),
-            Ok(TestPlan::Confirm(text)) => {
-                self.review_text = text;
-                self.save_draft = Some(draft);
-                self.open_dialog(DialogKind::SendQuery(save));
-            }
-        }
-    }
-
-    fn start_test(&mut self, draft: DeviceDraft, save: bool, confirmed: bool) {
-        if self.session.busy() {
-            return;
-        }
-        self.correction = None;
-        self.trial_draft = Some(draft.clone());
-        self.call(Command::Test { draft: draft.clone(), confirmed });
-        self.save_draft = (save && self.session.busy()).then_some(draft);
-    }
-
-    fn finish_save_test(&mut self, eligible: bool) {
-        let Some(draft) = self.save_draft.take() else { return };
-        if draft != self.draft {
-            self.raise_toast("设备信息已变化，请重新保存。");
-            return;
-        }
-        if !eligible && draft.editing_alternate {
-            self.raise_toast("备用连接试读未通过，主协议已保留。可复制纠错提示词。");
-            return;
-        }
-        self.save_draft = Some(draft);
-        self.open_dialog(if eligible {
-            DialogKind::ConfirmRead
-        } else {
-            DialogKind::SaveUnread
-        });
-    }
-
-    fn call(&mut self, command: Command) {
-        let result = self.session.execute(command);
-        self.apply_result(result);
-    }
-
-    fn apply_result(&mut self, result: Outcome) {
-        match result {
-            Err(message) | Ok(Effect::Notice(message)) => self.raise_toast(&message),
-            Ok(Effect::None) => {}
-            Ok(Effect::Started) => self.show_toast("正在读取…", Duration::from_secs(30)),
-            Ok(Effect::Changed(message)) => {
-                self.raise_toast(&message);
-                self.sync_state(false);
-            }
-            Ok(Effect::Reordered) => {
-                self.sync_state(false);
-            }
-            Ok(Effect::Saved) => {
-                self.raise_toast(if self.draft.enabled {
-                    "已保存。托盘下一次刷新会用到。"
-                } else {
-                    "已停用保存，启用时请重新试读。"
-                });
-                self.show_page("devices");
-                self.sync_state(true);
-            }
-            Ok(Effect::Prompt(text)) => {
-                self.raise_toast(if clipboard::copy(&text) {
-                    "提示词已复制。"
-                } else {
-                    "提示词没能复制到剪贴板。"
-                });
-            }
-            Ok(Effect::Icon { tray, path }) => {
-                if tray {
-                    self.draft.tray_icon = "custom".to_owned();
-                    self.draft.tray_icon_path = path;
-                } else {
-                    self.draft.icon = "custom".to_owned();
-                    self.draft.icon_path = path;
-                }
-            }
-            Ok(Effect::Candidates(mut devices)) => {
-                if self.session.focus().is_some() && self.step == 1 {
-                    let target = serde_json::from_str::<Value>(&self.draft.json).unwrap_or_default();
-                    devices.retain(|item| target["match"]["vid"] == item.vid && target["match"]["pid"] != item.pid);
-                }
-                self.pick = 0;
-                self.candidates = devices;
-            }
-            Ok(Effect::Scanned { request_id, evidence }) => {
-                if request_id == self.scan_request {
-                    self.draft.evidence.push('\n');
-                    self.draft.evidence.push_str(&evidence);
-                    self.raise_toast("设备证据已更新，可以复制提示词。");
-                }
-            }
-            Ok(Effect::Tested { line, eligible, correction }) => {
-                self.correction = correction.filter(|_| self.trial_draft.as_ref() == Some(&self.draft));
-                self.trial_draft = None;
-                if self.save_draft.is_some() {
-                    self.review_text = line;
-                } else {
-                    self.raise_toast(&line);
-                }
-                self.finish_save_test(eligible);
-            }
-            Ok(Effect::Update(info)) => {
-                self.update = info;
-                if self.update.asset.is_some() {
-                    self.open_dialog(DialogKind::Update);
-                }
-            }
-            Ok(Effect::Downloaded { path, digest, size }) => {
-                self.pending = Pending::ReplaceExe { path, digest, size };
-                self.raise_toast("下载完成，校验通过，正在准备替换。");
-            }
-        }
-    }
-
-    fn poll_job(&mut self) -> bool {
-        let Some(result) = self.session.poll() else { return false };
-        if self.toast == "正在读取…" {
-            self.toast_until = Instant::now();
-        }
-        if result.is_err() {
-            self.save_draft = None;
-        }
-        self.apply_result(result);
-        true
-    }
-
-    /// JSON 导入时名字框空着（或还是上次自动填的）就取 JSON 的 name，省得再手打一遍。
-    fn adopt_json_name(&mut self) {
-        if !self.draft.name.is_empty() && !self.name_auto {
-            return;
-        }
-        let Some(name) = json_device_name(&self.draft.json) else {
-            return;
-        };
-        if self.draft.name != name {
-            self.draft.name = name;
-            self.name_auto = true;
         }
     }
 
@@ -758,406 +355,6 @@ impl Shell {
         for page in &mut self.pages {
             page.cancel_pointer();
         }
-    }
-
-    fn apply_page_messages(&mut self) {
-        for event in self.page_ui_mut().take_events() {
-            self.apply_message(event.message);
-        }
-    }
-
-    fn apply_message(&mut self, message: UiMessage) {
-        match message {
-            UiMessage::Activate(id) => self.activate(id),
-            UiMessage::Tray(style) => {
-                if self.page_owns(ID_GAUGE_MOTION) && self.tray_style != style {
-                    self.tray_style = style;
-                    self.save_theme();
-                    #[cfg(not(test))]
-                    crate::platform::tray::notify_style_changed();
-                }
-            }
-            UiMessage::Gauge(style) => {
-                if self.page_owns(ID_GAUGE_MOTION) {
-                    self.gauges.style = style;
-                    self.gauges.preview.reveal(0);
-                    self.save_theme();
-                }
-            }
-            UiMessage::SelectDevice(_) | UiMessage::MoveDevice(..)
-                if self.dialog.is_some() || !matches!(self.session.page(), "devices" | "connect") => {}
-            UiMessage::SelectDevice(key) => {
-                if self.state.cards.iter().any(|card| card.device.key == key) {
-                    self.session.set_focus(Some(key));
-                    self.show_page("connect");
-                    self.sync_state(true);
-                }
-            }
-            UiMessage::MoveDevice(key, target) => self.call(Command::MoveDevice { key, target }),
-            UiMessage::Text(ID_NAME, value) => {
-                self.draft.name = value;
-                self.name_auto = false;
-            }
-            UiMessage::Text(ID_REFERENCE, value) => {
-                self.draft.reference = value;
-                self.protocol_changed();
-            }
-            UiMessage::Text(ID_PROTOCOL, value) => {
-                self.draft.json = value;
-                self.protocol_changed();
-            }
-            UiMessage::Text(ID_INTERVAL, value) => self.interval_text = value,
-            UiMessage::Text(ID_LOW, value) => self.low_text = value,
-            UiMessage::Text(ID_ACCENT_HEX, value) if value.chars().count() <= 6 => {
-                self.accent_text = value;
-                if self.accent_text.len() == 6 {
-                    if let Some(color) = preview_color(&self.accent_text) {
-                        self.choose_accent(color);
-                    }
-                }
-            }
-            UiMessage::Text(..) => {}
-        }
-    }
-
-    fn show_page(&mut self, page: &str) {
-        if self.session.page() == page {
-            return;
-        }
-        self.hits.clear();
-        self.pointer_leave();
-        self.press = 0;
-        self.cancel_page_pointer();
-        self.session.set_page(page);
-        self.gauges.enter(page, &self.state);
-        if page == "connect" {
-            // Drop focus left in an editor without consuming the next Escape.
-            let _ = self.page_ui_mut().key_with_modifiers(0x1B, false, false);
-            let _ = self.page_ui_mut().take_events();
-        }
-    }
-
-    fn page_owns(&self, id: u32) -> bool {
-        // A worker may finish after the user has switched pages. While a
-        // dialog is visible, it alone owns its buttons and backdrop.
-        if let Some(kind) = self.dialog {
-            return Self::dialog_actions(kind).contains(&id) || id == Self::dialog_plate_id(kind);
-        }
-        if matches!(id, NAV_DEVICES | NAV_CONNECT | NAV_SETTINGS) {
-            return true;
-        }
-        match self.session.page() {
-            "settings" => {
-                matches!(
-                    id,
-                    ID_INTERVAL
-                        | ID_INTERVAL_APPLY
-                        | ID_LOW
-                        | ID_LOW_APPLY
-                        | ID_AUTOSTART
-                        | ID_NOTIFY
-                        | ID_GAUGE_MOTION
-                        | ID_OPEN_PROJECT
-                        | ID_OPEN_LOG
-                        | ID_UPDATE
-                        | ID_OPEN_RELEASE
-                        | ID_ACCENT_HEX
-                        | ID_PICK_ACCENT
-                ) || (ID_THEME..ID_THEME + 3).contains(&id)
-                    || (ID_ACCENT..ID_ACCENT + 6).contains(&id)
-            }
-            "connect" => {
-                matches!(
-                    id,
-                    ID_ADD
-                        | ID_METHOD_AI
-                        | ID_METHOD_JSON
-                        | ID_CORRECTION
-                        | ID_REUSE
-                        | ID_MODE
-                        | ID_UNLINK
-                        | ID_PREFER
-                        | ID_SCAN
-                        | ID_NEXT
-                        | ID_BACK
-                        | ID_TEST
-                        | ID_PROMPT
-                        | ID_SAVE
-                        | ID_DELETE
-                        | ID_PICK
-                        | ID_PICK_TRAY
-                        | ID_REFERENCE
-                        | ID_NAME
-                        | ID_FORM_ENABLED
-                        | ID_FORM_TRAY
-                        | ID_FORM_NOTIFY
-                        | ID_PROTOCOL
-                ) || (ID_CANDIDATE..ID_CANDIDATE + 24).contains(&id)
-                    || (ID_ICON..ID_ICON + ICON_KINDS.len() as u32).contains(&id)
-                    || (ID_ICON_TRAY..ID_ICON_TRAY + ICON_KINDS.len() as u32).contains(&id)
-            }
-            _ => matches!(id, ID_REFRESH | ID_ADD),
-        }
-    }
-
-    fn activate(&mut self, id: u32) {
-        if !self.page_owns(id) {
-            return;
-        }
-        match id {
-            NAV_DEVICES => self.show_page("devices"),
-            NAV_SETTINGS => self.show_page("settings"),
-            NAV_CONNECT => self.show_page("connect"),
-            ID_GAUGE_MOTION => {
-                self.gauges.animate = !self.gauges.animate;
-                self.gauges.preview.reveal(0);
-                self.save_theme();
-            }
-            ID_REFRESH => {
-                self.gauges.highlight();
-                self.call(Command::Refresh);
-            }
-            ID_ADD => {
-                self.session.set_focus(None);
-                self.show_page("connect");
-                self.sync_state(true);
-            }
-            ID_INTERVAL_APPLY => {
-                if let Some(seconds) = parse_u64(&self.interval_text) {
-                    self.call(Command::SetInterval(seconds));
-                }
-            }
-            ID_LOW_APPLY => {
-                if let Some(percent) = parse_u64(&self.low_text) {
-                    self.call(Command::SetLow(percent.min(100)));
-                }
-            }
-            ID_AUTOSTART => {
-                let enabled = self.state.autostart != AutostartState::Enabled;
-                self.call(Command::SetAutostart(enabled));
-            }
-            ID_NOTIFY => {
-                let enabled = !self.state.notify;
-                self.call(Command::SetNotify(enabled));
-            }
-            ID_OPEN_PROJECT => self.pending = Pending::Open(OpenTarget::Project),
-            ID_OPEN_LOG => self.pending = Pending::Open(OpenTarget::Log),
-            ID_UPDATE => self.call(Command::CheckUpdate),
-            ID_OPEN_RELEASE => self.pending = Pending::Open(OpenTarget::Release),
-            ID_UPDATE_OK => {
-                self.close_dialog();
-                if let Some(asset) = self.update.asset.clone() {
-                    self.show_toast("正在下载新版本…", Duration::from_secs(300));
-                    self.call(Command::DownloadUpdate { tag: self.update.tag.clone(), asset });
-                }
-            }
-            ID_UPDATE_CANCEL | ID_UPDATE_PLATE => self.close_dialog(),
-            ID_DELETE_CANCEL | ID_DELETE_PLATE => self.close_dialog(),
-            ID_DELETE_CONFIRM => {
-                let target = self.delete_key.take();
-                self.close_dialog();
-                if let Some(key) = target.filter(|key| self.state.cards.iter().any(|card| &card.device.key == key)) {
-                    self.call(Command::Delete(key));
-                    self.session.set_focus(None);
-                    self.show_page("devices");
-                }
-            }
-            ID_CORRECTION => {
-                if let Some(text) = self.correction.clone() {
-                    self.apply_result(Ok(Effect::Prompt(text)))
-                }
-            }
-            ID_REUSE if self.session.focus().is_some() && !self.draft.editing_alternate => {
-                if self.session.busy() {
-                    self.raise_toast("请等待当前读取结束。");
-                    return;
-                }
-                self.step = 1;
-                self.candidates.clear();
-                self.call(Command::Candidates);
-            }
-            ID_MODE if self.session.focus().is_some() => self.switch_connection(false),
-            ID_PREFER if self.draft.editing_alternate => {
-                self.draft.prefer_alternate = !self.draft.prefer_alternate;
-                self.raise_toast(if self.draft.prefer_alternate {
-                    "确认保存后优先使用此连接。"
-                } else {
-                    "已恢复主连接优先。"
-                });
-            }
-            ID_UNLINK if self.session.focus().is_some() && !self.draft.editing_alternate => {
-                self.draft.remove_alternate = !self.draft.remove_alternate;
-                self.raise_toast(if self.draft.remove_alternate {
-                    "保存后移除备用连接。"
-                } else {
-                    "已撤销移除。"
-                });
-            }
-            ID_METHOD_AI => {
-                self.scan_request = self.scan_request.wrapping_add(1);
-                self.draft.seed_json.clear();
-                self.draft.evidence.clear();
-                self.method = "ai".to_owned();
-                self.step = 1;
-                self.call(Command::Candidates);
-            }
-            ID_METHOD_JSON => {
-                self.scan_request = self.scan_request.wrapping_add(1);
-                self.draft.seed_json.clear();
-                self.draft.evidence.clear();
-                self.method = "json".to_owned();
-                self.step = 2;
-            }
-            ID_SCAN => self.call(Command::Candidates),
-            ID_NEXT if self.session.focus().is_some() && self.step == 1 => self.switch_connection(true),
-            ID_NEXT => {
-                if self.step == 1 {
-                    self.accept_pick();
-                }
-                if self.step == 2 {
-                    // 不点「试读」直接「下一步」也要把 JSON 里的名字带过去。
-                    self.adopt_json_name();
-                }
-                self.step = self.step.saturating_add(1).min(3);
-            }
-            ID_BACK if self.session.focus().is_some() => self.step = 2,
-            ID_BACK => {
-                self.step = match self.step {
-                    1 => 0,
-                    2 => {
-                        if self.method == "ai" {
-                            1
-                        } else {
-                            0
-                        }
-                    }
-                    3 => 2,
-                    _ => 0,
-                };
-            }
-            ID_TEST => {
-                self.adopt_json_name();
-                if self.draft.key.is_empty() && self.draft.name.trim().is_empty() && !self.draft.json.trim().is_empty() {
-                    self.draft.name = "新设备".into();
-                    self.name_auto = true;
-                }
-                let draft = self.draft.clone();
-                self.prepare_test(draft, false);
-            }
-            ID_PROMPT => {
-                let draft = self.draft.clone();
-                self.call(Command::Prompt(draft));
-            }
-            ID_SAVE => {
-                self.adopt_json_name();
-                let draft = self.draft.clone();
-                self.prepare_test(draft, true);
-            }
-            ID_SAVE_CANCEL => {
-                self.save_draft = None;
-                self.close_dialog();
-            }
-            ID_SAVE_RETRY => {
-                self.close_dialog();
-                if let Some(draft) = self.save_draft.take() {
-                    self.prepare_test(draft, true);
-                }
-            }
-            ID_SAVE_FORCE => {
-                let kind = self.dialog;
-                self.close_dialog();
-                if let Some(mut draft) = self.save_draft.take() {
-                    if draft != self.draft {
-                        self.raise_toast("设备信息已变化，请重新试读。");
-                        return;
-                    }
-                    match kind {
-                        Some(DialogKind::SendQuery(save)) => self.start_test(draft, save, true),
-                        Some(DialogKind::ConfirmRead) => self.call(Command::Save(draft)),
-                        Some(DialogKind::SaveUnread) => {
-                            draft.enabled = false;
-                            draft.show_in_tray = false;
-                            self.draft.enabled = false;
-                            self.draft.show_in_tray = false;
-                            self.call(Command::Save(draft));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            ID_DELETE => {
-                self.delete_key = self.session.focus().map(str::to_owned);
-                if self.delete_key.is_some() {
-                    self.open_dialog(DialogKind::Delete);
-                } else {
-                    self.raise_toast("先选中一台设备。");
-                }
-            }
-            ID_PICK_ACCENT => self.pending = Pending::PickAccent,
-            ID_PICK => self.pending = Pending::PickIcon { tray: false },
-            ID_PICK_TRAY => self.pending = Pending::PickIcon { tray: true },
-            ID_FORM_ENABLED => self.draft.enabled = !self.draft.enabled,
-            ID_FORM_TRAY => self.draft.show_in_tray = !self.draft.show_in_tray,
-            ID_FORM_NOTIFY => self.draft.notify = !self.draft.notify,
-            _ => self.activate_dynamic(id),
-        }
-    }
-
-    fn activate_dynamic(&mut self, id: u32) {
-        if (ID_THEME..ID_THEME + 3).contains(&id) {
-            self.theme.mode = match id - ID_THEME {
-                1 => ThemeMode::Light,
-                2 => ThemeMode::Dark,
-                _ => ThemeMode::System,
-            };
-            self.theme.sync(&mut self.anim);
-            self.save_theme();
-            return;
-        }
-        if (ID_ACCENT..ID_ACCENT + 6).contains(&id) {
-            let index = (id - ID_ACCENT) as usize;
-            if let Some(accent) = ACCENTS.get(index) {
-                self.choose_accent(accent.0);
-            }
-            return;
-        }
-        if (ID_ICON..ID_ICON + ICON_KINDS.len() as u32).contains(&id) {
-            self.draft.icon = ICON_KINDS[(id - ID_ICON) as usize].0.to_owned();
-            self.draft.icon_path.clear();
-            return;
-        }
-        if (ID_ICON_TRAY..ID_ICON_TRAY + ICON_KINDS.len() as u32).contains(&id) {
-            self.draft.tray_icon = ICON_KINDS[(id - ID_ICON_TRAY) as usize].0.to_owned();
-            self.draft.tray_icon_path.clear();
-            return;
-        }
-        if (ID_CANDIDATE..ID_CANDIDATE + 24).contains(&id) {
-            self.pick = (id - ID_CANDIDATE) as usize;
-        }
-    }
-
-    fn accept_pick(&mut self) {
-        let Some(item) = self.candidates.get(self.pick) else {
-            return;
-        };
-        let vid = item.vid;
-        let pid = item.pid;
-        let name = item.name.clone();
-        let evidence = item.evidence.clone();
-        if self.draft.name.is_empty() || self.name_auto {
-            self.draft.name = name;
-            self.name_auto = true;
-        }
-        if self.draft.seed_json != item.seed_json {
-            self.draft.reference.clear();
-        }
-        self.draft.seed_json = item.seed_json.clone();
-        self.draft.evidence = evidence;
-        self.protocol_changed();
-        self.scan_request = self.scan_request.wrapping_add(1);
-        // The protocol box stays empty until the user pastes their own JSON;
-        // the 提示词 button covers the "I need a starting point" case.
-        self.call(Command::Scan { vid, pid, request_id: self.scan_request });
     }
 
     fn visual(&self, id: u32) -> Visual {
@@ -1306,132 +503,6 @@ impl Shell {
         Rect::new(8.0, 14.0, RAIL_W - 16.0, 252.0)
     }
 
-    fn refresh_accessibility(&mut self) {
-        use ningora::ui::{AccessibilityNode, AccessibilityRole, NodeId};
-        if let Some(kind) = self.dialog {
-            // The painted dialog is host-owned (legacy widgets). Publish only
-            // its subtree: background page and rail controls must not remain
-            // actionable through assistive technology while the modal is open.
-            let layout = self.dialog_layout(kind);
-            let (title, body) = self.dialog_text(kind);
-            let root = NodeId::from_raw(A11Y_DIALOG_ROOT);
-            let root_key = match kind {
-                DialogKind::Update => "dialog-update",
-                DialogKind::SaveUnread => "dialog-save-unread",
-                DialogKind::SendQuery(_) => "dialog-query",
-                DialogKind::ConfirmRead => "dialog-confirm-read",
-                DialogKind::Delete => "dialog-delete",
-            };
-            let mut nodes = vec![AccessibilityNode {
-                id: root,
-                parent: None,
-                key: Some(root_key.to_owned()),
-                role: AccessibilityRole::Dialog,
-                name: title.to_owned(),
-                description: Some(body),
-                value: None,
-                numeric_value: None,
-                checked: None,
-                selected: None,
-                enabled: true,
-                focused: false,
-                bounds: layout.card,
-                visible: true,
-            }];
-            let mut button = |node: u64, key: &str, action_id: u32, label: &str, bounds: Rect| {
-                nodes.push(AccessibilityNode {
-                    id: NodeId::from_raw(node),
-                    parent: Some(root),
-                    key: Some(key.to_owned()),
-                    role: AccessibilityRole::Button,
-                    name: label.to_owned(),
-                    description: None,
-                    value: None,
-                    numeric_value: None,
-                    checked: None,
-                    selected: None,
-                    enabled: true,
-                    focused: self.dialog_focus == Some(action_id),
-                    bounds,
-                    visible: true,
-                });
-            };
-            button(A11Y_DIALOG_CANCEL, "dialog-cancel", Self::dialog_cancel_id(kind), "取消", layout.cancel);
-            if let Some(extra) = layout.extra {
-                button(A11Y_DIALOG_EXTRA, "dialog-retry", ID_SAVE_RETRY, "再次试读", extra);
-            }
-            let (confirm_action, confirm_label) = match kind {
-                DialogKind::SaveUnread => (ID_SAVE_FORCE, "停用保存"),
-                DialogKind::SendQuery(_) => (ID_SAVE_FORCE, "确认发送"),
-                DialogKind::ConfirmRead => (ID_SAVE_FORCE, "一致，保存"),
-                DialogKind::Update => (ID_UPDATE_OK, "确定"),
-                DialogKind::Delete => (ID_DELETE_CONFIRM, "删除"),
-            };
-            button(A11Y_DIALOG_CONFIRM, "dialog-confirm", confirm_action, confirm_label, layout.confirm);
-            self.accessibility_nodes = nodes;
-            return;
-        }
-        let page_nodes = self.page_ui().accessibility();
-        let mut nodes = Vec::with_capacity(page_nodes.len() + A11Y_NAV.len());
-        nodes.extend_from_slice(page_nodes);
-        let nav = Self::rail_rect();
-        let page = self.session.page();
-        for (index, (id, key, target, description)) in A11Y_NAV.iter().enumerate() {
-            nodes.push(AccessibilityNode {
-                id: NodeId::from_raw(A11Y_NAV_BASE + index as u64),
-                parent: None,
-                key: Some((*key).to_owned()),
-                role: AccessibilityRole::Tab,
-                name: ["设备", "接入", "设置"][index].to_owned(),
-                description: Some((*description).to_owned()),
-                value: None,
-                numeric_value: None,
-                checked: None,
-                selected: Some(page == *target),
-                enabled: true,
-                focused: self.nav_focus == Some(*id),
-                bounds: widgets::nav_slot(nav, A11Y_NAV.len(), index),
-                visible: true,
-            });
-        }
-        // Toast bubbles are painted by legacy widgets, not by a declarative
-        // page. Publish the same text and geometry as a non-interactive polite
-        // status only while it is visible; the modal branch above deliberately
-        // excludes it, so a covered background message cannot leak into the tree.
-        if self.anim.get(TrackId::new(TOAST_ID, CH_REVEAL)) > 0.01 && !self.toast.is_empty() {
-            nodes.push(AccessibilityNode {
-                id: NodeId::from_raw(A11Y_STATUS),
-                parent: None,
-                key: Some("status-toast".to_owned()),
-                role: AccessibilityRole::Status,
-                name: self.toast.clone(),
-                description: None,
-                value: None,
-                numeric_value: None,
-                checked: None,
-                selected: None,
-                enabled: true,
-                focused: false,
-                bounds: Rect::new(self.last_rect.w - 360.0, self.last_rect.h - 64.0, 320.0, 40.0),
-                visible: true,
-            });
-        }
-        self.accessibility_nodes = nodes;
-    }
-
-    fn rail_for_node(node: u64) -> Option<u32> {
-        let offset = node.checked_sub(A11Y_NAV_BASE)?;
-        usize::try_from(offset)
-            .ok()
-            .and_then(|index| A11Y_NAV.get(index))
-            .map(|item| item.0)
-    }
-
-    fn theme_settled(&self) -> bool {
-        let id = TrackId::new(THEME_ID, CH_LIGHT);
-        (self.anim.get(id) - self.anim.goal(id)).abs() <= 0.02
-    }
-
     fn replace_executable(&mut self, staged: &str, digest: &[u8; 32], size: u64) {
         match update::start_install(Path::new(staged), size, digest) {
             Ok(()) => std::process::exit(0),
@@ -1498,51 +569,7 @@ impl Scene for Shell {
     }
 
     fn accessibility_action(&mut self, node: u64, action: &ningora::ui::AccessibilityAction) -> bool {
-        use ningora::ui::AccessibilityAction;
-        if self.dialog.is_some() {
-            let Some(action_id) = self.dialog_action_for_node(node) else {
-                // Unknown/stale targets, the dialog root, and every background
-                // page or rail node are rejected while the modal is open.
-                return false;
-            };
-            match action {
-                AccessibilityAction::Click => {
-                    self.dialog_focus = Some(action_id);
-                    self.activate(action_id);
-                }
-                AccessibilityAction::Focus => self.dialog_focus = Some(action_id),
-                _ => return false,
-            }
-            return true;
-        }
-        // A queued request for a dialog control must not fall through to a
-        // same-numbered runtime node after the dialog has closed.
-        if (A11Y_DIALOG_ROOT..=A11Y_DIALOG_EXTRA).contains(&node) {
-            return false;
-        }
-        if node == A11Y_STATUS {
-            return false;
-        }
-        if self.dialog.is_none() {
-            if let Some(id) = Self::rail_for_node(node) {
-                match action {
-                    AccessibilityAction::Click => {
-                        self.nav_focus = Some(id);
-                        self.activate(id);
-                    }
-                    AccessibilityAction::Focus => self.nav_focus = Some(id),
-                    _ => return false,
-                }
-                return true;
-            }
-        }
-        // Moving AT focus into the page clears the rail's visible focus.
-        self.nav_focus = None;
-        let handled = self.page_ui_mut().accessibility_action(node, action.clone());
-        if handled {
-            self.apply_page_messages();
-        }
-        handled
+        self.handle_accessibility_action(node, action)
     }
 
     fn hand_cursor(&self) -> bool {
@@ -1566,12 +593,24 @@ impl Scene for Shell {
     }
 
     fn ime_preedit(&mut self, text: &str, cursor: usize) -> bool {
-        self.page_ui_mut().ime_preedit(text, cursor)
+        if self.dialog.is_some() {
+            return false;
+        }
+        let handled = self.page_ui_mut().ime_preedit(text, cursor);
+        if handled {
+            self.apply_page_messages();
+        }
+        handled
     }
 
     fn ime_commit(&mut self, text: &str) -> bool {
+        if self.dialog.is_some() {
+            return false;
+        }
         let handled = self.page_ui_mut().ime_commit(text);
-        self.apply_page_messages();
+        if handled {
+            self.apply_page_messages();
+        }
         handled
     }
 
@@ -1809,44 +848,7 @@ impl Scene for Shell {
             if reveal > 0.01 && !self.toast.is_empty() {
                 widgets::toast_bubble(&mut paint, Rect::new(w - 360.0, h - 64.0, 320.0, 40.0), &self.toast, reveal);
             }
-            if let Some(kind) = self.dialog {
-                let reveal = self.dialog_reveal(kind);
-                if reveal > 0.01 {
-                    let plate = self.dialog_layout(kind).card;
-                    paint
-                        .hits
-                        .push(Hot { id: Self::dialog_plate_id(kind), rect: plate, disabled: false, kind: HotKind::Click });
-                    let (title, body) = self.dialog_text(kind);
-                    let (danger, confirm_label, ok_id, extra) = match kind {
-                        DialogKind::Update => (false, "", ID_UPDATE_OK, None),
-                        DialogKind::Delete => (true, "删除", ID_DELETE_CONFIRM, None),
-                        DialogKind::SendQuery(_) => (true, "确认发送", ID_SAVE_FORCE, None),
-                        DialogKind::ConfirmRead => (false, "一致，保存", ID_SAVE_FORCE, None),
-                        DialogKind::SaveUnread => (
-                            true,
-                            "停用保存",
-                            ID_SAVE_FORCE,
-                            Some(("再次试读", Role::Primary, self.visual(ID_SAVE_RETRY), ID_SAVE_RETRY)),
-                        ),
-                    };
-                    let cancel_id = Self::dialog_cancel_id(kind);
-                    widgets::dialog(
-                        &mut paint,
-                        Rect::new(0.0, 0.0, w, h),
-                        reveal,
-                        &widgets::Dialog {
-                            title,
-                            body: &body,
-                            confirm: (self.visual(ok_id), self.visual(cancel_id)),
-                            ids: (ok_id, cancel_id),
-                            danger,
-                            extra,
-                            confirm_label,
-                            cancel_label: "取消",
-                        },
-                    );
-                }
-            }
+            self.paint_dialog(&mut paint, w, h);
         }
         self.hits = hits;
         self.refresh_accessibility();
@@ -1926,69 +928,6 @@ impl Scene for Shell {
     }
 }
 
-fn draw_art(paint: &mut widgets::Paint<'_>, rect: Rect, icon: &str, path: &str, px: u32) {
-    if !draw_picture(paint, rect, path, px) {
-        widgets::device_icon(paint, rect, glyph_of(icon), true);
-    }
-}
-
-fn draw_picture(paint: &widgets::Paint<'_>, rect: Rect, path: &str, px: u32) -> bool {
-    if path.is_empty() {
-        return false;
-    }
-    // custom_glyph_rgba centres the source on a square canvas at this scale.
-    let key = image_key(path, px);
-    let dest = rect.fit(px, px);
-    if paint::image(paint.target, key, &[], 0, 0, dest, 1.0) {
-        return true;
-    }
-    // An unavailable image should not cause a filesystem read on every animation frame.
-    thread_local! {
-        static FAILED:std::cell::RefCell<Vec<(u64,Instant)>>=const {std::cell::RefCell::new(Vec::new())};
-    }
-    let skip = FAILED.with(|slot| {
-        let mut misses = slot.borrow_mut();
-        misses.retain(|(_, at)| at.elapsed() < Duration::from_secs(3));
-        misses.iter().any(|&(id, _)| id == key)
-    });
-    if skip {
-        return false;
-    }
-    let Ok(image) = crate::icon::custom_glyph_rgba(Path::new(path), px) else {
-        FAILED.with(|slot| slot.borrow_mut().push((key, Instant::now())));
-        return false;
-    };
-    paint::image(paint.target, key, image.as_raw(), image.width(), image.height(), dest, 1.)
-}
-
-/// Identity of a rendered icon. Hashed instead of formatted: this runs once per
-/// card per frame and the old `format!("{path}#{px}")` allocated a string each
-/// time. FNV-1a is used so the value does not depend on the std hasher seed.
-fn image_key(path: &str, px: u32) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in path.as_bytes().iter().chain(px.to_le_bytes().iter()) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-fn preview_color(text: &str) -> Option<[u8; 3]> {
-    let text = text.trim().trim_start_matches('#').to_ascii_uppercase();
-    if text.is_empty() || !text.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        return None;
-    }
-    let expanded = if text.len() == 3 {
-        text.chars().flat_map(|ch| [ch, ch]).collect::<String>()
-    } else if text.len() == 6 {
-        text
-    } else {
-        return None;
-    };
-    let value = u32::from_str_radix(&expanded, 16).ok()?;
-    Some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
-}
-
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
 }
@@ -2019,136 +958,13 @@ fn autostart_hint(state: AutostartState) -> &'static str {
     }
 }
 
-const ICON_KINDS: [(&str, &str); 4] = [
-    ("mouse", "鼠标"),
-    ("keyboard", "键盘"),
-    ("headphone", "耳机"),
-    ("gamepad", "手柄"),
-];
-
-fn glyph_of(kind: &str) -> Glyph {
-    match kind {
-        "keyboard" => Glyph::Keyboard,
-        "headphone" => Glyph::Headphone,
-        "gamepad" => Glyph::Gamepad,
-        "custom" => Glyph::Custom,
-        _ => Glyph::Mouse,
-    }
-}
-
 fn parse_u64(text: &str) -> Option<u64> {
     text.trim().parse().ok()
 }
 
-fn paint_caption(raw: isize, bg: [u8; 3], ink: [u8; 3]) {
-    if raw == 0 {
-        return;
-    }
-    let hwnd = HWND(raw as *mut core::ffi::c_void);
-    let caption = COLORREF(u32::from(bg[2]) << 16 | u32::from(bg[1]) << 8 | u32::from(bg[0]));
-    let text = COLORREF(u32::from(ink[2]) << 16 | u32::from(ink[1]) << 8 | u32::from(ink[0]));
-    // SAFETY: both colors outlive the call. 35 and 36 are DWMWA_CAPTION_COLOR and DWMWA_TEXT_COLOR.
-    unsafe {
-        let _bar =
-            DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(35), &caption as *const COLORREF as *const core::ffi::c_void, 4);
-        let _ink = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(36), &text as *const COLORREF as *const core::ffi::c_void, 4);
-        let _border =
-            DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(34), &caption as *const COLORREF as *const core::ffi::c_void, 4);
-    }
-}
-
-fn hex_color(color: [u8; 3]) -> String {
-    format!("{:02X}{:02X}{:02X}", color[0], color[1], color[2])
-}
-
-fn read_appearance(path: &Path) -> Value {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    serde_json::from_str(&text).unwrap_or(Value::Null)
-}
-
-fn motion_preference(value: &Value) -> bool {
-    value.get("gauge_motion").and_then(Value::as_bool).unwrap_or(true)
-}
-
-fn cached_tray_style(cache: &Value) -> TrayStyle {
-    serde_json::from_value(cache["tray_style"].clone()).unwrap_or_default()
-}
-
-pub(crate) fn tray_style(directory: &Path) -> TrayStyle {
-    cached_tray_style(&read_appearance(&directory.join("ui-cache.json")))
-}
-
-fn load_theme(value: &Value) -> (ThemeMode, [u8; 3], GaugeStyle, bool) {
-    let mode = match value.get("theme").and_then(Value::as_str).unwrap_or("system") {
-        "light" => ThemeMode::Light,
-        "dark" => ThemeMode::Dark,
-        _ => ThemeMode::System,
-    };
-    let accent = value
-        .get("accent")
-        .and_then(Value::as_array)
-        .and_then(|items| {
-            let r = items.first().and_then(Value::as_u64)?;
-            let g = items.get(1).and_then(Value::as_u64)?;
-            let b = items.get(2).and_then(Value::as_u64)?;
-            Some([u8::try_from(r).ok()?, u8::try_from(g).ok()?, u8::try_from(b).ok()?])
-        })
-        .unwrap_or(ACCENTS[0].0);
-    let style = devices::STYLES
-        .iter()
-        .find(|(_, key, _)| value.get("gauge").and_then(Value::as_str) == Some(*key))
-        .map(|&(style, _, _)| style)
-        .unwrap_or_default();
-    (mode, accent, style, motion_preference(value))
-}
-
-impl Shell {
-    fn save_theme(&self) {
-        let mode = match self.theme.mode {
-            ThemeMode::Light => "light",
-            ThemeMode::Dark => "dark",
-            ThemeMode::System => "system",
-        };
-        let value = json!({
-            "theme": mode,
-            "accent": self.theme.accent,
-            "custom_colors": self.custom_colors,
-            "gauge": devices::STYLES.iter().find(|(style,_,_)|*style==self.gauges.style).map(|(_,key,_)|key),
-            "gauge_motion": self.gauges.animate,
-            "tray_style":self.tray_style,
-        });
-        if let Ok(text) = serde_json::to_string_pretty(&value) {
-            let _wrote = std::fs::write(&self.cache_path, text);
-        }
-    }
-}
-
-/// 从粘贴的协议 JSON 里取顶层 `name`；空串、非字符串或缺字段都算没有。
-pub(super) fn json_device_name(text: &str) -> Option<String> {
-    let value = serde_json::from_str::<Value>(text).ok()?;
-    let name = value.get("name").and_then(Value::as_str)?.trim();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_owned())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{image_key, json_device_name, summary_line, ICON_KINDS};
-
-    #[test]
-    fn image_key_is_stable_and_separates_scales() {
-        // Fixed FNV-1a so a cached bitmap can be found again after a restart,
-        // and a different pixel size must never reuse the same entry.
-        let key = image_key("C:\\icons\\mouse.png", 24);
-        assert_eq!(key, image_key("C:\\icons\\mouse.png", 24));
-        assert_ne!(key, image_key("C:\\icons\\mouse.png", 32));
-        assert_ne!(key, image_key("C:\\icons\\mouse.ico", 24));
-        // A real path must never hash to zero, which is the "no image" key.
-        assert_ne!(key, 0);
-    }
+    use super::{summary_line, ICON_KINDS};
 
     #[test]
     fn summary_line_covers_empty_stale_and_fresh_snapshots() {
@@ -2163,38 +979,9 @@ mod tests {
     }
 
     #[test]
-    fn json_device_name_reads_only_a_nonempty_top_level_name() {
-        assert_eq!(json_device_name(r#"{"name":"VK M5","protocol":"hid_exchange"}"#), Some("VK M5".to_owned()));
-        assert_eq!(json_device_name(r#"{"name":"  VK M5  "}"#), Some("VK M5".to_owned()));
-        assert_eq!(json_device_name(r#"{"name":""}"#), None);
-        assert_eq!(json_device_name(r#"{"name":"   "}"#), None);
-        assert_eq!(json_device_name(r#"{"name":42}"#), None);
-        assert_eq!(json_device_name(r#"{"protocol":"hid_exchange"}"#), None);
-        assert_eq!(json_device_name("not json"), None);
-        assert_eq!(json_device_name(""), None);
-    }
-
-    #[test]
     fn icon_kinds_have_labels_and_start_with_the_tray_glyphs() {
         assert_eq!(ICON_KINDS[0].0, "mouse");
         assert!(ICON_KINDS.iter().all(|(id, _)| *id != "custom"));
         assert!(ICON_KINDS.iter().all(|(id, label)| !id.is_empty() && !label.is_empty()));
-    }
-
-    #[test]
-    fn scan_evidence_is_applied_only_to_the_current_selection() -> Result<(), Box<dyn std::error::Error>> {
-        let directory = crate::test_support::temp_dir()?;
-        let session = super::Session::open("connect", None, crate::config::ConfigStore::new(directory.path().to_path_buf()));
-        let mut shell = super::Shell::new(session);
-        shell.scan_request = 42;
-        shell.draft.evidence = "selected device".to_owned();
-        shell.apply_result(Ok(super::Effect::Scanned { request_id: 41, evidence: "wrong device".to_owned() }));
-        assert_eq!(shell.draft.evidence, "selected device");
-        shell.apply_result(Ok(super::Effect::Scanned { request_id: 42, evidence: "raw feature bytes".to_owned() }));
-        assert!(shell.draft.evidence.contains("raw feature bytes"));
-        shell.load_form();
-        shell.apply_result(Ok(super::Effect::Scanned { request_id: 42, evidence: "late evidence".to_owned() }));
-        assert!(!shell.draft.evidence.contains("late evidence"));
-        Ok(())
     }
 }

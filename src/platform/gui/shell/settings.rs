@@ -5,6 +5,7 @@
 //! business changes still go through Shell::activate / Shell::call.
 use super::*;
 use ningora::prelude::{col, row, Align, TextFilter, View};
+use ningora::theme::{ThemeMode, ACCENTS};
 
 fn number_row(title: &str, hint: &str, text: &str, placeholder: &str, id: u32, apply: u32) -> View<UiMessage> {
     let input = View::text_input(text, placeholder, move |value| UiMessage::Text(id, value))
@@ -179,6 +180,7 @@ impl Shell {
     }
 
     pub(super) fn pick_accent(&mut self) {
+        use windows::Win32::Foundation::{COLORREF, HWND};
         use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
         let mut colors = self.custom_colors.map(COLORREF);
         let [r, g, b] = self.theme.accent;

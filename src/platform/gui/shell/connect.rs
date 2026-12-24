@@ -3,6 +3,7 @@
 //! Ui owns layout, scrolling, pointer/keyboard focus and text editing. The
 //! product only maps messages back to Shell actions and keeps its own model.
 use super::*;
+use ningora::geom::mix;
 use ningora::interact::Visual;
 use ningora::prelude::{col, row, Align, Justify, View};
 
@@ -333,6 +334,7 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::config::ConfigStore;
+    use crate::platform::gui::studio::Effect;
     use ningora::testing::TestMeter;
     use ningora::ui::{AccessibilityRole, Size2, Ui};
 
