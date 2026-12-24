@@ -593,7 +593,7 @@ mod tests {
         assert!(icon_bytes(&rendered).is_ok());
     }
 
-    #[cfg(feature = "svg-icons")]
+    #[cfg(all(windows, feature = "svg-icons"))]
     const RED_SVG: &str =
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#dc1e28"/></svg>"##;
 
